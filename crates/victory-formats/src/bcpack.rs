@@ -1940,8 +1940,9 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // Match `Tables::parse` / BCPack.dll: the word after the widths
+                        // is read as pixel 0's index (all 32 words fill `ix.ix`).
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)

@@ -143,6 +143,14 @@ struct State {
     started_since_line: u64,
 }
 
+/// The hard commit reserve required before even a single solitary compile may
+/// start when no other compile is running. The general 4096 MB commit floor
+/// ([`crate::memguard`]) holds parallel workers back so a dozen compiles do
+/// not take gigabytes together, whereas steady-state commit headroom on 32 GB
+/// PCs often sits in the 800-3500 MB range (`crate::residency`) and refusing
+/// even the one compile at a time starves pipeline creation indefinitely.
+const SOLO_COMMIT_FLOOR: u64 = 512 * MB;
+
 impl State {
     /// Admits a compile if the rule says so; the figures are the system's now.
     /// Returns the verdict and, if admitted, the compile's id.
@@ -161,8 +169,15 @@ impl State {
             Verdict::Allow
         };
         // Short of free physical memory (a soft floor): compiles go one at a
-        // time, never refused for that alone.
-        if verdict == Verdict::Throttle && self.running.is_empty() {
+        // time, never refused for that alone. Under the parallel commit floor
+        // (4096 MB) with no compile running at all, one compile at a time is
+        // also allowed so long as commit stays above the hard solo reserve.
+        if self.running.is_empty()
+            && (verdict == Verdict::Throttle
+                || (verdict == Verdict::Commit
+                    && !just_failed
+                    && figures.is_some_and(|f| f.free_commit >= floors.commit.min(SOLO_COMMIT_FLOOR))))
+        {
             verdict = Verdict::Allow;
         }
         let id = self.next_id;
@@ -245,6 +260,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
     let began = Instant::now();
     let mut waited = false;
+    let mut reclaimed = false;
     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let figures = crate::memguard::figures_now();
@@ -256,6 +272,17 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
                 state.waited_ms += began.elapsed().as_millis() as u64;
             }
             return Some(Permit { id });
+        }
+        // Before putting a compile off for commit, drop idle host upload and
+        // scratch spares once outside the lock so any committed pool buffers
+        // return to the OS right away.
+        if verdict.refuses() && !reclaimed {
+            reclaimed = true;
+            drop(state);
+            crate::host::free_all_spares();
+            crate::pipeline::trim_library();
+            state = g.state.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
         }
         // Under the soft floor of free physical memory a compile waits for
         // the ones running (there is one: with none it is let start) and is
@@ -480,8 +507,13 @@ mod tests {
         let second = start(&mut low, "b", short, 0);
         assert_eq!(second, Verdict::Throttle);
         assert!(!second.refuses());
-        // Out of commit it is refused.
-        assert!(start(&mut State::default(), "c", figures(40 * GB, GB), 0).refuses());
+        // Under the parallel 4 GB commit floor (e.g. 1 GB commit free), one
+        // solitary compile still runs, while a second is refused; under the
+        // hard 512 MB solo reserve even the first is refused.
+        let mut tight_commit = State::default();
+        assert_eq!(start(&mut tight_commit, "solo", figures(40 * GB, GB), 0), Verdict::Allow);
+        assert!(start(&mut tight_commit, "second", figures(40 * GB, GB), 0).refuses());
+        assert!(start(&mut State::default(), "c", figures(40 * GB, SOLO_COMMIT_FLOOR - 1), 0).refuses());
         // With nothing running and room over the floor, one goes ahead
         // however dear the compiles are expected to be.
         let mut dear = State::default();

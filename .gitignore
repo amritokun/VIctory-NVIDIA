@@ -10,6 +10,7 @@
 # Build output
 /target/
 /tests/fixtures/*/target/
+/node_modules/
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml

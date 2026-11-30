@@ -727,7 +727,9 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     let traced = pipeline::loose_trace::rejected(SLOT, desc);
     #[cfg(not(windows))]
     let traced = false;
-    let log = !traced && (calls <= 4 || calls.is_power_of_two());
+    let log = !traced
+        && (calls <= 4 || calls.is_power_of_two())
+        && (make || tracing::enabled!(tracing::Level::DEBUG));
     if !make && !log {
         return E_NOTIMPL;
     }
@@ -776,17 +778,36 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             })
             .collect();
         let stages = deserialize_parts(desc, if compute { 1 } else { 7 });
-        tracing::warn!(
-            method = if compute { "DeserializeComputePipelineStateX" } else { "DeserializeGraphicsPipelineStateX" },
-            calls,
-            description = format_args!("{words:x?}"),
-            parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
-            metadata = format_args!("{metadata:?}"),
-            program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
-            stages = format_args!("{stages}"),
-            make,
-            "a pipeline made from loose parts"
-        );
+        let method = if compute {
+            "DeserializeComputePipelineStateX"
+        } else {
+            "DeserializeGraphicsPipelineStateX"
+        };
+        if make {
+            tracing::warn!(
+                method,
+                calls,
+                description = format_args!("{words:x?}"),
+                parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
+                metadata = format_args!("{metadata:?}"),
+                program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
+                stages = format_args!("{stages}"),
+                make,
+                "a pipeline made from loose parts"
+            );
+        } else {
+            tracing::debug!(
+                method,
+                calls,
+                description = format_args!("{words:x?}"),
+                parts = format_args!("{:?}", parts.iter().map(|p| hex(p.as_deref())).collect::<Vec<_>>()),
+                metadata = format_args!("{metadata:?}"),
+                program = format_args!("{:?}", built.as_ref().map(|b| b.as_ref().map(Vec::len))),
+                stages = format_args!("{stages}"),
+                make,
+                "deserialized pipeline refused (expected)"
+            );
+        }
     }
     match built {
         Some(Ok(container)) if make => {

@@ -705,8 +705,16 @@ mod tests {
     /// live, and not after.
     #[test]
     fn a_pooled_texture_and_its_block_are_in_the_book() {
+        struct Unforce;
+        impl Drop for Unforce {
+            fn drop(&mut self) {
+                FORCED.store(false, Ordering::Relaxed);
+            }
+        }
+        let _pool_test = crate::pool::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         FORCED.store(true, Ordering::Relaxed);
+        let _unforce = Unforce;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 128,
@@ -732,7 +740,6 @@ mod tests {
                 assert!(!names().iter().any(|n| n.contains("a texture in a block")));
             }
         }
-        FORCED.store(false, Ordering::Relaxed);
     }
 
     #[test]

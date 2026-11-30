@@ -3269,6 +3269,17 @@ mod tests {
 #[cfg(all(test, windows))]
 mod audit_regressions {
     use super::*;
+
+    struct Unregister(Vec<usize>);
+    impl Drop for Unregister {
+        fn drop(&mut self) {
+            SHADER_HEAPS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|&(_, _, at)| !self.0.contains(&at));
+        }
+    }
+
     #[test]
     fn audit_range_matches_individual_with_aliases() {
         let memory = [0u64; 16];
@@ -3297,6 +3308,10 @@ mod audit_regressions {
         };
         let earlier = register(start + 32, 1);
         let later = register(start, 3);
+        let _unregister = Unregister(vec![
+            &*earlier as *const Heap as usize,
+            &*later as *const Heap as usize,
+        ]);
         for i in 0..3 {
             mirror(start + i * 32);
         }
@@ -3337,11 +3352,9 @@ mod audit_regressions {
             pending: Default::default(),
             written: None,
         });
-        SHADER_HEAPS.write().unwrap().push((
-            dst_base,
-            dst_base + 5 * 32,
-            &*heap as *const Heap as usize,
-        ));
+        let ptr = &*heap as *const Heap as usize;
+        SHADER_HEAPS.write().unwrap().push((dst_base, dst_base + 5 * 32, ptr));
+        let _unregister = Unregister(vec![ptr]);
         let dst_starts = [dst_base, dst_base + 64, dst_base + 128];
         let dst_sizes = [1u32, 2, 1];
         let src_starts = [src_base, src_base + 32, src_base + 64, src_base + 96];

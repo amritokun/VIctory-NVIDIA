@@ -850,7 +850,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
+    let (piece, memory, _) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -867,12 +867,11 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
-    if again {
-        // What is not detiled into it (an unmapped texture) uploads zeros,
-        // as from a buffer of its own.
-        // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    }
+    // Zero unconditionally: what is not detiled into it (an unmapped texture)
+    // must upload zeros, and recycled driver/WARP allocations are not
+    // guaranteed to come back zeroed.
+    // SAFETY: the piece is ours alone.
+    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     Some((owned, memory.0, piece.start, data))
 }
 
@@ -1320,7 +1319,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
     };
-    let (piece, heap, again) = take_from(pool, len, ALIGN, || Ripe::ALL, || {
+    let (piece, heap, _) = take_from(pool, len, ALIGN, || Ripe::ALL, || {
         let properties = match kind {
             CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
@@ -1383,10 +1382,8 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         lock(pool).give(piece, now());
         return None;
     }
-    if again {
-        // SAFETY: the mapping holds `size` bytes, ours alone.
-        unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
-    }
+    // SAFETY: the mapping holds `size` bytes, ours alone.
+    unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
     give_back_to(&made, piece, 0, pool);
     CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -1396,6 +1393,9 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     });
     Some((made, data.cast()))
 }
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1418,6 +1418,7 @@ mod tests {
     /// and their pieces back in the pool once they go.
     #[test]
     fn buffers_cut_from_blocks_start_as_zeros_and_come_back() {
+        let _pool_test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         if !buffers_on() {
             return;
@@ -1457,6 +1458,7 @@ mod tests {
     /// others in the same block.
     #[test]
     fn the_card_reads_and_writes_buffers_cut_from_blocks() {
+        let _pool_test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         if !buffers_on() {
             return;
@@ -1508,6 +1510,7 @@ mod tests {
     /// fast. Measured 118 to 139 times on an RTX 5070 Ti.
     #[test]
     fn acceptance_buffers_cut_from_blocks() {
+        let _pool_test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         if !buffers_on() {
             return;
@@ -2066,6 +2069,7 @@ mod tests {
     /// each in a piece of its own.
     #[test]
     fn threads_that_place_textures_at_once_make_blocks_and_keep_their_pieces_apart() {
+        let _pool_test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         // 4 MiB each: 16 to a block, so 8 threads of 24 need new blocks
         // while others place theirs.
@@ -2122,6 +2126,7 @@ mod tests {
     /// the pool's lock), each get pieces of their own that begin as zeros.
     #[test]
     fn threads_that_stage_at_once_get_zeroed_pieces_of_their_own() {
+        let _pool_test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         const BYTES: usize = 8 << 20;
         // Bytes looked at: upload memory is write-combined, and the CPU
@@ -2152,6 +2157,7 @@ mod tests {
     /// before; its staging piece begins as zeros.
     #[test]
     fn a_texture_gives_its_piece_back_when_it_goes() {
+        let _pool_test = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

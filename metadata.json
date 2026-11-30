@@ -1,0 +1,4 @@
+{
+  "name": "VIctory-NVIDIA — Xbox Series X|S to PC DX12 & RDNA2-to-DXIL Workbench",
+  "description": "Web runtime workbench for VIctory-NVIDIA: interactive F1 settings configurator, F3 live frame telemetry & advisor, RDNA2 (GFX10) to SM 6.6 DXIL shader translation pipeline, and console PE import census."
+}

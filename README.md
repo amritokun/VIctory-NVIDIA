@@ -229,10 +229,10 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
+git clone https://github.com/Davetheshrew-git/VIctory-NVIDIA-gpu-work
 cd VIctory-NVIDIA
 .\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'F:\game\Game\game_scarlett_master.exe'
 ```
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
@@ -327,7 +327,7 @@ tuned for **NVIDIA RTX** cards.
 
 This repository did not come from one place, and the base it stands on today
 is the end of a long comparison, not the start of the work.
-We built, ran and measured many projects on the same NVIDIA PC: Leonida,
+We built, ran and measured many projects on the same NVIDIA PC: earlier forks,
 [Marvisak's VIctory](https://github.com/Marvisak/VIctory),
 [fxceless's fork](https://github.com/fxceless/victory-fork),
 [the 7900 XTX fork](https://github.com/avatarmanz/VIctory-7900XTX),
@@ -515,12 +515,12 @@ and later have this feature. GeForce GTX 10 series cards lack it even with the
 Agility SDK installed.
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone https://github.com/trustno1-coder/VIctory-NVIDIA-gpu-work
+cd VIctory-NVIDIA-gpu-work
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+scripts\play-nvidia.ps1 -Exe 'F:\game\Game\game_scarlett_master.exe'
 ```
 
 The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets

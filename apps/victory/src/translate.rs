@@ -1165,12 +1165,18 @@ mod tests {
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
+        struct Unset;
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                // SAFETY: no other test in this binary touches the environment.
+                unsafe { std::env::remove_var("VICTORY_EMIT_DUMP") };
+            }
+        }
         // SAFETY: no other test in this binary touches the environment.
         unsafe { std::env::set_var("VICTORY_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
+        let _unset = Unset;
         let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
         let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
-        // SAFETY: as above; unset so a later test's `run` is not refused.
-        unsafe { std::env::remove_var("VICTORY_EMIT_DUMP") };
         assert!(
             matches!(
                 err.downcast_ref(),
