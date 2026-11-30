@@ -2402,14 +2402,23 @@ pub(crate) fn wait_spin() -> u64 {
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
+///
+/// The count is worked out once. Every spread of work asks it one to three
+/// times ([`queued`], [`wide_each`], [`wide_each_scoped`]), on the submitting
+/// thread, and `available_parallelism` is not a cheap read on Windows: the
+/// standard library asks the system for the process's affinity and job
+/// limits each time, 784 ns a call on a Ryzen 9 5900X (2026-11-29, 200,000
+/// calls in a loop, release build). The threads are started once with this
+/// count ([`workers`]), so a count that changed later would not match them.
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32));
+        if let Some(n) = asked {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    })
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
