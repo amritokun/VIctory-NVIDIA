@@ -37,6 +37,8 @@ mod memory;
 pub(super) mod pair;
 
 mod minmax;
+pub(super) mod marks;
+pub use marks::{set_view_marks, view_marks_on};
 
 type Why = &'static str;
 
@@ -360,6 +362,9 @@ struct Lower<'a> {
     /// The title's heap index of each texture handle made from the heap,
     /// for [`Lower::mark_sampled`].
     heap_indices: HashMap<V, (V, bool)>,
+    /// With [`view_marks_on`]: the title's heap slot of each unordered
+    /// buffer view's handle ([`Lower::mark_view_write`]).
+    view_indices: HashMap<V, V>,
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
@@ -1562,6 +1567,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             heap_indices: HashMap::new(),
+            view_indices: HashMap::new(),
             pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -8128,8 +8134,9 @@ impl<'a> Lower<'a> {
     /// [`super::shader::Shader::heap_handle_at`] in the current block; with
     /// [`sampled_marks_on`], a texture's heap index is kept for
     /// [`Lower::mark_sampled`].
-    fn heap_handle_noted(&mut self, index: V, sampler: bool, per_lane: bool, props: (u32, u32), bounded: bool) -> V {
+    fn heap_handle_noted(&mut self, index: V, title: V, sampler: bool, per_lane: bool, props: (u32, u32), bounded: bool) -> V {
         let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+        self.note_view(h, title, sampler, props);
         // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
         let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
         if !sampler && !bounded && texture && sampled_marks_on() {
@@ -8199,12 +8206,12 @@ impl<'a> Lower<'a> {
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let title = self.heap_index(*load, *first, sampler)?;
+                let (index, bounded) = self.raw_twin(src, title, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
+                let h = self.heap_handle_noted(index, title, sampler, per_lane, props, bounded);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -8252,7 +8259,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                Ok(self.heap_handle_noted(index, phi, sampler, false, props, bounded))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8269,17 +8276,17 @@ impl<'a> Lower<'a> {
                 };
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
-                let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
+                let title = self.s.m.select(self.cur, cond, set, clear);
+                let (index, bounded) = self.raw_twin(src, title, sampler, props);
+                Ok(self.heap_handle_noted(index, title, sampler, false, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
-                let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
+                let title = self.lane_heap_index(src, sampler)?;
+                let (index, bounded) = self.raw_twin(src, title, sampler, props);
+                Ok(self.heap_handle_noted(index, title, sampler, true, props, bounded))
             }
         }
     }
@@ -13020,17 +13027,20 @@ impl<'a> Lower<'a> {
                 }
                 self.end_guarded(second, &[]);
             }
+            // (Eight bytes for a value that may go on into the next dword.)
+            self.mark_view_write(h, aligned, if bits == 16 { 8 } else { 4 }, None);
             self.end_guarded(at, &[]);
             return Ok(());
         }
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
-            let (h, coords) = match index {
+            // (`byte`: where it lies in the view, for its mark.)
+            let (h, coords, byte) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
+                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu], byte)
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -13038,9 +13048,16 @@ impl<'a> Lower<'a> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
-                    (h, [index, off, iu])
+                    let byte = if marks::view_marks_on() {
+                        let s = self.s.m.i32(stride);
+                        let row = self.s.m.bin(c, Bin::Mul, index, s);
+                        self.s.m.bin(c, Bin::Add, row, off)
+                    } else {
+                        off
+                    };
+                    (h, [index, off, iu], byte)
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu], off),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -13072,6 +13089,7 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };
+            self.mark_view_write(h, byte, 4, None);
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
@@ -13118,25 +13136,36 @@ impl<'a> Lower<'a> {
                 vals = wide;
             }
             let mut args = Vec::new();
+            // Where the write starts in the view and how many bytes it may
+            // cover, for its marks ([`marks`]).
+            let (byte, bytes);
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let element = index.unwrap_or(self.s.m.i32(0));
+                args.push(h);
+                args.extend([element, iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
+                // The element's size is the view's stride (16 bytes at most).
+                (byte, bytes) = match self.marked_stride(h) {
+                    Some(stride) => (self.s.m.bin(self.cur, Bin::Mul, element, stride), 16),
+                    None => (element, 16),
+                };
                 (69, "bufferStore.f32")
             } else {
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
-                        let byte = self.s.m.bin(c, Bin::Add, index, off);
+                        let at = self.s.m.bin(c, Bin::Add, index, off);
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
-                        args.extend([byte, iu]);
+                        args.extend([at, iu]);
+                        byte = at;
                     }
                     Some(index) => {
                         let stride = used.map_or(0, |u| u.stride);
@@ -13145,12 +13174,21 @@ impl<'a> Lower<'a> {
                         }
                         args.push(self.handle(site, src, false, (12 | u, stride))?);
                         args.extend([index, off]);
+                        byte = if marks::view_marks_on() {
+                            let s = self.s.m.i32(stride);
+                            let row = self.s.m.bin(c, Bin::Mul, index, s);
+                            self.s.m.bin(c, Bin::Add, row, off)
+                        } else {
+                            off
+                        };
                     }
                     None => {
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([off, iu]);
+                        byte = off;
                     }
                 }
+                bytes = 4 * count;
                 args.extend(&vals);
                 args.resize(3 + 4, iu);
                 (140, "rawBufferStore.i32")
@@ -13162,6 +13200,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            self.mark_view_write(args[0], byte, bytes, None);
             self.end_guarded(at, &[]);
             return Ok(());
         }
