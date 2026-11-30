@@ -299,6 +299,119 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+// The file trace (`file_trace`, `VICTORY_FILE_TRACE=1`, diagnostics
+// builds): opens, and the reads and writes of what was opened. Nothing here
+// runs with it off but the switch's check, and without diagnostics not even
+// that (`file_trace::on` is `false` at compile time).
+
+/// A title's wide path (NUL-terminated) as text.
+fn wide_text(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
+}
+
+/// A title's narrow path as text.
+fn narrow_text(path: *const c_char) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    String::from_utf8_lossy(unsafe { CStr::from_ptr(path) }.to_bytes()).into_owned()
+}
+
+/// Notes an open of `path` (`host`: the host path it was rewritten to) by
+/// `api` with `how` (access or mode): `handle` (or FILE pointer) when it
+/// worked and its reads are followed. Keeps the host's last error for the
+/// title.
+fn trace_open(
+    api: &str,
+    path: String,
+    host: Option<&[u16]>,
+    how: String,
+    ok: bool,
+    handle: Option<usize>,
+) {
+    // SAFETY: plain calls.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let host = host.map(super::file_trace::text);
+    let result = match ok {
+        true => {
+            let size = std::fs::metadata(host.as_deref().unwrap_or(&path)).map(|m| m.len());
+            match size {
+                Ok(size) => format!("{how} ok size={size}"),
+                Err(_) => format!("{how} ok"),
+            }
+        }
+        false => format!("{how} err={error}"),
+    };
+    super::file_trace::opened(api, &path, host.as_deref(), &result, handle);
+    // SAFETY: as above.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+}
+
+fn trace_handle(handle: Handle) -> Option<usize> {
+    (handle as isize != -1 && !handle.is_null()).then_some(handle as usize)
+}
+
+fn trace_stream(stream: File) -> Option<usize> {
+    (!stream.is_null()).then_some(stream as usize)
+}
+
+/// Where a kernel read or write of `file` starts: the offset in
+/// `overlapped`, else the file's position.
+fn kernel_offset(file: Handle, overlapped: *const c_void) -> u64 {
+    if !overlapped.is_null() {
+        // SAFETY: an OVERLAPPED: `Offset` and `OffsetHigh` at 16 and 20.
+        return unsafe {
+            let p = overlapped.cast::<u8>();
+            u64::from(p.add(16).cast::<u32>().read_unaligned())
+                | u64::from(p.add(20).cast::<u32>().read_unaligned()) << 32
+        };
+    }
+    let mut position = 0i64;
+    // SAFETY: a query; the title's handle.
+    let ok = host!("kernel32.dll", "SetFilePointerEx": extern "system" fn(Handle, i64, *mut i64, u32) -> i32)(
+        file,
+        0,
+        &mut position,
+        1, // FILE_CURRENT
+    );
+    if ok == 0 { u64::MAX } else { position as u64 }
+}
+
+/// Notes a kernel read or write that worked (or goes on after the call).
+fn trace_kernel(
+    api: &'static str,
+    write: bool,
+    file: Handle,
+    offset: u64,
+    len: u32,
+    done: i32,
+    error: u32,
+    moved: *const u32,
+    overlapped: *const c_void,
+) {
+    let pending = done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    if done == 0 && !pending {
+        return;
+    }
+    // SAFETY: the title's count, written by a call that is done.
+    let n = if done != 0 && overlapped.is_null() && !moved.is_null() {
+        unsafe { *moved }
+    } else {
+        len
+    };
+    if n > 0 {
+        super::file_trace::access(api, write, file as usize, offset, n.into());
+    }
+}
+
 // kernel32 and its file API sets.
 
 /// `VICTORY_FILE_BUFFERED` (on by default, `=0` off): a read-only,
@@ -422,6 +535,30 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    create_file_as(
+        "CreateFileW",
+        path,
+        access,
+        share,
+        security,
+        disposition,
+        flags,
+        template,
+    )
+}
+
+/// [`CreateFileW`], noted in the file trace as `api`'s (DirectStorage's
+/// opens go through here).
+pub(crate) fn create_file_as(
+    api: &str,
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
     let p = wide(path);
     // SAFETY: a NUL-terminated wide path (the host path, or the title's).
     let shown = unsafe {
@@ -430,7 +567,7 @@ pub extern "system" fn CreateFileW(
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
     };
     let flags = title_io::flags(&shown, access, flags);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -438,7 +575,13 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    if super::file_trace::on() {
+        let how = format!("acc={access:#x} disp={disposition} flags={flags:#x}");
+        let h = trace_handle(handle);
+        trace_open(api, wide_text(path), p.1.as_deref(), how, h.is_some(), h);
+    }
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -450,7 +593,8 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    let host = narrow(path);
+    let handle = match &host {
         Some(p) => {
             let flags = title_io::flags(
                 &String::from_utf16_lossy(&p[..p.len().saturating_sub(1)]),
@@ -487,7 +631,20 @@ pub extern "system" fn CreateFileA(
                 template,
             )
         }
+    };
+    if super::file_trace::on() {
+        let how = format!("acc={access:#x} disp={disposition} flags={flags:#x}");
+        let h = trace_handle(handle);
+        trace_open(
+            "CreateFileA",
+            narrow_text(path),
+            host.as_deref(),
+            how,
+            h.is_some(),
+            h,
+        );
     }
+    handle
 }
 
 /// Used by Bink.
@@ -524,13 +681,26 @@ pub extern "system" fn CreateFile2(
             }
         }
     }
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    if super::file_trace::on() {
+        let how = format!("acc={access:#x} disp={disposition}");
+        let h = trace_handle(handle);
+        trace_open(
+            "CreateFile2",
+            wide_text(path),
+            p.1.as_deref(),
+            how,
+            h.is_some(),
+            h,
+        );
+    }
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -1183,25 +1353,70 @@ pub extern "system" fn ReplaceFileA(
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
+    let f = host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
+        p.ptr(),
+        mode,
+    );
+    if super::file_trace::on() {
+        let h = trace_stream(f);
+        trace_open(
+            "_wfopen",
+            wide_text(path),
+            p.1.as_deref(),
+            format!("mode={}", wide_text(mode)),
+            h.is_some(),
+            h,
+        );
+    }
+    f
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+    let error = host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
         p.ptr(),
         mode,
-    )
+    );
+    if super::file_trace::on() {
+        // SAFETY: the title's out pointer, written by the call.
+        let f = if error == 0 && !out.is_null() {
+            unsafe { *out }
+        } else {
+            std::ptr::null_mut()
+        };
+        let h = trace_stream(f);
+        trace_open(
+            "_wfopen_s",
+            wide_text(path),
+            p.1.as_deref(),
+            format!("mode={}", wide_text(mode)),
+            h.is_some(),
+            h,
+        );
+    }
+    error
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
+    let f = host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
         mode,
         share,
-    )
+    );
+    if super::file_trace::on() {
+        let h = trace_stream(f);
+        trace_open(
+            "_wfsopen",
+            wide_text(path),
+            p.1.as_deref(),
+            format!("mode={}", wide_text(mode)),
+            h.is_some(),
+            h,
+        );
+    }
+    f
 }
 
 /// The file offset an OVERLAPPED asks for (0 without one).
@@ -1314,6 +1529,12 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    let traced = super::file_trace::on() && super::file_trace::knows(file as usize);
+    let offset = if traced {
+        kernel_offset(file, overlapped)
+    } else {
+        0
+    };
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
     static BOUNCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let bounce =
@@ -1331,23 +1552,77 @@ pub extern "system" fn ReadFile(
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     title_io::read(len, ns);
+    if traced {
+        trace_kernel(
+            "ReadFile", false, file, offset, len, done, error, read, overlapped,
+        );
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
+        ONCE.call_once(|| {
+            tracing::info!(
+                len,
+                "ReadFile: a read of the title's goes on after the call"
+            )
+        });
     }
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_NOACCESS {
         static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
-            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, "ReadFile: the title's buffer could not be written");
+            tracing::warn!(
+                n,
+                buffer = format_args!("{buffer:p}"),
+                len,
+                "ReadFile: the title's buffer could not be written"
+            );
         }
     }
     drop(writing);
     // SAFETY: as above.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    done
+}
+
+/// Passed on; seen by the file trace. Bound in diagnostics builds alone:
+/// without them the title's writes go to the host's `WriteFile` directly.
+#[cfg(feature = "diagnostics")]
+pub extern "system" fn WriteFile(
+    file: *mut c_void,
+    buffer: *const u8,
+    len: u32,
+    written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    let traced = super::file_trace::on() && super::file_trace::knows(file as usize);
+    let offset = if traced {
+        kernel_offset(file, overlapped)
+    } else {
+        0
+    };
+    let done = host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, written, overlapped,
+    );
+    if traced {
+        // SAFETY: plain calls.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        trace_kernel(
+            "WriteFile",
+            true,
+            file,
+            offset,
+            len,
+            done,
+            error,
+            written,
+            overlapped,
+        );
+        // SAFETY: as above.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    }
     done
 }
 
@@ -1359,14 +1634,31 @@ pub extern "system" fn ReadFile(
 /// own writes. Returns the items read, as the CRT does; the bytes of a
 /// partial last item are copied too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    let traced = super::file_trace::on() && super::file_trace::knows(stream as usize);
+    let offset = if traced {
+        host!("ucrtbase.dll", "_ftelli64": extern "C" fn(File) -> i64)(stream) as u64
+    } else {
+        0
+    };
     let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
+    let items = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
-    )
+    );
+    if traced && items > 0 {
+        super::file_trace::access(
+            "fread",
+            false,
+            stream as usize,
+            offset,
+            (items * size) as u64,
+        );
+    }
+    items
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
-    match narrow(path) {
+    let host = narrow(path);
+    let f = match &host {
         Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
             p.as_ptr(),
             widen(mode).as_ptr(),
@@ -1376,10 +1668,44 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
                 path, mode,
             )
         }
+    };
+    if super::file_trace::on() {
+        let h = trace_stream(f);
+        trace_open(
+            "fopen",
+            narrow_text(path),
+            host.as_deref(),
+            format!("mode={}", narrow_text(mode)),
+            h.is_some(),
+            h,
+        );
     }
+    f
 }
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
+    let error = fopen_s_untraced(out, path, mode);
+    if super::file_trace::on() {
+        // SAFETY: the title's out pointer, written by the call.
+        let f = if error == 0 && !out.is_null() {
+            unsafe { *out }
+        } else {
+            std::ptr::null_mut()
+        };
+        let h = trace_stream(f);
+        trace_open(
+            "fopen_s",
+            narrow_text(path),
+            narrow(path).as_deref(),
+            format!("mode={}", narrow_text(mode)),
+            h.is_some(),
+            h,
+        );
+    }
+    error
+}
+
+fn fopen_s_untraced(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => {
             host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
@@ -1399,7 +1725,8 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
-    match narrow(path) {
+    let host = narrow(path);
+    let fd = match &host {
         Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
             p.as_ptr(),
             flags,
@@ -1408,17 +1735,40 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
         None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
             path, flags, mode,
         ),
+    };
+    if super::file_trace::on() {
+        // Descriptors are not followed (`_read` is not bound).
+        trace_open(
+            "_open",
+            narrow_text(path),
+            host.as_deref(),
+            format!("flags={flags:#x} fd={fd}"),
+            fd >= 0,
+            None,
+        );
     }
+    fd
 }
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+    let fd = host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
         flags,
         mode,
-    )
+    );
+    if super::file_trace::on() {
+        trace_open(
+            "_wopen",
+            wide_text(path),
+            p.1.as_deref(),
+            format!("flags={flags:#x} fd={fd}"),
+            fd >= 0,
+            None,
+        );
+    }
+    fd
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
@@ -1470,16 +1820,29 @@ const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
     let p = wide(path);
-    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+    let f = host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
         p.ptr(),
         mode,
         protection,
-    )
+    );
+    if super::file_trace::on() {
+        let h = trace_stream(f);
+        trace_open(
+            "_Fiopen",
+            wide_text(path),
+            p.1.as_deref(),
+            format!("openmode={mode:#x}"),
+            h.is_some(),
+            h,
+        );
+    }
+    f
 }
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
-    match narrow(path) {
+    let host = narrow(path);
+    let f = match &host {
         Some(p) => {
             host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
                 p.as_ptr(),
@@ -1492,7 +1855,19 @@ extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
                 path, mode, protection,
             )
         }
+    };
+    if super::file_trace::on() {
+        let h = trace_stream(f);
+        trace_open(
+            "_Fiopen",
+            narrow_text(path),
+            host.as_deref(),
+            format!("openmode={mode:#x}"),
+            h.is_some(),
+            h,
+        );
     }
+    f
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1582,8 +1957,21 @@ pub(crate) fn module() -> HleModule {
                 name: FIOPEN_WIDE,
                 address: fiopen_wide as *const () as usize,
             },
-        ],
+        ]
+        .into_iter()
+        .chain(trace_exports())
+        .collect(),
     }
+}
+
+/// The file trace's [`WriteFile`], in diagnostics builds.
+#[cfg(feature = "diagnostics")]
+fn trace_exports() -> Vec<HleExport> {
+    vec![hle_export!(WriteFile)]
+}
+#[cfg(not(feature = "diagnostics"))]
+fn trace_exports() -> Vec<HleExport> {
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -1603,7 +1991,10 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let (mut out, mut n) = ([0u8; 10], 0);
         let handle = file.as_raw_handle().cast();
-        assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
+        assert_ne!(
+            ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()),
+            0
+        );
         assert_eq!((&out, n), (b"0123456789", 10));
     }
 
@@ -1612,7 +2003,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         // Over two chunks, and not a whole number of 3-byte items.
-        let bytes: Vec<u8> = (0..(5 << 19) + 1).map(|i| (i * 7 + i / 251) as u8).collect();
+        let bytes: Vec<u8> = (0..(5 << 19) + 1)
+            .map(|i| (i * 7 + i / 251) as u8)
+            .collect();
         std::fs::write(&path, &bytes).unwrap();
         let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
         let open = || {
@@ -1626,8 +2019,15 @@ mod tests {
         let mut out = vec![0xaau8; bytes.len() + 64];
         let items = fread(out.as_mut_ptr(), 3, out.len() / 3, f);
         assert_eq!(items, bytes.len() / 3);
-        assert_eq!(&out[..bytes.len()], &bytes[..], "the partial last item's bytes too");
-        assert!(out[bytes.len()..].iter().all(|&b| b == 0xaa), "nothing past what was read");
+        assert_eq!(
+            &out[..bytes.len()],
+            &bytes[..],
+            "the partial last item's bytes too"
+        );
+        assert!(
+            out[bytes.len()..].iter().all(|&b| b == 0xaa),
+            "nothing past what was read"
+        );
         fclose(f);
 
         // Exact reads continue where the last one stopped.
