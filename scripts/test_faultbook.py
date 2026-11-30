@@ -45,6 +45,19 @@ class FaultBookTest(unittest.TestCase):
                 self.assertIn("records per frame: frame 1.0, fault 0.5", text)
                 self.assertIn("blocks faulting in three frames of four or more: 0,", text)
 
+    def test_take_and_fault_use_counter_order_across_threads(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "capture.bin"
+            path.write_bytes(b"".join([
+                RECORD.pack(200, 7, 0, 0, 2, 1),  # fault appended first
+                RECORD.pack(100, 7, 8, 0, 1, 2),  # earlier take on another thread
+                RECORD.pack(300, 0, 0, 0, 1, 0),
+            ]))
+            out = StringIO()
+            with redirect_stdout(out):
+                book(path, 1_000_000)
+        self.assertIn("from a block's taking to its next fault (us): n 1, p50 100.0", out.getvalue())
+
     def test_faults_without_frame_markers_still_count(self):
         text = self.report([], extra_faults=[(100, 1)])
         self.assertIn("records per frame: fault 1.0", text)
