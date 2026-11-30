@@ -76,6 +76,28 @@ in-place heap is the PC's RAM, so the shaders reading the 174 MB buffer go over 
 show that about three quarters of the steady-state copy time is this one heap. Next: keep the heap in place as a
 source only, and carry the bytes the title wrote into the card copy with the GPU's copy engine.
 
+## `VICTORY_REFRESH_BESIDE=1` on the same binary (01:25, log `victory-nvidia-play-20261130-002539-20808.log`)
+
+Carrying the bytes into the card copy with the GPU's copy engine was dropped: the CPU side of a card copy is also the
+reference of the three-way merge that lands what shaders wrote, and making the title's memory that reference would
+let an old card value overwrite a fresh title write. `VICTORY_REFRESH_BESIDE=1` (already in the PR) keeps the copies
+where they are and runs them on the kept threads, waited for only where order requires.
+
+Same protocol as the unattended pair, compared with its run without (`...-001036-22964.log`): 180 s still in the
+world, closed by its window, 0 stale copies, 0 out of VRAM, 0 ERROR lines.
+
+| | Without | `VICTORY_REFRESH_BESIDE=1` |
+|---|---:|---:|
+| steady state (60–180 s): fps p10 / median / p90 | 6.5 / 16.5 / 17.6 | **16.7 / 17.5 / 18.8** |
+| steady state: ms/frame mean | 172 | **57** |
+| steady state: copies, submitting thread, refreshes (ms/frame) | 96.3, 79.2, 46.6 | 32.7, 55.1, 28.9 |
+| steady state: "changed after its upload", queue full lines | 5, 195 | **150**, 342 |
+| world entry (45 s): fps p10 / median, copies ms | 1.4 / 4.2, 155.7 | 0.6 / 3.6, 278.4 |
+
+The lows rise sharply in steady state (fewer long frames). World entry is not better in this single pair. Late
+texture changes grow from 5 to 150: whether that is more frames uploading more, or the order of uploads against
+refreshes running beside, is not established yet, and it is the first thing to check before recommending the switch.
+
 ## A reproducible texture defect: a placed view over a copied texture ("HERO LEAD")
 
 Two lines of run 1:
