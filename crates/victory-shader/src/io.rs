@@ -195,6 +195,14 @@ pub struct Io {
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+    raise_with_halves(p, native, &std::cell::OnceCell::new())
+}
+
+fn raise_with_halves<'a>(
+    p: &'a Program,
+    native: &NativeProgram,
+    halves: &std::cell::OnceCell<Halves<'a>>,
+) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
@@ -340,35 +348,9 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         },
         ..Io::default()
     };
-    let defs: std::collections::HashMap<Value, Site> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .insts
-                .iter()
-                .enumerate()
-                .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
-        })
-        .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .phis
-                .iter()
-                .enumerate()
-                .map(move |(i, phi)| (phi.value, (b, i)))
-        })
-        .collect();
-    let halves = Halves {
-        p,
-        defs: &defs,
-        phis: &phis,
-    };
+    // Only a second interpolation half follows SSA definitions. Other
+    // programs need neither index; the first pair still indexes the whole
+    // program, including first halves reached through phis in later blocks.
     let mut first_halves = Vec::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -389,7 +371,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                                 return Err(unsupported(at, "an interpolation operand"));
                             };
                             // The first half's result is this one's old dst.
-                            let interp = halves
+                            let interp = halves.get_or_init(|| Halves::new(p))
                                 .pair(
                                     attr,
                                     inst.read(Reg::V(d)),
@@ -412,7 +394,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                             Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
                             _ => None,
                         };
-                        let interp = halves
+                        let interp = halves.get_or_init(|| Halves::new(p))
                             .pair(&v.src[0], read(2), read(1), &barycentric)
                             .map_err(|what| unsupported(at, what))?;
                         push_pair(&mut io, site, interp, attribute);
@@ -568,11 +550,39 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+    defs: std::collections::HashMap<Value, Site>,
+    phis: std::collections::HashMap<Value, (usize, usize)>,
 }
 
-impl Halves<'_> {
+impl<'a> Halves<'a> {
+    fn new(p: &'a Program) -> Self {
+        let defs = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
+            })
+            .collect();
+        let phis = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block
+                    .phis
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, phi)| (phi.value, (b, i)))
+            })
+            .collect();
+        Self { p, defs, phis }
+    }
+
     /// The interpolation whose second half reads the first half's result
     /// `acc`, the barycentric `j`, and attribute `attr`: every first half
     /// must read the same attribute channel. With j and every first half's
@@ -738,6 +748,143 @@ mod tests {
     }
 
     #[test]
+    fn paired_interpolation_follows_both_sides_of_a_join() {
+        let p = program(&[
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0002, // s_cbranch_scc1 -> second first half
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xBF82_0001, // s_branch -> second half
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            0xF800_180F,
+            0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ]);
+        let halves = std::cell::OnceCell::new();
+        let io = raise_with_halves(&p, &pixel(vec![TEXCOORD], 2), &halves).unwrap();
+        assert!(halves.get().is_some());
+        let [(_, Interp::Interpolated { first, barycentric, .. })] = &io.interps[..] else {
+            panic!("{:?}", io.interps);
+        };
+        assert_eq!(*barycentric, Barycentric::PerspectiveCenter);
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0], first[1]);
+        for &(b, i) in first {
+            assert_eq!(p.blocks[b].insts[i].name(), "v_interp_p1_f32");
+        }
+        assert_eq!(io.exports.len(), 1);
+    }
+
+    #[test]
+    fn compute_io_keeps_system_inputs_without_interpolation() {
+        let p = program(&[0x4A00_0081, S_ENDPGM]); // v_add_nc_u32 v0, 1, v0
+        let mut native = pixel(vec![], 0);
+        native.stage = HwStage::Cs;
+        native.io = StageIo::Cs(crate::native::ComputeIo {
+            rsrc2: 4 << 1 | 1 << 7 | 1 << 8 | 1 << 10 | 2 << 11,
+            threads: [8, 8, 1],
+        });
+        let halves = std::cell::OnceCell::new();
+        let io = raise_with_halves(&p, &native, &halves).unwrap();
+        assert!(halves.get().is_none());
+        let v0 = p.inputs.iter().find(|i| i.0 == Reg::V(0)).unwrap().1;
+        assert_eq!(io.inputs, [(v0, Input::ThreadIdInGroup(0))]);
+        assert_eq!(io.initialized_sgprs, Some(7));
+        assert!(io.interps.is_empty());
+        assert!(io.exports.is_empty());
+    }
+
+    fn raise_eager(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+        let halves = std::cell::OnceCell::new();
+        halves.get_or_init(|| Halves::new(p));
+        raise_with_halves(p, native, &halves)
+    }
+
+    #[test]
+    fn eager_and_lazy_indices_agree_for_valid_and_malformed_interpolation() {
+        let p2_f16 = [0xD75A_0003, 0x040A_0200]; // v_interp_p2_f16 v3, attr0.x, v1, v2
+        for (words, valid) in [
+            (vec![0xC808_0000, 0xC809_0001, S_ENDPGM], true),
+            (vec![0xC808_0000, p2_f16[0], p2_f16[1], S_ENDPGM], true),
+            (vec![0xC809_0001, S_ENDPGM], false),
+            (vec![p2_f16[0], p2_f16[1], S_ENDPGM], false),
+        ] {
+            let p = program(&words);
+            let native = pixel(vec![TEXCOORD], 2);
+            let halves = std::cell::OnceCell::new();
+            let lazy = raise_with_halves(&p, &native, &halves);
+            assert_eq!(lazy.is_ok(), valid, "{words:08X?}: {lazy:?}");
+            assert_eq!(lazy, raise_eager(&p, &native));
+            assert!(halves.get().is_some());
+        }
+    }
+
+    /// Time full I/O raising, with SSA prepared outside the clock. The eager
+    /// baseline runs the same body with its indices populated at the start;
+    /// an interpolation reuses them rather than constructing them twice.
+    #[test]
+    #[ignore = "benchmark"]
+    fn io_raise_without_interpolation_benchmark() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        for instructions in [256, 4096] {
+            let mut words = vec![0x4A00_0081; instructions]; // v_add_nc_u32 v0, 1, v0
+            words.push(S_ENDPGM);
+            let p = program(&words);
+            let mut paired_words = vec![0xC808_0000, 0xC809_0001];
+            paired_words.extend_from_slice(&words);
+            let paired = program(&paired_words);
+            let mut compute = pixel(vec![], 0);
+            compute.stage = HwStage::Cs;
+            compute.io = StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            });
+            let mut vertex = pixel(vec![], 0);
+            vertex.stage = HwStage::Vs;
+            vertex.io = StageIo::Vs { inputs: vec![], outputs: vec![] };
+            let mut mesh = pixel(vec![], 0);
+            mesh.stage = HwStage::Ms;
+            mesh.io = StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![], clip_cntl: 0, threads: 64, max_vertices: 64,
+                max_primitives: 64, topology: 2, lds_bytes: 0,
+            });
+            for (label, p, native, indexed) in [
+                ("compute", &p, compute, false), ("vertex", &p, vertex, false),
+                ("mesh", &p, mesh, false), ("pixel", &p, pixel(vec![], 0), false),
+                ("paired pixel", &paired, pixel(vec![TEXCOORD], 2), true),
+            ] {
+                let halves = std::cell::OnceCell::new();
+                let lazy = raise_with_halves(p, &native, &halves).unwrap();
+                assert_eq!(lazy, raise_eager(p, &native).unwrap());
+                assert_eq!(halves.get().is_some(), indexed);
+                let mut samples = [[Duration::ZERO; 9]; 2];
+                for sample in 0..9 {
+                    // Alternate order to reduce bias from temperature or scheduling.
+                    for eager in [sample % 2 == 0, sample % 2 != 0] {
+                        let start = Instant::now();
+                        for _ in 0..128 {
+                            let result = if eager {
+                                raise_eager(black_box(p), black_box(&native))
+                            } else {
+                                raise(black_box(p), black_box(&native))
+                            };
+                            black_box(result.unwrap());
+                        }
+                        samples[usize::from(eager)][sample] = start.elapsed() / 128;
+                    }
+                }
+                for mode in &mut samples {
+                    mode.sort_unstable();
+                }
+                println!("{label}, {instructions} instructions: eager {:?}, lazy {:?} per raise (median)",
+                    samples[1][4], samples[0][4]);
+            }
+        }
+    }
+
+    #[test]
     fn unpaired_or_unknown_interpolation_fails() {
         // p2 alone: its old dst is no p1's result.
         let lone = program(&[0xC809_0001, S_ENDPGM]); // v_interp_p2_f32 v2, v1, attr0.x
@@ -804,7 +951,8 @@ mod tests {
             0x0202_0202,
             S_ENDPGM,
         ]);
-        let io = raise(
+        let halves = std::cell::OnceCell::new();
+        let io = raise_with_halves(
             &p,
             &pixel(
                 vec![PsInput {
@@ -813,8 +961,10 @@ mod tests {
                 }],
                 2,
             ),
+            &halves,
         )
         .unwrap();
+        assert!(halves.get().is_none());
         assert!(matches!(&io.interps[..], [(_, Interp::Weighted { .. })]));
     }
 
