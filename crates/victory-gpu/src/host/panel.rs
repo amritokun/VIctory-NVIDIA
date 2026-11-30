@@ -319,6 +319,40 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
     }
 }
 
+/// The `VRAM` row: the card's memory in use of the budget the layer takes, then — where the
+/// texture queue weighs a line at all — what it weighs against that line (`TEX`, the use it is
+/// judged by, which includes the room it keeps for card copies and render targets, over the line
+/// it refuses at), and the PC's shared memory in use, which is what grows when the card spills.
+///
+/// It must fit [`COLUMNS`]: past that the box draws nothing more of the line.
+fn vram_row(budget: u64, used: u64, shared: u64, queue: Option<(u64, u64)>) -> String {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    match queue {
+        Some((weighed, line)) => format!(
+            "VRAM {:.1}/{:.1} GB  TEX {:.1}/{:.1} SH {:.1}",
+            gb(used),
+            gb(budget),
+            gb(weighed),
+            gb(line),
+            gb(shared)
+        ),
+        None => format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+    }
+}
+
+/// What the texture queue weighs and the line it weighs it against, for the `VRAM` row, on the
+/// platform where it weighs one. `None` also where [`crate::resource::room`] consults no line:
+/// no budget from the system, or `VICTORY_TEXTURE_BUDGET_MB` set.
+#[cfg(windows)]
+fn queue_pair(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
+    crate::resource::queue_against_line(memory)
+}
+
+#[cfg(not(windows))]
+fn queue_pair(_memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
+    None
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds,
 /// `output` the picture's size.
@@ -350,7 +384,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        vram_row(budget, used, shared, queue_pair(host.video_memory())),
         cpu,
         free,
         format!("THIS PANEL {:.0} US A FRAME", cost),
@@ -1048,6 +1082,29 @@ mod tests {
         for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
         }
+    }
+
+    /// The VRAM row fits the box with the queue's pair on it, and says what it is when the queue
+    /// weighs no line. `COLUMNS` is 40: past that the box draws nothing more of the line.
+    #[test]
+    fn the_vram_row_fits_the_box() {
+        const MIB: u64 = 1 << 20;
+        // A 7,256 MiB budget (a real 8 GB card): the queue weighed at 12.1 GiB against its
+        // 6,275 MiB line -- the state where it has already stopped admitting textures.
+        for (budget, used, shared, queue) in [
+            (7256 * MIB, 9366 * MIB, 500 * MIB, Some((12390 * MIB, 6275 * MIB))),
+            (11229 * MIB, 11000 * MIB, 0, Some((11229 * MIB, 9988 * MIB))),
+            (24 << 30, 20 << 30, 1023 * MIB, Some((21 << 30, 21 << 30))),
+        ] {
+            let row = super::vram_row(budget, used, shared, queue);
+            assert!(row.len() <= COLUMNS as usize, "{row}");
+            assert!(row.contains("TEX"), "{row}");
+        }
+        // No budget from the system, or `VICTORY_TEXTURE_BUDGET_MB` set: `room()` consults no
+        // line, and the row must not invent one.
+        let plain = super::vram_row(0, 0, 0, None);
+        assert!(plain.len() <= COLUMNS as usize, "{plain}");
+        assert!(plain.contains("SHARED") && !plain.contains("TEX"), "{plain}");
     }
 
     #[test]

@@ -2084,11 +2084,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // host texture: those draw black while the normal queue fills the
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            let credited = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept(memory)
-                < line;
+            let line = refusal_line(budget);
+            let credited = queue_use(memory) < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
             // `=0` as before). Ported from readmet3xt-lab/foxhound commit
@@ -2503,7 +2500,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
             // kept inside the 72% line, and the texture bytes that count
             // toward first uploads. Logging only the raw line made the
             // starvation look like it began 20 seconds later than it did.
-            room_line(budget).saturating_sub(face_headroom_bytes()),
+            refusal_line(budget),
             KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
         ]
         .map(|bytes| bytes >> 20),
@@ -2564,6 +2561,43 @@ fn face_headroom_bytes() -> u64 {
             .clamp(0, 512)
             << 20
     })
+}
+
+/// The card's use, in bytes of a budget of `budget`, at which [`room`] stops
+/// admitting new host copies of textures: [`room_line`] less the headroom
+/// kept for faces ([`face_headroom_bytes`]). The F3 panel shows this number
+/// (`TEX ...`), so it reads against the line the queue actually refuses at
+/// rather than the bare share of the budget.
+#[cfg(windows)]
+pub(crate) fn refusal_line(budget: u64) -> u64 {
+    room_line(budget).saturating_sub(face_headroom_bytes())
+}
+
+/// What [`room`] weighs against [`refusal_line`], in bytes: the card's use,
+/// less what lies free in texture blocks, plus what is kept for card copies
+/// of title buffers and for the render targets a world makes in its first
+/// frame. The F3 panel shows this too, because the use it is compared with
+/// is not the same number the system reports.
+#[cfg(windows)]
+pub(crate) fn queue_use(memory: Option<[u64; 4]>) -> u64 {
+    let Some([_budget, used, ..]) = memory else { return 0 };
+    used.saturating_sub(crate::pool::texture_room())
+        + crate::shadow::card_room_kept()
+        + targets_room_kept(memory)
+}
+
+/// `(what [`room`] weighs, the line it weighs it against)` in bytes, for the
+/// F3 panel: `None` where `room` consults no line at all — no budget from the
+/// system, or `VICTORY_TEXTURE_BUDGET_MB` set, which weighs the textures' own
+/// bytes instead ([`room_terms`] returns `None` for the same two cases).
+#[cfg(windows)]
+pub(crate) fn queue_against_line(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
+    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+        return None;
+    }
+    let memory = memory?;
+    let [budget, ..] = memory;
+    Some((queue_use(Some(memory)), refusal_line(budget)))
 }
 
 /// The line [`room`] weighs the card's use against, in bytes of a budget
@@ -2973,7 +3007,7 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            let line = refusal_line(budget);
             crate::host::vram_keep_below(budget, used, line)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
