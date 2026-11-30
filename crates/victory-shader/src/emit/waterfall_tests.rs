@@ -16,6 +16,12 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_as(words, buffers, true)
+}
+
+/// [`build`]; `plain`: the program has one access with each lane's own heap
+/// index and no wave operation (what write marks add to).
+fn build_as(words: &[u32], buffers: bool, plain: bool) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -73,7 +79,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     .expect("lower");
     // One access with each lane's own heap index, no wave operation.
     assert_eq!(lowered.nonuniform_handles, 1);
-    assert!(!lowered.wave_ops);
+    assert!(!lowered.wave_ops || !plain);
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -238,6 +244,125 @@ fn lanes_load_from_the_buffer_their_nested_arms_chose() {
             })
             .collect();
         assert_eq!(got, want, "{label}");
+    }
+}
+
+/// [`run`] for a program with write marks: the view at the title's slot 2
+/// (the UAV) has base bit `base` and phase `phase` in the marks' table. The
+/// UAV's dwords and the bitmap's, per device that ran.
+fn run_marked(shader: &HostShader, views: &[View], base: u32, phase: u32) -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
+    use super::shader::{SLOT_VIEW_MARKS, SLOT_VIEW_WRITES, VIEW_MARK_NONE};
+    assert_eq!(shader.root_srvs, [SLOT_VIEW_MARKS]);
+    assert_eq!(shader.root_uavs, [SLOT_VIEW_WRITES]);
+    let samplers = [D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }];
+    // Two dwords a slot; the slots beside the UAV's mark nothing. (The bitmap
+    // whole: a mark that should not be made lands in its last bit.)
+    let mut table = vec![VIEW_MARK_NONE, 0, VIEW_MARK_NONE, 0, base, phase, VIEW_MARK_NONE, 0];
+    table.resize(16, 0);
+    let mut out = Vec::new();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match Host::new(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(p) => p,
+            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        // (Root views follow the user data by slot, a slot's SRV before its UAV.)
+        let words = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud)),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                        (2, Root::Uav(vec![0; (super::shader::VIEW_WRITE_BITS / 32) as usize])),
+                    ],
+                    views,
+                    samplers: &samplers,
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(words.len(), 2, "{label}: the view and the bitmap");
+        out.push((label, words[0].clone(), words[1].clone()));
+    }
+    out
+}
+
+/// With write marks on a store through an unordered buffer view of a
+/// table sets the bits of the 64 KiB pages it writes, by the base and phase
+/// the host's table has for the view's slot, and no other; with a base of
+/// none it sets nothing; and the store itself is as without. One lane of a
+/// wave marking for those with the same bit, and every lane for itself,
+/// leave the same bits. With them off the program has neither view.
+#[test]
+fn stores_through_a_tables_view_mark_their_pages() {
+    use super::lower::marks::{MARK_LEAD_OFF, VIEW_MARKS_HERE};
+    use super::shader::{SLOT_VIEW_MARKS, SLOT_VIEW_WRITES, VIEW_MARK_NONE};
+    use crate::resource::tests::WATERFALL_JOINED_BUFFER_WAVE32;
+    let off = build(WATERFALL_JOINED_BUFFER_WAVE32, true);
+    assert!(!off.root_srvs.contains(&SLOT_VIEW_MARKS) && !off.root_uavs.contains(&SLOT_VIEW_WRITES));
+    VIEW_MARKS_HERE.set(Some(true));
+    let on = build_as(WATERFALL_JOINED_BUFFER_WAVE32, true, false);
+    MARK_LEAD_OFF.set(true);
+    let each = build_as(WATERFALL_JOINED_BUFFER_WAVE32, true, false);
+    MARK_LEAD_OFF.set(false);
+    VIEW_MARKS_HERE.set(None);
+    assert_ne!(on.dxil, off.dxil);
+    assert_ne!(on.dxil, each.dxil);
+
+    let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
+    let second: Vec<u32> = (0..32).map(|i| 200 + i).collect();
+    let views = [
+        View::Buffer { data: &first, stride: Stride::Structured(4) },
+        View::Buffer { data: &second, stride: Stride::Structured(4) },
+        View::RawUav(32),
+    ];
+    // What the program stores: lanes below 24 their dword, at 4 * lane.
+    let stored: Vec<u32> = (0..32).map(|l| match l { 0..16 => 100 + l, 16..24 => 200 + l, _ => 0 }).collect();
+    let bits = |bitmap: &[u32]| -> Vec<u32> { (0..32 * bitmap.len() as u32).filter(|&n| bitmap[(n / 32) as usize] >> (n % 32) & 1 != 0).collect() };
+    for (name, shader) in [("one lane marks", &on), ("every lane marks", &each)] {
+        // All of it in the view's first page: one bit.
+        for (label, got, bitmap) in run_marked(shader, &views, 100, 0) {
+            assert_eq!(got, stored, "{name}, {label}");
+            assert_eq!(bits(&bitmap), [100], "{name}, {label}");
+        }
+        // The view begins 40 bytes before a page's end: lanes below 10 write
+        // the first page, the others the next.
+        for (label, got, bitmap) in run_marked(shader, &views, 100, 65536 - 40) {
+            assert_eq!(got, stored, "{name}, {label}");
+            assert_eq!(bits(&bitmap), [100, 101], "{name}, {label}");
+        }
+        // And 94 before: only the last byte of the last lane.s dword lies in
+        // the next page.
+        for (label, _, bitmap) in run_marked(shader, &views, 7, 65536 - 94) {
+            assert_eq!(bits(&bitmap), [7, 8], "{name}, {label}");
+        }
+        // Past the first page whole: only the second bit.
+        for (label, _, bitmap) in run_marked(shader, &views, 300, 3 * 65536) {
+            assert_eq!(bits(&bitmap), [303], "{name}, {label}");
+        }
+        // A view the host has no bits for.
+        for (label, got, bitmap) in run_marked(shader, &views, VIEW_MARK_NONE, 0) {
+            assert_eq!(got, stored, "{name}, {label}");
+            assert_eq!(bits(&bitmap), [0u32; 0], "{name}, {label}");
+        }
     }
 }
 

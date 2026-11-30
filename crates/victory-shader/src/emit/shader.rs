@@ -74,6 +74,29 @@ pub const SLOT_SAMPLED: u8 = 251;
 /// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
 /// (the largest host view heap, raw twins included).
 pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// With write marks (`lower/marks.rs`, on when the host asks): the root SRV
+/// `t<SLOT_VIEW_MARKS>` in [`ROOT_CBV_SPACE`], two dwords for each title slot
+/// of the view heap ([`SLOT_STRIDES_COUNT`] of them, as the stride tables
+/// have): a base bit and a phase (0 to 65535). A write of byte `x` of the
+/// unordered buffer view at that slot (its offset in the view: an element
+/// times the stride plus the offset) sets bit `base + ((phase + x) >> 16)`
+/// of [`SLOT_VIEW_WRITES`], for the write's first and last byte, at most bit
+/// [`VIEW_WRITE_BITS`] - 1. Base [`VIEW_MARK_NONE`]: nothing is marked. The
+/// host gives each copy of title memory it wants told of a run of bits, one
+/// for each 64 KiB of title memory it touches, and a view the bit of its
+/// first byte's page as base with that byte's offset in the page as phase.
+pub const SLOT_VIEW_MARKS: u8 = 249;
+/// The root UAV `u<SLOT_VIEW_WRITES>` in [`ROOT_CBV_SPACE`]: the bitmap of
+/// [`VIEW_WRITE_BITS`] bits that [`SLOT_VIEW_MARKS`] speaks of. A program
+/// that has it marks every store and atomic it makes through an unordered
+/// buffer view from the heap; those through root views and at computed
+/// addresses it does not.
+pub const SLOT_VIEW_WRITES: u8 = 249;
+/// A [`SLOT_VIEW_MARKS`] base that marks nothing.
+pub const VIEW_MARK_NONE: u32 = u32::MAX;
+/// Bits of the [`SLOT_VIEW_WRITES`] bitmap: 256 GiB of title memory in
+/// copies at a bit for each 64 KiB. The last is a sink for what lies past.
+pub const VIEW_WRITE_BITS: u32 = 1 << 22;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
