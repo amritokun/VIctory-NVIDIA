@@ -2015,7 +2015,7 @@ extern "system" fn clear_dsv(
 /// What a clear of an unordered access view sets: four integers or four
 /// floats.
 #[derive(Clone, Copy)]
-enum ClearValues {
+pub(crate) enum ClearValues {
     Uint([u32; 4]),
     Float([f32; 4]),
 }
@@ -2132,7 +2132,7 @@ impl ClearViews {
 }
 
 #[cfg(windows)]
-fn clear_uav_on_host(
+pub(crate) fn clear_uav_on_host(
     list: &crate::host::HostList,
     resource: This,
     desc: Option<[u32; 10]>,

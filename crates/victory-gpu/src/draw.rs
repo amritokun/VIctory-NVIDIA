@@ -1542,6 +1542,12 @@ pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
+static UNEXPECTED_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Draws and dispatches dropped for reasons other than an intentional skip.
+pub(crate) fn unexpected_drops() -> u64 {
+    UNEXPECTED_DROPS.load(Ordering::Relaxed)
+}
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
@@ -1563,8 +1569,6 @@ enum Why {
     Bind,
     Index,
     Rects,
-    // (Only diagnostics builds skip pipelines.)
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     Skipped,
 }
 
@@ -1580,7 +1584,7 @@ pub(crate) const DROP_WHY_NAMES: [&str; 11] = [
     "bind",
     "index buffer without a host copy",
     "rectangles",
-    "skipped",
+    "intentionally skipped",
 ];
 
 static DROP_WHY: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
@@ -1602,9 +1606,16 @@ fn why_unset(w: Why) {
 }
 
 /// Counts a drop, under the cause last named on this thread.
-fn count_drop() {
+fn count_drop(pipeline: This) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
-    let w = WHY.replace(Why::Other as u8);
+    let mut w = WHY.replace(Why::Other as u8);
+    if w == Why::NoPipeline as u8 && crate::pipeline::left_out(pipeline) {
+        w = Why::Skipped as u8;
+    }
+    let intentional = w == Why::Builder as u8 || w == Why::Skipped as u8;
+    if !intentional {
+        UNEXPECTED_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
     DROP_WHY[usize::from(w).min(DROP_WHY.len() - 1)].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -4841,14 +4852,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             why(Why::Skipped);
-            count_drop();
+            count_drop(self.pipeline as This);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             why(Why::Builder);
-            count_drop();
+            count_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4862,7 +4873,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             why(Why::NoPipeline);
-            count_drop();
+            count_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4875,11 +4886,12 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            self.zero_miss_output(list, p);
             return;
         }
         if !self.bind(list, p, true) {
             why_unset(Why::Bind);
-            count_drop();
+            count_drop(self.pipeline as This);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4957,6 +4969,66 @@ impl State {
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// In place of a left-out dispatch of the reflections' miss program: its
+    /// output (`crate::ambient::MISS_LIGHT`) cleared to zero, so the texels
+    /// the screen-space resolve does not write afterwards hold no reflection
+    /// instead of earlier frames' bytes (coloured blocks and white frost on
+    /// glass, #2440, #2464). `VICTORY_RAYMISS_ZERO=0`: left as it is, as before.
+    fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_ZERO").is_none_or(|v| v != "0")) {
+            return;
+        }
+        let (slot, offset) = crate::ambient::MISS_LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        // The unordered view at a table place, as the title placed it.
+        let unordered_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(resource, _, desc) => Some((resource, desc)),
+                _ => None,
+            }
+        };
+        let usual = t
+            .used
+            .iter()
+            .any(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))
+            .then(|| unordered_at((slot, offset)))
+            .flatten();
+        // Variants of the program bind the rays' image elsewhere in their
+        // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+        let found = usual.or_else(|| {
+            const R11G11B10_FLOAT: i32 = 26;
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
+                .find(|&(resource, _)| {
+                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                    })
+                })
+        });
+        let Some((resource, desc)) = found else {
+            once!("reflections' miss program without a rays' image in its tables: not cleared");
+            return;
+        };
+        if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
+            once!("reflections' miss program left out: its output cleared to zero instead (VICTORY_RAYMISS_ZERO=0: not)");
+        } else {
+            once!("reflections' miss program left out: its output could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
+        }
+        // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
+        self.host_heaps_set = false;
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5610,7 +5682,7 @@ impl State {
             false
         };
         if !ran {
-            count_drop();
+            count_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6281,7 +6353,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            count_drop();
+            count_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6468,7 +6540,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            count_drop();
+            count_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6709,7 +6781,9 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
+            self::why(Why::Skipped);
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            self.zero_miss_output(list, p);
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
