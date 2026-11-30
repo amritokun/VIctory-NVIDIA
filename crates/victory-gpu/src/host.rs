@@ -2755,6 +2755,92 @@ fn split_submit() -> usize {
     })
 }
 
+/// Where a submission's lists are cut into ExecuteCommandLists calls: at the
+/// first list of each run that begins another part (`parts`, run numbers),
+/// and with `per` > 0 ([`split_submit`]) at every `per`-th run as well.
+/// `firsts` says where each run's lists begin in the `lists` lists, its
+/// prelude first, so no cut parts a run from its prelude; what follows the
+/// last run (the compare of copies in the card's memory, a timeline stamp)
+/// goes with the last call, and the one signal follows that. One place for
+/// all three ways a submission is sent: [`Host::submit`]'s send-ahead and
+/// in-order paths, and [`Host::send_published`] with `VICTORY_SUBMIT_SPLIT=1`,
+/// which cut only at parts while the other two split, so four published runs
+/// with `VICTORY_SPLIT_SUBMIT=2` still went as one call. With `per` = 0 the
+/// cuts are the parts', exactly as before the switch.
+fn send_cuts(firsts: &[usize], parts: &[usize], lists: usize, per: usize) -> Vec<usize> {
+    let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+    if per > 0 {
+        cuts.extend(firsts.iter().copied().skip(per).step_by(per));
+        cuts.retain(|&c| c > 0 && c < lists);
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
+    cuts
+}
+
+#[cfg(test)]
+mod send_cuts_tests {
+    use super::send_cuts;
+
+    /// The calls the cuts make of `lists` lists, as the senders loop them.
+    fn calls(cuts: &[usize], lists: usize) -> Vec<std::ops::Range<usize>> {
+        let mut from = 0;
+        cuts.iter()
+            .copied()
+            .chain([lists])
+            .map(|to| {
+                let call = from..to;
+                from = to;
+                call
+            })
+            .collect()
+    }
+
+    /// Four runs by two, with no parts, go as two calls; a run's prelude
+    /// goes in its run's call, and the compare behind the last run in the
+    /// last call, so the one signal behind the calls follows every list.
+    #[test]
+    fn four_runs_by_two_go_as_two_calls_each_run_with_its_prelude() {
+        // Preludes ahead of runs 0 and 2, the compare behind run 3:
+        // [p0, l0, l1, p2, l2, l3, check].
+        let firsts = [0, 2, 3, 5];
+        let cuts = send_cuts(&firsts, &[], 7, 2);
+        assert_eq!(cuts, [3]);
+        let made = calls(&cuts, 7);
+        assert_eq!(made, [0..3, 3..7]);
+        assert!(made.iter().all(|call| !call.is_empty()));
+        // Switched off, or more runs a call than there are: one call.
+        assert!(send_cuts(&firsts, &[], 7, 0).is_empty());
+        assert!(send_cuts(&firsts, &[], 7, 4).is_empty());
+        // By one: every run but the first begins a call.
+        assert_eq!(calls(&send_cuts(&firsts, &[], 7, 1), 7), [0..2, 2..3, 3..5, 5..7]);
+    }
+
+    /// Part boundaries stay, alone exactly as before the switch, and a run
+    /// that is both a part's first and an N-th is cut at once.
+    #[test]
+    fn part_boundaries_stay_and_meet_the_nth_runs_once() {
+        let firsts = [0, 2, 3, 5];
+        assert_eq!(send_cuts(&firsts, &[2], 7, 0), [3]);
+        assert_eq!(send_cuts(&firsts, &[2], 7, 2), [3]);
+        assert_eq!(send_cuts(&firsts, &[1], 7, 2), [2, 3]);
+        assert_eq!(send_cuts(&firsts, &[3], 7, 2), [3, 5]);
+        // A part past the runs is no cut.
+        assert_eq!(send_cuts(&firsts, &[9], 7, 2), [3]);
+    }
+
+    /// The timeline's lists ahead of and behind a submission (diagnostics)
+    /// move every run's first list by one: the one ahead goes with the
+    /// first run, the one behind with the last.
+    #[test]
+    fn a_list_ahead_of_the_runs_goes_with_the_first_call() {
+        // [front, p0, l0, l1, p2, l2, l3, check, behind].
+        let firsts = [1, 3, 4, 6];
+        let cuts = send_cuts(&firsts, &[], 9, 2);
+        assert_eq!(calls(&cuts, 9), [0..4, 4..9]);
+    }
+}
+
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
@@ -8579,7 +8665,7 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let cuts = send_cuts(&h.firsts, &h.parts, h.lists.len(), split_submit());
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -9231,13 +9317,7 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let mut cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            if let n @ 1.. = split_submit() {
-                cuts.extend(firsts.iter().copied().skip(n).step_by(n));
-                cuts.retain(|&c| c > 0 && c < lists.len());
-                cuts.sort_unstable();
-                cuts.dedup();
-            }
+            let cuts = send_cuts(&firsts, &parts, lists.len(), split_submit());
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -9305,11 +9385,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
-        let split_cuts: Vec<usize> = match split_submit() {
-            0 => Vec::new(),
-            _ if groups.len() != 1 => Vec::new(),
-            n => firsts.iter().copied().skip(n).step_by(n).filter(|&c| c > 0 && c < lists.len()).collect(),
-        };
+        let split_cuts = if groups.len() == 1 { send_cuts(&firsts, &[], lists.len(), split_submit()) } else { Vec::new() };
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
