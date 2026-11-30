@@ -51,6 +51,10 @@ pub(super) fn take() -> Option<usize> {
         return None;
     }
     let at = NEXT.fetch_add(1, Ordering::Relaxed);
+    // A long capture (600 frames) can run out: said once, not left to guess.
+    if at == MOST {
+        tracing::warn!(limit = MOST, "timeline GPU timestamp limit reached; later submissions lack GPU timestamps");
+    }
     (at < MOST).then_some(at)
 }
 

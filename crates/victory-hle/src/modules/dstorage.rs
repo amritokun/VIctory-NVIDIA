@@ -176,8 +176,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
+    // Goes through `files`, so paths on our virtual drives work too (and
+    // the file trace has it as DirectStorage's).
+    let handle = super::files::create_file_as(
+        "dstorage",
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -204,6 +206,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let path = kept.encode_utf16().collect();
     let file = File { files, path, name: kept.clone() };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
+    // The title's requests name the file object, not the handle.
+    if super::file_trace::on() {
+        super::file_trace::alias(handle as usize, file as usize);
+    }
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -1865,6 +1871,9 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    if request.options & MEMORY_SOURCE == 0 && super::file_trace::on() {
+        super::file_trace::access("dstorage", false, request.source as usize, request.offset, request.source_size.into());
+    }
     let note = Note::enqueued(&request);
     queue(this, Command::Read(Read { request, note }));
 }

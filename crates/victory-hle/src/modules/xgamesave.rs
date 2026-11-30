@@ -566,6 +566,12 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            // The file trace: a blob is a file of the title's too.
+            #[cfg(windows)]
+            if super::file_trace::on() {
+                let path = format!("save:{}/{name}", c.name);
+                super::file_trace::opened("xgamesave", &path, None, &format!("read size={}", data.len()), None);
+            }
             Ok((name, data))
         })
         .collect()
@@ -929,6 +935,11 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
+    #[cfg(windows)]
+    if super::file_trace::on() {
+        let path = format!("save:{}/{name}", update.name);
+        super::file_trace::opened("xgamesave", &path, None, &format!("write size={}", data.len()), None);
+    }
     update.changes.push((name, Some(data)));
     S_OK
 }
