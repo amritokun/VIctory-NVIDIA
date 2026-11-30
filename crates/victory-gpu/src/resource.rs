@@ -1953,7 +1953,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            if !FirstUploadBudget::deferred() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         r.host.twin_tried.store(false, Relaxed);
@@ -2215,6 +2217,57 @@ fn first_upload_allowance_mb() -> u64 {
             .unwrap_or(128)
             .clamp(0, 512)
     })
+}
+
+#[cfg(windows)]
+thread_local! {
+    static FIRST_UPLOAD_BUDGET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The background pass can admit a first upload based on the title's
+/// footprint and free space in the texture pool. Check again at allocation:
+/// placement can fail to find a usable range, and a new heap costs 64 MiB
+/// even if the texture fits in a few KiB (#3374).
+/// `VICTORY_FIRST_UPLOAD_VRAM_GUARD=0` restores the earlier admission for A/B runs.
+#[cfg(windows)]
+pub(crate) struct FirstUploadBudget(Option<bool>);
+
+#[cfg(windows)]
+impl FirstUploadBudget {
+    pub(crate) fn new() -> Self {
+        Self(FIRST_UPLOAD_BUDGET.replace(Some(false)))
+    }
+
+    /// Serialize first-upload budget checks with the allocations they admit.
+    pub(crate) fn lock_growth() -> Option<std::sync::MutexGuard<'static, ()>> {
+        static GROWTH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        FIRST_UPLOAD_BUDGET.get().is_some().then(|| GROWTH.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn deferred() -> bool {
+        FIRST_UPLOAD_BUDGET.get() == Some(true)
+    }
+
+    fn defer(bytes: u64) {
+        FIRST_UPLOAD_BUDGET.set(Some(true));
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1024) {
+            tracing::info!(bytes, deferred = n, "first texture uploads waiting for a new allocation to fit the video memory budget");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FirstUploadBudget {
+    fn drop(&mut self) {
+        FIRST_UPLOAD_BUDGET.set(self.0);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn first_upload_growth_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
+    memory.is_none_or(|[budget, used, ..]| bytes <= budget.saturating_sub(used))
 }
 
 /// A small, hard-capped allowance over the normal texture room line, spent
@@ -4294,6 +4347,16 @@ fn host_texture_as(
             )
         }
     } else {
+        let growth = if fills(desc) { FirstUploadBudget::lock_growth() } else { None };
+        if growth.is_some() {
+            // SAFETY: the host layout in d matches D3D12_RESOURCE_DESC.
+            let desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)) };
+            if info.SizeInBytes != u64::MAX && !first_upload_growth_fits(host.video_memory(), info.SizeInBytes) {
+                FirstUploadBudget::defer(info.SizeInBytes);
+                return None;
+            }
+        }
         // Never without zeros: unordered access (`VICTORY_NOT_ZEROED`).
         let level = if fills(desc) {
             1
@@ -6939,6 +7002,34 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_upload_charges_the_actual_allocation() {
+        let mib = 1 << 20;
+        let budget = 7031 * mib;
+        let near = Some([budget, budget - 32 * mib, 0, 0]);
+        assert!(!super::first_upload_growth_fits(near, 64 * mib));
+        assert!(super::first_upload_growth_fits(near, mib));
+        let over = Some([budget, 8844 * mib, 0, 0]);
+        assert!(!super::first_upload_growth_fits(over, 64 * mib));
+        assert!(!super::first_upload_growth_fits(over, mib));
+        assert!(super::first_upload_growth_fits(None, 64 * mib));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_upload_deferral_does_not_mark_later_allocations() {
+        use super::FirstUploadBudget;
+        assert!(FirstUploadBudget::lock_growth().is_none());
+        {
+            let _budget = FirstUploadBudget::new();
+            FirstUploadBudget::defer(64 << 20);
+            assert!(FirstUploadBudget::deferred());
+        }
+        assert!(!FirstUploadBudget::deferred());
+        assert!(FirstUploadBudget::lock_growth().is_none());
     }
 
     /// Once render targets settle, their reserve must stop vetoing the first
