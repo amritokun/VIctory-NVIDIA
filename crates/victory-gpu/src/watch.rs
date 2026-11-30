@@ -1105,6 +1105,11 @@ impl AskedFirst {
     pub(crate) fn wait(self) {
         let done = &*self.0;
         let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *made {
+            return;
+        }
+        use crate::host::gaps::{SubmitPhase, submit_phase};
+        let _phase = submit_phase(SubmitPhase::AskAuxWait);
         while !*made {
             made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
         }
@@ -1141,13 +1146,18 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
             .ok()
             .map(|_| Mutex::new(send))
     });
+    let inline = |job: Job| {
+        use crate::host::gaps::{SubmitPhase, submit_phase};
+        let _phase = submit_phase(SubmitPhase::AskInline);
+        job();
+    };
     match thread {
         Some(send) => {
             if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
-                (job.0)();
+                inline(job.0);
             }
         }
-        None => job(),
+        None => inline(job),
     }
     AskedFirst(done)
 }

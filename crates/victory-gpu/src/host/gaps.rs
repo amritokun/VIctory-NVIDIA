@@ -1,4 +1,10 @@
 //! Partition the fence observer's empty time using the last observed lane state.
+//! With VICTORY_QUEUE_GAPS=1, the submit bins also partition `submit_work`.
+//! They time the submission owner at phase boundaries. An auxiliary ask only
+//! counts while the owner waits for it. Refresh includes batched front/ahead
+//! and flush work (including clean checks and time waiting for helpers).
+//! List walking, individual refreshes outside those batches, ask cleanup,
+//! and copy-back remain in the rest bin. These are observed wall times.
 #[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 
@@ -35,6 +41,14 @@ pub(crate) enum Change {
     Resume,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubmitPhase {
+    Rest,
+    AskInline,
+    AskAuxWait,
+    Refresh,
+}
+
 struct Clock {
     last: u64,
     empty: bool,
@@ -43,6 +57,10 @@ struct Clock {
     lane: Lane,
     // The first seven indices are Lane, the last is marked submit work.
     bins: [u64; 8],
+    submit_phase: SubmitPhase,
+    submit_bins: [u64; 4],
+    #[cfg(windows)]
+    owner: Option<std::thread::ThreadId>,
 }
 
 impl Clock {
@@ -54,13 +72,33 @@ impl Clock {
             parked: false,
             lane: Lane::Unknown,
             bins: [0; 8],
+            submit_phase: SubmitPhase::Rest,
+            submit_bins: [0; 4],
+            #[cfg(windows)]
+            owner: None,
         }
     }
     fn advance(&mut self, now: u64) {
         if self.empty {
-            self.bins[if self.working { 7 } else { self.lane as usize }] += now - self.last;
+            let elapsed = now - self.last;
+            if self.working {
+                self.bins[7] += elapsed;
+                self.submit_bins[self.submit_phase as usize] += elapsed;
+            } else {
+                self.bins[self.lane as usize] += elapsed;
+            }
         }
         self.last = now;
+    }
+
+    fn phase(&mut self, now: u64, phase: SubmitPhase) -> SubmitPhase {
+        self.advance(now);
+        std::mem::replace(&mut self.submit_phase, phase)
+    }
+
+    fn take_bins(&mut self, now: u64) -> ([u64; 8], [u64; 4]) {
+        self.advance(now);
+        (std::mem::take(&mut self.bins), std::mem::take(&mut self.submit_bins))
     }
     fn change(&mut self, now: u64, change: Change) {
         self.advance(now);
@@ -101,17 +139,50 @@ pub(crate) fn change(change: Change) {
             Change::Resume if clock.parked => crate::timeline::point("lane resumed", 0),
             _ => (),
         }
-        clock.change(super::now_us(), change);
+        let now = super::now_us();
+        if let Change::Work(true) = change {
+            let owner = std::thread::current().id();
+            if clock.owner != Some(owner) {
+                clock.phase(now, SubmitPhase::Rest);
+                clock.owner = Some(owner);
+            }
+        }
+        clock.change(now, change);
     }
+}
+
+#[cfg(windows)]
+pub(crate) struct PhaseGuard(Option<SubmitPhase>);
+
+#[cfg(windows)]
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0 {
+            let _ = phase_on_owner(previous);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn phase_on_owner(phase: SubmitPhase) -> Option<SubmitPhase> {
+    let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if clock.owner != Some(std::thread::current().id()) || clock.submit_phase == phase {
+        return None;
+    }
+    Some(clock.phase(super::now_us(), phase))
+}
+
+#[cfg(windows)]
+pub(crate) fn submit_phase(phase: SubmitPhase) -> PhaseGuard {
+    PhaseGuard(if enabled() { phase_on_owner(phase) } else { None })
 }
 
 #[cfg(windows)]
 pub(super) fn report() {
     if enabled() {
-        let bins = {
+        let (bins, submit_bins) = {
             let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
-            clock.advance(super::now_us());
-            std::mem::take(&mut clock.bins)
+            clock.take_bins(super::now_us())
         };
         let [
             unknown,
@@ -123,6 +194,7 @@ pub(super) fn report() {
             notified,
             submit_work,
         ] = bins;
+        let [submit_rest, submit_ask_inline, submit_ask_aux_wait, submit_refresh] = submit_bins;
         tracing::info!(
             unknown,
             no_entries,
@@ -132,6 +204,10 @@ pub(super) fn report() {
             mixed,
             notified,
             submit_work,
+            submit_rest,
+            submit_ask_inline,
+            submit_ask_aux_wait,
+            submit_refresh,
             observed_empty = bins.iter().sum::<u64>(),
             "graphics queue gap window (microseconds)"
         );
@@ -141,6 +217,30 @@ pub(super) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_phases_partition_empty_work_across_reports() {
+        use SubmitPhase::*;
+        let mut c = Clock::new();
+        c.change(5, Change::Work(true));
+        c.phase(7, AskInline);
+        c.change(10, Change::Empty(true));
+        c.phase(14, Rest);
+        c.phase(18, AskAuxWait);
+        let (bins, parts) = c.take_bins(20);
+        assert_eq!(bins, [0, 0, 0, 0, 0, 0, 0, 10]);
+        assert_eq!(parts, [4, 4, 2, 0]);
+        c.phase(22, Rest);
+        let prior = c.phase(24, Refresh);
+        c.change(26, Change::Work(false));
+        c.change(28, Change::Work(true));
+        c.phase(30, prior);
+        c.change(31, Change::Empty(false));
+        c.phase(33, AskInline);
+        let (bins, parts) = c.take_bins(35);
+        assert_eq!(bins, [2, 0, 0, 0, 0, 0, 0, 9]);
+        assert_eq!(parts, [3, 0, 2, 4]);
+    }
     #[test]
     fn delayed_recording_wake_and_submit_overlap_partition_two_windows() {
         let mut c = Clock::new();
