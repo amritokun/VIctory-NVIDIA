@@ -1,5 +1,5 @@
 use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
-use super::super::bitcode::pred;
+use super::super::bitcode::{Module, pred};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -903,6 +903,90 @@ fn waterfall_loops_over_descriptors_joined_per_lane_sample_with_each_lanes_own()
         assert_eq!(l.nonuniform_handles, 1);
         assert!(!l.wave_ops);
     }
+}
+
+fn check_s_cmov(body: &[u32], inspect: fn(&Module)) {
+    let mut failures = Vec::new();
+    for wave64 in [false, true] {
+        INSPECT_OFFSETS.set(Some(inspect));
+        let wave = if wave64 { 64 } else { 32 };
+        let was = super::TEST_HOST_WAVE.replace(Some(wave));
+        let result = lower_valu_wave(body, wave64);
+        super::TEST_HOST_WAVE.set(was);
+        let uncalled = INSPECT_OFFSETS.take();
+        match result {
+            Ok(_) => assert!(uncalled.is_none(), "Wave{wave} did not inspect the stores"),
+            Err(error) => failures.push((wave, error)),
+        }
+    }
+    assert!(failures.is_empty(), "conditional move must translate: {failures:?}");
+}
+
+fn assert_cmov_stores<const N: usize>(m: &Module, cases: &[([u32; 4], [u32; N])]) {
+    let stores: Vec<_> = m.call_args("dx.op.rawBufferStore.i32").collect();
+    assert_eq!(stores.len(), N);
+    for (user, expected) in cases {
+        let values: Vec<_> = stores.iter().map(|args| m.address_value(args[4], user)).collect();
+        assert_eq!(values, expected.map(Some), "user constants = {user:#x?}");
+    }
+}
+
+#[test]
+fn s_cmov_b32_keeps_or_copies_a_dword_without_changing_scc() {
+    let words = [
+        0xBE86_0301, // s_mov_b32 s6, s1 (old destination)
+        0xB480_0001, // s_cmpk_eq_u32 s0, 1
+        0xBE86_0502, // s_cmov_b32 s6, s2
+        0x8507_8081, // s_cselect_b32 s7, 1, 0 (SCC after the move)
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0xE070_0004, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0 offset:4
+        0x7E00_0206, // v_mov_b32 v0, s6 (stored by the harness)
+    ];
+    check_s_cmov(&words, |m| {
+        assert_cmov_stores(m, &[
+            ([0, 42, 90, 0], [0, 42]),
+            ([1, 42, 90, 0], [1, 90]),
+            ([1, 42, 0, 0], [1, 0]), // A zero result must not clear SCC.
+        ]);
+    });
+}
+
+fn check_s_cmov_b64(src: u8, inspect: fn(&Module)) {
+    let words = [
+        0xBE86_0301, // s_mov_b32 s6, s1 (old low dword)
+        0xB007_2468, // s_movk_i32 s7, 0x2468 (old high dword)
+        0xB480_0001, // s_cmpk_eq_u32 s0, 1
+        0xBE86_0600 | u32::from(src), // s_cmov_b64 s[6:7], src
+        0x850E_8081, // s_cselect_b32 s14, 1, 0 (SCC after the move)
+        0x7E00_020E, // v_mov_b32 v0, s14
+        0xE070_0008, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0 offset:8
+        0x7E00_0206, // v_mov_b32 v0, s6
+        0xE070_0004, 0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0 offset:4
+        0x7E00_0207, // v_mov_b32 v0, s7 (stored by the harness)
+    ];
+    check_s_cmov(&words, inspect);
+}
+
+#[test]
+fn s_cmov_b64_keeps_or_copies_both_dwords_without_changing_scc() {
+    // RDNA 2 ISA §12.3: copy both source dwords only when SCC is set.
+    check_s_cmov_b64(2, |m| {
+        assert_cmov_stores(m, &[
+            ([0, 0x1122_3344, 0xdead_beef, 0x89ab_cdef], [0, 0x1122_3344, 0x2468]),
+            ([1, 0x1122_3344, 0xdead_beef, 0x89ab_cdef], [1, 0xdead_beef, 0x89ab_cdef]),
+            ([1, 0x1122_3344, 0, 0], [1, 0, 0]),
+        ]);
+    });
+}
+
+#[test]
+fn s_cmov_b64_sign_extends_an_inline_negative_source() {
+    check_s_cmov_b64(194, |m| { // Inline integer -2, not a following literal.
+        assert_cmov_stores(m, &[
+            ([0, 0x1122_3344, 0, 0], [0, 0x1122_3344, 0x2468]),
+            ([1, 0x1122_3344, 0, 0], [1, 0xffff_fffe, u32::MAX]),
+        ]);
+    });
 }
 
 #[test]
