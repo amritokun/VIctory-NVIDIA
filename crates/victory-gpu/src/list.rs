@@ -1023,6 +1023,11 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Copies left out as they named a level a host copy without the title's
+/// top levels lacks ([`crate::resource::host_subresource`]), since the start.
+#[cfg(windows)]
+pub(crate) static SHORT_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
@@ -1034,6 +1039,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(src),
         ) {
             if unlike(dst, src) {
+                return;
+            }
+            // Host copies of unlike levels (the world's textures without
+            // their top levels): the host copies whole textures of one
+            // shape only.
+            if crate::resource::host_base(dst) != crate::resource::host_base(src) {
+                SHORT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
             // Two title textures over the same memory have one host
@@ -1162,6 +1174,24 @@ extern "system" fn copy_texture_region(
             return;
         };
         if unlike(dst.resource, src.resource) {
+            return;
+        }
+        // Host copies without the title's top levels: subresources
+        // renumbered, and a copy of a level one of them lacks left out.
+        let (mut dst, mut src) = (dst, src);
+        if src.kind != FOOTPRINT && crate::resource::host_resource(src.resource).is_none() {
+            return;
+        }
+        let renumbered = (dst.kind == FOOTPRINT
+            || crate::resource::host_subresource(dst.resource, dst.footprint.offset as u32)
+                .map(|i| dst.footprint.offset = u64::from(i))
+                .is_some())
+            && (src.kind == FOOTPRINT
+                || crate::resource::host_subresource(src.resource, src.footprint.offset as u32)
+                    .map(|i| src.footprint.offset = u64::from(i))
+                    .is_some());
+        if !renumbered {
+            SHORT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         let mut from = src;

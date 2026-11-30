@@ -3011,6 +3011,38 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// The title's level the host copy of texture `this` begins at (0: whole,
+/// or no host copy yet; [`HostTexture::base`]).
+#[cfg(windows)]
+pub(crate) fn host_base(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return 0;
+    }
+    r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(host, _)| host.base)
+}
+
+/// The host copy's subresource for the title's subresource `index` of
+/// texture `this`: the same where the host copy is whole; renumbered where
+/// it begins at a later level ([`host_base`]: the world's textures without
+/// their top levels, `VICTORY_TEXTURE_DROP_MIPS`); `None` for a level it
+/// does not have. Copies named the title's numbers into such host copies
+/// (a decoration bake into a 2048x2048 BC3 atlas), which the host refused
+/// and took the device away for (RTX 3070 Ti, 2026-11-30).
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, index: u32) -> Option<u32> {
+    let base = host_base(this);
+    if base == 0 {
+        return Some(index);
+    }
+    let levels = u32::from(resource(this).desc.mip_levels).max(1);
+    let (slice, level) = (index / levels, index % levels);
+    (level >= base).then(|| slice * (levels - base) + level - base)
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
