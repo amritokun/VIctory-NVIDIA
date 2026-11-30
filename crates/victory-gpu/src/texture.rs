@@ -952,9 +952,40 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .filter(|(at, d)| address < **at + d.0)
             .map(|(at, d)| (*at, *d))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((at, (bytes, width, height, layers_levels, format, old))) = hit {
+        let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
+        let reuse = reused(address - at, desc, (width, height, layers_levels), block(desc[8]), block(format));
+        if reuse && reuse_on() {
+            // The memory holds another texture now: a view laid out as the
+            // copied one is no longer that texture (`host_written_like`).
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&at).is_some_and(|d| d.5 == old) {
+                map.remove(&at);
+            }
+            drop(map);
+            REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+        if reuse {
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(
+                    view_address = format_args!("{address:#x}"),
+                    view_offset = address - at,
+                    view_width = desc[4],
+                    view_height = desc[6],
+                    view_layers_levels = format_args!("{:#x}", desc[7]),
+                    view_format = desc[8],
+                    copied_address = format_args!("{at:#x}"),
+                    copied_width = width,
+                    copied_height = height,
+                    copied_layers_levels = format_args!("{layers_levels:#x}"),
+                    copied_format = format,
+                    taken_back = reuse_on(),
+                    so_far = REUSED.load(std::sync::atomic::Ordering::Relaxed),
+                    "a placed texture view of another layout lies in the memory of a texture the host copied into: the memory holds another texture now, filled from title memory as it should be (VICTORY_HOST_WRITTEN_REUSE=1: the copied texture's address is forgotten)"
+                );
+            }
+        } else if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
@@ -972,6 +1003,39 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             );
         }
     }
+}
+
+/// `VICTORY_HOST_WRITTEN_REUSE=1` (off by default): a placed view whose
+/// layout cannot be the copied texture's ([`reused`]) over the memory of a
+/// texture the host copied into says the title gave that memory to another
+/// texture: the copied texture's address is forgotten, so that a later view
+/// laid out as it was reads its own memory, not the old copy
+/// ([`host_written_like`]). Run of 2026-11-30 00:29 (37bce66): the two
+/// "HERO LEAD" lines were a BC6H cubemap (512x512, 6 faces, 10 levels) where
+/// a BC7 1024x1024 texture had been copied into, and a BC1 texture 20 KiB
+/// into a BC3 one: other textures, which filling from the copy would show as
+/// the old texels read in another format. Placed textures made for views
+/// live for the run, so the copied texture is not released and its entry
+/// stayed.
+fn reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_WRITTEN_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: views [`reused`] found over copied textures' memory.
+pub(crate) static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a placed view `offset` bytes into a copied texture's memory,
+/// with description words `desc` and bytes per block `view_block`, cannot
+/// read that texture (laid out as `copied`: width, height, layers and
+/// levels, and `copied_block`): another block size, another layer count,
+/// or other dimensions at its start. A view of the same block size and
+/// layers further in may be one of its levels, and is not taken for reuse.
+fn reused(offset: u64, desc: &[u32; 14], copied: (u32, u32, u32), view_block: Option<(u64, u64)>, copied_block: Option<(u64, u64)>) -> bool {
+    let (width, height, layers_levels) = copied;
+    view_block != copied_block
+        || desc[7] & 0xFFFF != layers_levels & 0xFFFF
+        || offset == 0 && (desc[4], desc[6]) != (width, height)
 }
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
@@ -4005,5 +4069,32 @@ mod same_tests {
         assert!(unwritten_since(Some(7), &[(3, 2), (4, 7)]));
         // A page written after it: read again.
         assert!(!unwritten_since(Some(7), &[(3, 2), (4, 8)]));
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::reused;
+
+    fn desc(width: u32, height: u32, layers_levels: u32) -> [u32; 14] {
+        let mut d = [0; 14];
+        (d[4], d[6], d[7]) = (width, height, layers_levels);
+        d
+    }
+
+    /// The two lines of the 2026-11-30 00:29 run are reuse; a view laid out
+    /// alike, of the same block size elsewhere, or one level further in, is not.
+    #[test]
+    fn another_layout_over_copied_memory_is_reuse() {
+        let bc7 = (1024, 1024, 0x90001);
+        // BC6H cubemap 512x512 (6 faces, 10 levels) at the BC7's start: 16-byte blocks both.
+        assert!(reused(0, &desc(512, 512, 0xa0006), bc7, Some((16, 4)), Some((16, 4))));
+        // BC1 (8-byte blocks) 20 KiB into a BC3 (16).
+        assert!(reused(20480, &desc(1024, 1024, 0x90001), bc7, Some((8, 4)), Some((16, 4))));
+        // Same layout, or the same block size read as another format: not reuse.
+        assert!(!reused(0, &desc(1024, 1024, 0x90001), bc7, Some((16, 4)), Some((16, 4))));
+        assert!(!reused(0, &desc(1024, 1024, 0x60001), bc7, Some((16, 4)), Some((16, 4))));
+        // A level further in (same block size and layers): not taken for reuse.
+        assert!(!reused(1 << 20, &desc(512, 512, 0x80001), bc7, Some((16, 4)), Some((16, 4))));
     }
 }
