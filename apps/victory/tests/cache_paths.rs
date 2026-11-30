@@ -29,3 +29,22 @@ fn warming_an_empty_folder_uses_the_configured_cache() {
     assert!(explicit.join("shaders").is_dir());
     assert!(!local.exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn warm_reports_the_journal_it_cannot_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let journal = cache.join("pipelines").join("known-pipelines.bin");
+    fs::create_dir_all(&journal).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_victory"))
+        .current_dir(tmp.path())
+        .args(["warm", "--limit", "0"])
+        .env("VICTORY_CACHE_DIR", &cache)
+        .env("VICTORY_HOME", tmp.path())
+        .env_remove("VICTORY_CONFIG")
+        .env_remove("VICTORY_LOG_FILE")
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(journal.to_str().unwrap()), "{output:?}");
+}
