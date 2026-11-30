@@ -1814,6 +1814,19 @@ mod binds {
 mod tests {
     use super::*;
 
+    /// Held by the tests that set where the menu saves (`VICTORY_MENU_FILE`,
+    /// `VICTORY_HOME`) and save. The harness runs tests on several threads,
+    /// and the environment is the process's: while
+    /// `gray_shadow_lift_is_live_and_saved_as_a_percentage` had
+    /// `VICTORY_MENU_FILE` set, `a_change_is_saved_at_once_however_the_game_was_started`
+    /// saved into its file and found nothing in its own (every run of
+    /// `cargo test -p victory-gpu --lib host::menu`, 2026-11-29).
+    static SAVES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn saves() -> std::sync::MutexGuard<'static, ()> {
+        SAVES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Every setting says what it does under the list, in lines that fit the box and that the
     /// menu's letters can draw.
     #[test]
@@ -1853,6 +1866,8 @@ mod tests {
                 }
             }
         }
+        // (Taken first, so that the variables are put back before it is let go.)
+        let _saves = saves();
         let _restore = Restore(["VICTORY_MENU_FILE", "VICTORY_SHADOW_LIFT"].map(|key| (key, std::env::var_os(key))).into());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("victory-settings.txt");
@@ -1970,7 +1985,9 @@ mod tests {
     fn a_change_is_saved_at_once_however_the_game_was_started() {
         let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: no other test in this crate reads these two.
+        let _saves = saves();
+        // SAFETY: the other test that sets where the menu saves holds
+        // [`SAVES`] too.
         unsafe {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
