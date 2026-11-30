@@ -889,7 +889,7 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    bury_hand(done, bury_aside());
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
@@ -904,6 +904,149 @@ fn bury(finished: u64) {
                 "slow retirement"
             );
         }
+    }
+}
+
+/// What [`bury`] found due: each with the submission it waited for.
+type Gone = Vec<(u64, Retired)>;
+
+/// The thread that drops what [`bury`] found due, with `VICTORY_BURY_ASIDE=1`
+/// (without: none, and the caller drops it, as before). The caller is the
+/// thread that lands flights and tells the title the card is done; a frame
+/// retires some 20,000 slot references, and host copies whose release frees
+/// their memory, and the title's blocking waits for the next landing stand
+/// behind their release. Dropped later is as safe as dropped now: nothing
+/// names these objects any more.
+///
+/// (From readmet3xt-lab/foxhound, where it is on unless `=0`: in its run
+/// opt2-tl the stage "read-backs, telling the title" took 15 to 27 ms ten
+/// times in 2.4 s with nothing of its own parts inside. Off here until a
+/// run of this tree says the same: memory opened in place is among what is
+/// retired, and the title's `VirtualProtect` and `VirtualFree` of it are
+/// refused until its heap is dropped.)
+fn bury_aside() -> Option<&'static Mutex<std::sync::mpsc::Sender<Gone>>> {
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Gone>>>> = OnceLock::new();
+    ASIDE
+        .get_or_init(|| {
+            if std::env::var_os("VICTORY_BURY_ASIDE").is_none_or(|v| v != "1") {
+                return None;
+            }
+            bury_thread()
+        })
+        .as_ref()
+}
+
+/// Starts the thread of [`bury_aside`]: what is sent to it, it drops.
+fn bury_thread() -> Option<Mutex<std::sync::mpsc::Sender<Gone>>> {
+    let (sender, receiver) = std::sync::mpsc::channel::<Gone>();
+    std::thread::Builder::new()
+        .name("victory-bury".into())
+        .spawn(move || {
+            for gone in receiver {
+                let _dropping = crate::timeline::span("retired objects dropped");
+                let n = gone.len() as u64;
+                #[cfg(feature = "diagnostics")]
+                bury_timed(gone);
+                #[cfg(not(feature = "diagnostics"))]
+                drop(gone);
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+            }
+        })
+        .ok()
+        .map(|_| Mutex::new(sender))
+}
+
+/// Drops `done`: by the thread behind `aside`, or here where there is none.
+///
+/// But not much later: what waits to be dropped holds the card's memory. In
+/// foxhound's timeline the thread was busy 1.75 s of 2.3 s at a scene's
+/// start, and in its first play with it (a long cutscene) the card stood at
+/// its budget with 12,000 textures waiting. So while more than [`BURY_MOST`]
+/// objects wait for it the caller drops its own, as before.
+fn bury_hand(done: Gone, aside: Option<&Mutex<std::sync::mpsc::Sender<Gone>>>) {
+    match aside {
+        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+            let n = done.len() as u64;
+            let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+            BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+            // (The thread gone, which it never is: here.)
+            if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                drop(back.0);
+            }
+        }
+        _ => {
+            if aside.is_some() {
+                let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(
+                        times = n,
+                        waiting = BURY_WAITING.load(Ordering::Relaxed),
+                        most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                    );
+                }
+            }
+            drop(done);
+        }
+    }
+}
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury_hand`]); the most there were, and how often the caller dropped
+/// its own because more than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Some fifty frames' worth of what a frame retires (some 20,000 slot
+/// references).
+const BURY_MOST: u64 = 1_000_000;
+
+/// Diagnostics: drops `gone` one by one and counts them by what they are (a
+/// slot's reference, anything else) and by how long each took (under 1 us,
+/// 10 us, 100 us, 1 ms, more), with the time of each class; a line every
+/// five seconds: whether the thread's time is many cheap releases or a few
+/// objects whose release frees their memory.
+#[cfg(feature = "diagnostics")]
+fn bury_timed(gone: Gone) {
+    use std::sync::atomic::AtomicU64;
+    // [kind][band]: count, nanoseconds.
+    static SEEN: [[[AtomicU64; 2]; 5]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 5] }; 2];
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    for (_, object) in gone {
+        let kind = usize::from(matches!(object, Retired::Any(_)));
+        let began = std::time::Instant::now();
+        drop(object);
+        let ns = began.elapsed().as_nanos() as u64;
+        let band = match ns {
+            0..1_000 => 0,
+            1_000..10_000 => 1,
+            10_000..100_000 => 2,
+            100_000..1_000_000 => 3,
+            _ => 4,
+        };
+        SEEN[kind][band][0].fetch_add(1, Ordering::Relaxed);
+        SEEN[kind][band][1].fetch_add(ns, Ordering::Relaxed);
+    }
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let began = *since.get_or_insert_with(std::time::Instant::now);
+    if began.elapsed().as_secs() >= 5 {
+        *since = Some(std::time::Instant::now());
+        let line = |kind: usize| {
+            (0..5)
+                .map(|band| {
+                    let [n, ns] = [0, 1].map(|i| SEEN[kind][band][i].swap(0, Ordering::Relaxed));
+                    format!("{n} in {:.1} ms", ns as f64 / 1e6)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        tracing::info!(
+            "retired objects dropped in the last 5 s, by how long each took (under 1 us, 10 us, 100 us, 1 ms, more): slots' references {}; others {}; {} waiting now, {} at most",
+            line(0),
+            line(1),
+            BURY_WAITING.load(Ordering::Relaxed),
+            BURY_SEEN[0].load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -1583,6 +1726,88 @@ mod tests {
         let recovered = start + Duration::from_secs(2);
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(42)), Some(Ok(42)));
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
+    }
+
+    /// What is due goes to the thread that drops it, which drops all of it
+    /// and counts it out; with too much waiting for that thread, and with no
+    /// thread, the caller drops its own before it returns.
+    #[test]
+    fn what_is_due_is_dropped_by_the_thread_for_it_and_by_the_caller_when_that_is_behind() {
+        use super::{BURY_MOST, BURY_WAITING, Ordering, Retired, bury_hand, bury_thread};
+        use std::sync::{Arc, Mutex};
+
+        /// Says which thread dropped it.
+        struct Told(Arc<Mutex<Vec<Option<String>>>>);
+        impl Drop for Told {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push(std::thread::current().name().map(str::to_owned));
+            }
+        }
+        let by = Arc::new(Mutex::new(Vec::new()));
+        let some = |n: u64| (0..n).map(|at| (at, Retired::Any(Box::new(Told(by.clone()))))).collect::<Vec<_>>();
+        let here = std::thread::current().name().map(str::to_owned);
+        let aside = bury_thread().expect("a thread");
+
+        // Without a thread: here, before the call returns.
+        bury_hand(some(3), None);
+        assert_eq!(*by.lock().unwrap(), vec![here.clone(); 3]);
+        by.lock().unwrap().clear();
+
+        // With one: there, all of them, and none is left counted as waiting.
+        bury_hand(some(500), Some(&aside));
+        let began = std::time::Instant::now();
+        while by.lock().unwrap().len() < 500 || BURY_WAITING.load(Ordering::Relaxed) != 0 {
+            assert!(began.elapsed().as_secs() < 30, "the thread dropped {} of 500", by.lock().unwrap().len());
+            std::thread::yield_now();
+        }
+        assert_eq!(*by.lock().unwrap(), vec![Some("victory-bury".to_owned()); 500]);
+        by.lock().unwrap().clear();
+
+        // The thread behind by more than it may be: here again.
+        BURY_WAITING.fetch_add(BURY_MOST, Ordering::Relaxed);
+        bury_hand(some(4), Some(&aside));
+        let dropped = by.lock().unwrap().clone();
+        BURY_WAITING.fetch_sub(BURY_MOST, Ordering::Relaxed);
+        assert_eq!(dropped, vec![here; 4]);
+    }
+
+    /// How long the caller of [`super::bury`] stands for a frame's worth of
+    /// what is due (20,000 slot references to buffers that live on, and 200
+    /// buffers of 1 MiB whose last reference it is), dropping it itself and
+    /// handing it to the thread: the median of nine.
+    #[test]
+    #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
+    fn how_long_the_caller_stands_for_a_frame_of_what_is_due() {
+        use super::{BURY_WAITING, Gone, Instant, Ordering, Retired, bury_hand, bury_thread, host};
+        let Some(host) = host() else {
+            eprintln!("no host GPU");
+            return;
+        };
+        let aside = bury_thread().expect("a thread");
+        let held: Vec<_> = (0..500).filter_map(|_| host.uav_buffer_now(64 << 10)).collect();
+        assert!(!held.is_empty());
+        for (name, aside) in [("the caller drops it", None), ("the thread drops it", Some(&aside)), ("the caller drops it", None)] {
+            let mut stood = Vec::new();
+            let mut all = Vec::new();
+            for _ in 0..9 {
+                let mut gone: Gone = (0..20_000).map(|i| (0, Retired::Resource(held[i % held.len()].clone()))).collect();
+                gone.extend((0..200).filter_map(|_| host.uav_buffer_now(1 << 20)).map(|buffer| (0, Retired::Resource(buffer))));
+                let began = Instant::now();
+                bury_hand(gone, aside);
+                stood.push(began.elapsed());
+                while BURY_WAITING.load(Ordering::Relaxed) != 0 {
+                    std::thread::yield_now();
+                }
+                all.push(began.elapsed());
+            }
+            stood.sort();
+            all.sort();
+            eprintln!(
+                "  {name}: the caller stands {:>7.1} us; all of it is dropped after {:>7.1} us",
+                stood[4].as_secs_f64() * 1e6,
+                all[4].as_secs_f64() * 1e6
+            );
+        }
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
