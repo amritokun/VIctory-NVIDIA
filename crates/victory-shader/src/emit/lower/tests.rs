@@ -607,6 +607,10 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 }
 
 fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_wave(body, false)
+}
+
+fn lower_valu_wave(body: &[u32], wave64: bool) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -634,10 +638,11 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
+    lower_wave(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        wave64,
     )
 }
 
@@ -1140,4 +1145,46 @@ fn divergent_broadcast_quad_read_is_guarded() {
     let x = l.s.m.i32(7);
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+}
+
+#[test]
+fn scalar_zero_bit_counts_update_scc() {
+    let words = [
+        0xBE86_0D00, // s_bcnt0_i32_b32 s6, s0
+        0x8207_8080, // s_addc_u32 s7, 0, 0 (read SCC)
+        0x7E00_0206, // v_mov_b32 v0, s6
+        0xE070_0004, 0x8002_0000, // store the 32-bit source count at offset 4
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0xE070_0008, 0x8002_0000, // store its SCC at offset 8
+        0xBE86_0E02, // s_bcnt0_i32_b64 s6, s[2:3]
+        0x8207_8080, // s_addc_u32 s7, 0, 0 (read SCC)
+        0x7E00_0206, // v_mov_b32 v0, s6
+        0xE070_000C, 0x8002_0000, // store the 64-bit source count at offset 12
+        0x7E00_0207, // v_mov_b32 v0, s7 (the harness stores SCC at offset 0)
+    ];
+    for wave in [32, 64] {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let stores: Vec<_> = m.call_args("dx.op.rawBufferStore.i32").collect();
+            assert_eq!(stores.len(), 4);
+            let ones = u32::MAX;
+            // RDNA 2 ISA section 12.3: count zero bits, and set SCC iff
+            // the count is nonzero. Both dwords contribute to the 64-bit form.
+            for (user, expected) in [
+                ([0, 0, 0, 0], [32, 1, 64, 1]),
+                ([ones, 0, ones, ones], [0, 0, 0, 0]),
+                ([0xCCCC_CCCC, 0, ones, ones - 1], [16, 1, 1, 1]),
+                ([ones - 1, 0, ones - 1, ones], [1, 1, 1, 1]),
+                ([ones, 0, 0, ones], [0, 0, 32, 1]),
+            ] {
+                let got: Vec<_> = stores.iter().map(|args| m.address_value(args[4], &user)).collect();
+                assert_eq!(got, expected.map(Some), "user data {user:08x?}");
+            }
+        }));
+        let was = super::TEST_HOST_WAVE.replace(Some(wave));
+        let result = lower_valu_wave(&words, wave == 64);
+        super::TEST_HOST_WAVE.set(was);
+        let uncalled = INSPECT_OFFSETS.take();
+        result.unwrap_or_else(|err| panic!("Wave{wave}: {err:?}"));
+        assert!(uncalled.is_none());
+    }
 }

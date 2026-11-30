@@ -384,10 +384,13 @@ impl Module {
         let V::Inst(i) = v else { return None };
         let eval = |v| self.address_value(v, user);
         match &self.insts[i as usize].op {
+            Op::Cast(Cast::ZExt, a) => eval(*a),
+            Op::Cmp(pred::NE, a, b) => Some(u32::from(eval(*a)? != eval(*b)?)),
             Op::Bin(op, a, b) => {
                 let (a, b) = (eval(*a)?, eval(*b)?);
                 Some(match op {
                     Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
                     Bin::Shl => a.wrapping_shl(b),
                     Bin::LShr => a.wrapping_shr(b),
                     Bin::And => a & b,
@@ -409,6 +412,12 @@ impl Module {
                     && self.int_value(args[0]) == Some(40) =>
             {
                 Some(eval(args[1])?.min(eval(args[2])?))
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.unaryBits.i32"
+                    && self.int_value(args[0]) == Some(31) =>
+            {
+                Some(eval(args[1])?.count_ones())
             }
             _ => None,
         }

@@ -6818,7 +6818,7 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(rh));
                     Ok(())
                 }
-                "s_bcnt1_i32_b64" => {
+                "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
                     let na = self
@@ -6828,6 +6828,12 @@ impl<'a> Lower<'a> {
                         .s
                         .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
                     let r = self.s.m.bin(c, Bin::Add, na, nb);
+                    let r = if name == "s_bcnt0_i32_b64" {
+                        let width = self.s.m.i32(64);
+                        self.s.m.bin(c, Bin::Sub, width, r)
+                    } else {
+                        r
+                    };
                     self.set(lo, Val::I32(r));
                     let z = self.s.m.i32(0);
                     let s = self.s.m.cmp(c, pred::NE, r, z);
@@ -7028,13 +7034,20 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 (r, None)
             }
-            "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
+            "s_ff1_i32_b32" | "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
                 let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                // Countbits counts ones; the remaining bits are zeros.
+                let r = if name == "s_bcnt0_i32_b32" {
+                    let width = self.s.m.i32(32);
+                    self.s.m.bin(c, Bin::Sub, width, r)
+                } else {
+                    r
+                };
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
