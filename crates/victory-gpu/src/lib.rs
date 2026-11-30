@@ -110,6 +110,8 @@ mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
+pub mod preload_options;
+#[cfg(windows)]
 pub mod procmem;
 #[cfg(windows)]
 mod primitive;

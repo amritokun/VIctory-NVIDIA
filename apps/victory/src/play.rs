@@ -517,6 +517,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    use victory_hle::preload_options;
+    if let Ok(jobs) = std::env::var(preload_options::JOBS) {
+        s.entry(preload_options::JOBS.to_owned()).or_insert(jobs);
+    }
+    let pipelines = s.remove(preload_options::PIPELINES)
+        .or_else(|| std::env::var(preload_options::PIPELINES).ok());
+    s.insert(preload_options::PIPELINES.to_owned(), preload_options::launcher_scope(pipelines.as_deref()).to_owned());
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -1695,7 +1702,8 @@ mod tests {
         let menu = parse_menu(
             "# Saved by the F1 menu\r\nVICTORY_MENU_FRAMEGEN=6\r\nVICTORY_MENU_CONSOLE=series-s\r\n\
              VICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\nVICTORY_BVH_BUILDER=\r\n\
-             VICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
+             VICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\n\
+             VICTORY_PRELOAD_JOBS=8\r\nVICTORY_PRELOAD_PIPELINES=all\r\nnot a setting=1\r\n",
         );
         let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
@@ -1709,6 +1717,8 @@ mod tests {
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+        assert_eq!(get("VICTORY_PRELOAD_JOBS"), Some("8"));
+        assert_eq!(get("VICTORY_PRELOAD_PIPELINES"), Some("all"));
     }
 
     #[test]

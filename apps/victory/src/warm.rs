@@ -83,15 +83,13 @@ fn used_list_has_pipelines(list: &str, at_least: usize) -> bool {
     list.lines().filter(|line| !line.trim().is_empty()).take(at_least.max(1)).count() >= at_least.max(1)
 }
 
-/// Whether an earlier run left enough pipelines for `preload` to select by
-/// default ([`USED_LIST_MIN`]). A missing list is normal before the first
-/// run; other read errors are not silently turned into an expensive
-/// all-pipeline warm-up.
-pub fn used_pipelines_recorded() -> Result<bool> {
+/// Whether a run left any pipelines for explicit `--used`, and whether it
+/// left enough for the automatic scope ([`USED_LIST_MIN`]).
+pub fn used_pipelines_recorded() -> Result<(bool, bool)> {
     let file = folder()?.join("early-pipelines.txt");
     match std::fs::read_to_string(&file) {
-        Ok(list) => Ok(used_list_has_pipelines(&list, used_list_min())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(list) => Ok((used_list_has_pipelines(&list, 1), used_list_has_pipelines(&list, used_list_min()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((false, false)),
         Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
     }
 }
@@ -349,13 +347,13 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 }
 
 /// `victory preload`'s last step: the pipelines a run makes while it loads
-/// (the early list) and those that take a second or more, made again in this
-/// process and stored in the host pipeline library the runs load at their
-/// start. `run` made them in processes of their own first, so the driver has
+/// (the early list) and, in the all-pipelines scope, those that take a second
+/// or more, stored in the host pipeline library the runs load at their start.
+/// `run` made them in processes of their own first, so the driver has
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
+pub fn into_library(jobs: Option<usize>, used: bool) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
@@ -370,12 +368,13 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || !used && slow.contains(key))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    let scope = if used { "previously used" } else { "loading and slow ones" };
+    println!("into the pipeline library: {} pipelines ({scope}), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
