@@ -221,6 +221,26 @@ pub fn off_the_frames_cores() -> usize {
     }
 }
 
+/// Causal profiling (diagnostics, `VICTORY_SLOW_SUBMIT`, `VICTORY_SLOW_LISTS`):
+/// a stage is made slower on purpose by this much; if frames get slower by
+/// about as much, that stage sets the frame's pace. `VICTORY_SLOW_US`
+/// overrides `default` (microseconds).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slow_us(default: u64) -> u64 {
+    static US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    US.get_or_init(|| std::env::var("VICTORY_SLOW_US").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(default)
+}
+
+/// Keeps the processor busy for `us` microseconds (no sleeping).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn busy_for(us: u64) {
+    let began = std::time::Instant::now();
+    while began.elapsed().as_micros() < u128::from(us) {
+        std::hint::spin_loop();
+    }
+}
+
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()

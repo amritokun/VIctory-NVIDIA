@@ -420,6 +420,11 @@ impl Recording {
             }
         }
         if closed {
+            // Causal profiling (diagnostics): the translating threads made slower on purpose.
+            #[cfg(all(feature = "diagnostics", not(test)))]
+            if crate::asked_for!("VICTORY_SLOW_LISTS") {
+                crate::busy_for(crate::slow_us(80));
+            }
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);

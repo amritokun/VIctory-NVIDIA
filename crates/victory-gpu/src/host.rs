@@ -8779,6 +8779,11 @@ impl Host {
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Causal profiling (diagnostics): the submitting thread made slower on purpose.
+        #[cfg(feature = "diagnostics")]
+        if crate::asked_for!("VICTORY_SLOW_SUBMIT") {
+            crate::busy_for(crate::slow_us(120));
+        }
         // What goes to the queue from here goes behind what was published
         // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).

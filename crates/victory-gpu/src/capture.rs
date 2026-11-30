@@ -129,8 +129,17 @@ fn poll_f9(frame: u64) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F9};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     static DOWN: AtomicBool = AtomicBool::new(false);
-    if folder().is_none() {
+    let Some(dir) = folder() else {
         return;
+    };
+    // A file `shot` in the capture folder does what F9 does, for drivers outside the process
+    // (an unattended test whose screen cannot be read); it is taken away when seen.
+    if frame.is_multiple_of(15) {
+        let shot = dir.join("shot");
+        if shot.exists() && std::fs::remove_file(&shot).is_ok() {
+            F9_FRAME.store(frame + 2, Relaxed);
+            tracing::info!(frame = frame + 2, "shot file: this frame and its targets are captured");
+        }
     }
     // SAFETY: a plain query.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F9)) } < 0;
