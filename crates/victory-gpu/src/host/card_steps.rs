@@ -7,6 +7,8 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+mod gather;
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// (`Step::Fill` with a descriptor slot of its own or shared scratch memory),
 /// `2` the title's buffer copies (`Step::Copy`) too, with the steps of the
@@ -1035,13 +1037,34 @@ enum To {
 /// as the submission's lists expect them.
 fn record(
     first: bool,
-    list: &ID3D12GraphicsCommandList,
+    list: &HostList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
+    record_with_gather(first, list, between, reads, writes, gather::on(), gather::MIN_JOBS_PER_SOURCE);
+}
+
+/// The same choice made explicitly, so synthetic tests exercise both paths
+/// without changing a process-wide switch. Preparing a gather records no
+/// commands: any refusal leaves the original whole level to the copy path.
+/// Returns whether this level used the native gather.
+#[allow(clippy::too_many_arguments)]
+fn record_with_gather(
+    first: bool,
+    host_list: &HostList,
+    between: &ID3D12Resource,
+    reads: &[(&ID3D12Resource, u64, u64, u64)],
+    writes: &[(&ID3D12Resource, u64, u64, u64)],
+    use_gather: bool,
+    min_jobs: usize,
+) -> bool {
+    let gathered = use_gather.then(|| gather::prepare(host_list, between, reads, min_jobs)).flatten();
+    let list = &host_list.list;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    let reading = if gathered.is_some() { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } else { source };
+    let filling = if gathered.is_some() { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { dest };
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
     for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
@@ -1053,8 +1076,8 @@ fn record(
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    let mut barriers = vec![transition(between, dest, constants)];
-    barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
+    let mut barriers = vec![transition(between, filling, constants)];
+    barriers.extend(sources.iter().map(|b| transition(b, reading, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
@@ -1071,11 +1094,24 @@ fn record(
                     }),
                 },
             }]);
-        } else {
+        }
+        if gathered.is_some() {
+            // All sources are read before any destination is written, even
+            // when a source and destination are the same buffer. A later
+            // level sees that buffer only after the preceding copy-out.
+            let mut ready = vec![transition(between, if first { common } else { constants }, filling)];
+            ready.extend(sources.iter().map(|b| transition(b, common, reading)));
+            crate::barstat::rb(list, &ready);
+        } else if !first {
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
-        for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
+        if let Some(gathered) = &gathered {
+            gathered.record(list, between);
+        } else {
+            gather::copied(reads.len());
+            for &(buffer, offset, at, len) in reads {
+                list.CopyBufferRegion(between, at, buffer, offset, len);
+            }
         }
         crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
@@ -1085,6 +1121,7 @@ fn record(
             crate::barstat::rb(list, &done);
         }
     }
+    gathered.is_some()
 }
 
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
@@ -1738,7 +1775,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(level == 0, &own.list, &own.between, &reads, &writes);
         }
         // What the fills read, read back ([`late`]): each place once, and
         // where its bytes are in the buffer between.
@@ -1896,6 +1933,7 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
+    gather::log(frames);
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
@@ -2101,13 +2139,21 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    /// The learned-page registry keeps addresses for the process lifetime.
+    /// Keep these fixtures' allocations just as long: dropping a Vec let the
+    /// next test reuse a page another fixture had already learned. Two full
+    /// interior pages are used, so live fixtures cannot share a tested page.
+    fn late_title_memory() -> &'static mut [u8] {
+        Box::leak(vec![0u8; 4 * 4096].into_boxed_slice())
+    }
+
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
         // Two pages of memory of our own, page-aligned, as title memory.
-        let memory = vec![0u8; 4 * 4096];
-        let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        let memory = late_title_memory();
+        let page = (memory.as_mut_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -2121,15 +2167,14 @@ mod tests {
         assert!(late::written(changed, changed + 240));
         // The whole page: another constant buffer in it waits too.
         assert!(late::written(page + 4096, page + 4096 + 16));
-        drop(memory);
     }
 
     /// A fill the CPU did into upload memory, whose place the title wrote
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
-        let memory = vec![0u8; 4 * 4096];
-        let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        let memory = late_title_memory();
+        let page = (memory.as_mut_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
@@ -2140,7 +2185,6 @@ mod tests {
         late::landed_cpu(&cpu);
         assert!(!late::written(kept, kept + 32));
         assert!(late::written(changed, changed + 0x220));
-        drop((memory, upload));
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
@@ -2471,13 +2515,13 @@ mod tests {
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
-            &own.list.list,
+            &own.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(false, &own.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -2675,6 +2719,15 @@ void main() {
     /// `SetComputeRootConstantBufferView` on the host GPU.
     #[test]
     fn shared_scratch_root_constants_plan_and_record_on_gpu() {
+        shared_scratch_root_constants(false);
+    }
+
+    #[test]
+    fn native_card_gather_preserves_shared_scratch_root_constants() {
+        shared_scratch_root_constants(true);
+    }
+
+    fn shared_scratch_root_constants(native: bool) {
         let Some(host) = host() else {
             return;
         };
@@ -2774,15 +2827,19 @@ void main() {
 
         let own = host.own_list().unwrap();
         // Level 0: fill slot 0 (`+0`) from `+0x10`, and copy `+0x200 -> +0x50` in `uav_buf`.
-        record(
+        assert_eq!(record_with_gather(
             true,
-            &own.list.list,
+            &own.list,
             &own.between,
             &[(&uav_buf, 0x10, 0, 0x20), (&uav_buf, 0x200, 256, 0x20)],
             &[(&chunk0, 0, 0, 0x20), (&uav_buf, 0x50, 256, 0x20)],
-        );
+            native,
+            1,
+        ), native);
         // Level 1: fill slot 2 (`+512`) in the SAME shared_scratch chunk from `+0x50`.
-        record(false, &own.list.list, &own.between, &[(&uav_buf, 0x50, 512, 0x20)], &[(&chunk1, 512, 512, 0x20)]);
+        assert_eq!(record_with_gather(
+            false, &own.list, &own.between, &[(&uav_buf, 0x50, 512, 0x20)], &[(&chunk1, 512, 512, 0x20)], native, 1,
+        ), native);
         own.list.close();
 
         let (out_buf, out_data) = host.shared_buffer(256).unwrap();
