@@ -1247,6 +1247,69 @@ fn reset_error(part: &str, error: &windows::core::Error) -> String {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// The card's memory the layer itself holds now, in bytes: host textures
+/// (the title's, the targets, the twins), the heaps of aliased targets and
+/// of textures made level by level, the card sides of copies of title
+/// memory, and the free part of the texture blocks (made, if not given).
+fn own_card_bytes() -> u64 {
+    crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed)
+        + crate::alias_rt::allocated_bytes()
+        + crate::tiles::STATS[3].load(Ordering::Relaxed)
+        + crate::shadow::live_span_bytes()
+        + crate::pool::texture_room()
+}
+
+/// Within this much of its budget the card's memory in use is taken as
+/// stopped at the budget ([`use_past_the_cap`]).
+const AT_THE_CAP: u64 = 32 << 20;
+
+/// What was in use, and what the layer held ([`own_card_bytes`]), at the
+/// last look that found the card's memory under its budget.
+static UNDER_THE_CAP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The card's memory in use as the guards should weigh it. Under
+/// vkd3d-proton the use reported never passes the budget: on an RTX 4060
+/// (2026-11-30) it read 6,491 MB of a 6,491 MB budget for two minutes while
+/// the layer's texture copies grew from 3.1 to 4.3 GB, every room test
+/// weighed "the card's own 6491 MB" and let them in, and the run ended in a
+/// GPU page fault after the driver failed to map memory ("Failed to insert
+/// new mapping node", Xid 31). At the budget the use is taken instead as
+/// what it was the last time it was under it, with what the layer has made
+/// since; the use reported, where that is more (Windows reports past the
+/// budget).
+fn use_past_the_cap(budget: u64, reported: u64, own: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if reported.saturating_add(AT_THE_CAP) < budget {
+        UNDER_THE_CAP[0].store(reported, Relaxed);
+        UNDER_THE_CAP[1].store(own, Relaxed);
+        return reported;
+    }
+    let (then, own_then) = (UNDER_THE_CAP[0].load(Relaxed), UNDER_THE_CAP[1].load(Relaxed));
+    let used = past_the_cap(reported, then, own_then, own);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if used > budget.saturating_add(256 << 20) {
+        let n = SAID.fetch_add(1, Relaxed);
+        if n == 0 || n.is_multiple_of(5_000) {
+            tracing::info!(
+                reported_mb = reported >> 20,
+                budget_mb = budget >> 20,
+                estimated_mb = used >> 20,
+                "the card's memory in use is reported at its budget: weighed by what the layer made since it was under it"
+            );
+        }
+    }
+    used
+}
+
+/// [`use_past_the_cap`] at the cap: `then` in use and `own_then` the
+/// layer's at the last look under the budget, `own` the layer's now.
+fn past_the_cap(reported: u64, then: u64, own_then: u64, own: u64) -> u64 {
+    if then == 0 {
+        return reported;
+    }
+    reported.max(then.saturating_add(own.saturating_sub(own_then)))
+}
+
 /// The most of the card's memory taken as this process's budget, in bytes, whatever the system
 /// gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least; not given: the system's budget). The
 /// texture queue's line, the card copies of title buffers and what is kept for render targets
@@ -1564,6 +1627,23 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// At the budget the use is what it was under it, with what the layer
+    /// made since; what is reported, where that is more.
+    #[test]
+    fn use_at_the_budget_counts_what_the_layer_made_since() {
+        use super::past_the_cap;
+        const MIB: u64 = 1 << 20;
+        // The RTX 4060 run: 6,400 MB in use with 3,100 MB of the layer's;
+        // at the cap the layer grew by 1,150 MB.
+        assert_eq!(past_the_cap(6491 * MIB, 6400 * MIB, 3100 * MIB, 4250 * MIB), 7550 * MIB);
+        // What the layer let go at the cap does not lower it past the report.
+        assert_eq!(past_the_cap(6491 * MIB, 6400 * MIB, 3100 * MIB, 2000 * MIB), 6491 * MIB);
+        // Windows reports past the budget: the report stands.
+        assert_eq!(past_the_cap(7200 * MIB, 6400 * MIB, 3100 * MIB, 3200 * MIB), 7200 * MIB);
+        // Never under the budget yet: the report.
+        assert_eq!(past_the_cap(6491 * MIB, 0, 0, 4000 * MIB), 6491 * MIB);
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
@@ -15587,7 +15667,8 @@ impl Host {
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
         let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
-        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let used = use_past_the_cap(own.Budget, own.CurrentUsage, own_card_bytes());
+        Some([budget, used, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

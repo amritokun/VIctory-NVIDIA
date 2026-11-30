@@ -2418,8 +2418,34 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_settled(most, targets, peak, now.saturating_sub(since), settle)
 }
+
+/// [`targets_kept_from_peak`] while the targets are still being made, and
+/// nothing once they have not grown by 64 MiB for `settle` ms (`still_ms`)
+/// with at least [`TARGETS_LEAST`] of them made: as [`targets_kept`] does
+/// with the flat switch. The reserve comes back when they grow again
+/// ([`targets_seen`] starts the clock).
+///
+/// Sized by the peak alone, half as much again as the targets ever held
+/// stayed kept for the whole run: on an RTX 4060 (8 GB, Series S, DLSS
+/// frame generation at 1440p, 2026-11-30) 465 to 535 MB, with the queue's
+/// room refused by about as much ("no room, new textures wait" for the
+/// rest of the run, 11,000 to 19,000 textures waiting, faces and bodies
+/// black where their host copies were made level by level).
+#[cfg(any(windows, test))]
+fn targets_kept_settled(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
+    if settle > 0 && targets >= TARGETS_LEAST && still_ms >= settle {
+        0
+    } else {
+        targets_kept_from_peak(most, targets, peak)
+    }
+}
+
+/// The least [`targets_kept_from_peak`] keeps, and the targets a world has
+/// made before [`targets_kept_settled`] gives the reserve up.
+#[cfg(any(windows, test))]
+const TARGETS_LEAST: u64 = 256 << 20;
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
 /// when they last grew by 64 MiB (`since`, ms), with `targets` now: a fall
@@ -2475,9 +2501,8 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// targets of a 1440p world (peak 2.9 GB) still get what they had.
 #[cfg(any(windows, test))]
 fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
-    /// Room for targets to grow into while they are still being made.
-    const LEAST: u64 = 256 << 20;
-    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+    // Room for targets to grow into while they are still being made.
+    peak.saturating_add(peak / 2).max(TARGETS_LEAST).min(most).saturating_sub(targets)
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -6760,6 +6785,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+    }
+
+    /// Sized by the peak, the reserve is still given up once the targets
+    /// settle, and comes back while they grow.
+    #[test]
+    fn room_for_targets_by_their_peak_is_given_up_once_they_settle() {
+        const MIB: u64 = 1 << 20;
+        let most = 2560 * MIB;
+        // The RTX 4060 run of 2026-11-30: about 1,070 MB of targets kept
+        // 535 MB for the whole run; still for 20 s, it keeps none.
+        assert_eq!(targets_kept_settled(most, 1070 * MIB, 1070 * MIB, 5_000, 20_000), 535 * MIB);
+        assert_eq!(targets_kept_settled(most, 1070 * MIB, 1070 * MIB, 20_000, 20_000), 0);
+        // Before a world has made its targets the reserve stays.
+        assert_eq!(targets_kept_settled(most, 100 * MIB, 100 * MIB, 60_000, 20_000), 256 * MIB - 100 * MIB);
+        // A settle time of 0 keeps it for the run, as before.
+        assert_eq!(targets_kept_settled(most, 1070 * MIB, 1070 * MIB, 600_000, 0), 535 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
