@@ -172,7 +172,7 @@ fn stale_switch(name: &str) -> bool {
 
 const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
-const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
+const DLSS_NOTE: &str = "VICTORY_MENU_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
@@ -537,8 +537,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             off.push("SERIES S PICTURE SET BACK TO 1280X720: OTHER SIZES NEED DLSS");
         }
         if !off.is_empty() {
-            set(NO_DLSS_NOTE, &off.join("\n"));
+            s.insert(DLSS_NOTE.to_owned(), off.join("\n"));
         }
+    } else if s.get("VICTORY_DLSS").is_some_and(|value| value == "1")
+        && let Some(mode) = s.get("VICTORY_DLSS_MODE").and_then(|value| victory_hle::streamline::Mode::from_name(value))
+        && mode.name() != dlss
+    {
+        s.insert(DLSS_NOTE.to_owned(), format!(
+            "DLSS uses {} for this run. VICTORY_DLSS_MODE overrides the F1 choice ({dlss}).", mode.name(),
+        ));
     }
     (s, series_s)
 }
@@ -1212,7 +1219,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
-    let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
+    let dlss_note = s.remove(DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
@@ -1307,8 +1314,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
-    for l in no_dlss_note.lines() {
+    let note_lines: String = dlss_note.lines().map(|l| format!("# {l}\n")).collect();
+    for l in dlss_note.lines() {
         println!("{l}");
     }
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}{note_lines}", line.join(" ")))
@@ -1630,6 +1637,25 @@ mod tests {
     }
 
     #[test]
+    fn a_dlss_mode_override_is_reported_when_it_masks_the_menu_choice() {
+        let mut o = options();
+        let menu = parse_menu("VICTORY_MENU_DLSS=balanced\r\n");
+        let sdk = Some(Path::new("sdk"));
+        o.more = vec!["VICTORY_DLSS_MODE=quality".to_owned()];
+        let (settings_with_override, _) = settings(&o, &menu, sdk);
+        assert_eq!(settings_with_override["VICTORY_MENU_DLSS"], "balanced");
+        assert_eq!(settings_with_override["VICTORY_DLSS_MODE"], "quality");
+        assert_eq!(
+            settings_with_override.get(DLSS_NOTE).map(String::as_str),
+            Some("DLSS uses quality for this run. VICTORY_DLSS_MODE overrides the F1 choice (balanced)."),
+        );
+        assert!(!settings(&o, &menu, None).0.contains_key(DLSS_NOTE));
+
+        o.more.push("VICTORY_DLSS_MODE=BALANCED".to_owned());
+        assert!(!settings(&o, &menu, sdk).0.contains_key(DLSS_NOTE));
+    }
+
+    #[test]
     fn experimental_fsr4_uses_pc_upscaling_without_streamline() {
         let mut options = options();
         options.fg_type = "fsr4".to_owned();
@@ -1645,7 +1671,7 @@ mod tests {
 
     #[test]
     fn what_dlss_off_turns_off_is_said() {
-        let note = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir).0.remove(NO_DLSS_NOTE);
+        let note = |o: &Play, menu: &str, dir: Option<&Path>| settings(o, &parse_menu(menu), dir).0.remove(DLSS_NOTE);
         let mut o = options();
         assert_eq!(note(&o, "", None), None);
         (o.series_s, o.framegen, o.dlss) = (true, Some(2), "performance".to_owned());
