@@ -1545,6 +1545,75 @@ static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
+/// Why draws and dispatches were dropped, since the last report: each silent
+/// exit names its cause on this thread ([`why`]) and the drop counts it
+/// ([`count_drop`]). Release builds kept only the total, and runs on an RTX 3070
+/// (2026-11-29) dropped about 2,400 of 7,000-9,800 draws a frame for a minute at
+/// a time with no way to tell which exit.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Why {
+    Other,
+    Builder,
+    NoPipeline,
+    Kind,
+    TableSlots,
+    MemoryViews,
+    Root,
+    Bind,
+    Index,
+    Rects,
+    // (Only diagnostics builds skip pipelines.)
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    Skipped,
+}
+
+/// The names of [`Why`]'s causes, in its order, for the frame line.
+pub(crate) const DROP_WHY_NAMES: [&str; 11] = [
+    "other",
+    "ray-tracing builder off",
+    "no host pipeline",
+    "another kind of pipeline",
+    "no table slots",
+    "no view heap for memory reads",
+    "root views",
+    "bind",
+    "index buffer without a host copy",
+    "rectangles",
+    "skipped",
+];
+
+static DROP_WHY: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+thread_local! {
+    static WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(Why::Other as u8) };
+}
+
+/// Names the cause of a drop about to happen on this thread.
+fn why(w: Why) {
+    WHY.set(w as u8);
+}
+
+/// [`why`], unless a cause was named already (deeper in the same call).
+fn why_unset(w: Why) {
+    if WHY.get() == Why::Other as u8 {
+        WHY.set(w as u8);
+    }
+}
+
+/// Counts a drop, under the cause last named on this thread.
+fn count_drop() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    let w = WHY.replace(Why::Other as u8);
+    DROP_WHY[usize::from(w).min(DROP_WHY.len() - 1)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The drops by cause since the last call ([`DROP_WHY_NAMES`] gives the names).
+pub(crate) fn take_drop_why() -> [u64; 11] {
+    std::array::from_fn(|i| DROP_WHY[i].swap(0, Ordering::Relaxed))
+}
+
+
 /// Direct and indirect bind calls dropped because a fresh descriptor table
 /// could not obtain its contiguous dynamic slots, since the last report.
 pub(crate) fn take_table_slot_drops() -> u64 {
@@ -1570,16 +1639,82 @@ pub(crate) fn dispatched() -> u64 {
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
+type Attachment = std::sync::Arc<crate::resource::HostTexture>;
 
 struct BoundTargets {
     keys: (Vec<TargetKey>, Option<TargetKey>),
-    colour: Vec<(Option<ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
-    depth: Option<(ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+    colour: Vec<(Option<Attachment>, Option<D3D12_RENDER_TARGET_VIEW_DESC>)>,
+    depth: Option<(Attachment, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
+}
+
+#[cfg(test)]
+mod attachment_lifetime {
+    use super::State;
+    use crate::object::{This, S_OK};
+    use std::sync::Arc;
+
+    // The legal test resource descriptions and binding sequence follow VIctory-NVIDIA #2542
+    // (fuzeofficial). Check the owner of the backing, not just the D3D12 resource's COM count.
+    fn make_target(format: u32, flags: u32) -> This {
+        let heap = [1u32, 0, 0, 0, 0];
+        let desc = [3u32, 0, 0, 0, 16, 0, 16, 1 | (1 << 16), format, 1, 0, 0, flags, 0];
+        let iid = crate::object::guid(0x696442be,0xa72e,0x4059,[0xbc,0x79,0x5b,0x5c,0x98,0x04,0x0f,0xad]);
+        let mut result = std::ptr::null();
+        assert_eq!(crate::resource::create_committed(std::ptr::null(), heap.as_ptr().cast(), 0,
+            desc.as_ptr().cast(), 0, std::ptr::null(), &iid, &mut result), S_OK);
+        result
+    }
+
+    #[test]
+    #[ignore = "requires real D3D12 hardware"]
+    fn each_list_retains_replayed_targets_exactly_once() {
+        let host = crate::host::host().expect("D3D12 device required");
+        let rt = make_target(28,1);
+        let ds = make_target(40,2);
+        let mut rtv = [0u64;16];
+        let mut dsv = [0u64;16];
+        let r = rtv.as_mut_ptr() as u64;
+        let d = dsv.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(),rt,std::ptr::null(),r);
+        crate::descriptor::create_dsv(std::ptr::null(),ds,std::ptr::null(),d);
+        let colour = crate::resource::host_copy(rt).expect("color owner");
+        let depth = crate::resource::host_copy(ds).expect("depth owner");
+        let counts = || (Arc::strong_count(&colour), Arc::strong_count(&depth));
+        let base = counts();
+        let mut state = State::default();
+        let a = host.new_list().unwrap();
+        let b = host.new_list().unwrap();
+        for _ in 0..16 {
+            state.set_targets(&a,&[r],d);
+            state.replay(&b);
+            state.set_targets(&a,&[],0);
+        }
+        // The external probes still own both resources. A control failure here does
+        // not submit a command stream that references destroyed memory.
+        assert_eq!(counts(), (base.0+2,base.1+2), "one backing owner per target per list");
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!((crate::object::slot::<Release>(rt,0x10))(rt),0);
+        assert_eq!((crate::object::slot::<Release>(ds,0x10))(ds),0);
+        a.close();
+        b.close();
+        host.execute(&[&a,&b]);
+        // SAFETY: a live device queried after synchronous list completion.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("device lost");
+        let done = counts();
+        a.reset();
+        assert_eq!(counts(), (done.0-1,done.1-1));
+        b.reset();
+        assert_eq!(counts(), (done.0-2,done.1-2));
+    }
 }
 
 impl BoundTargets {
     fn restore(&self, list: &HostList, host: &crate::host::Host) {
-        let handles = self.colour.iter().map(|(texture, desc)| host.rtv(texture.as_ref(), desc.as_ref()));
+        // A bind is recorded even when the next draw is dropped. Each list which
+        // records or replays it must keep the original backing through completion.
+        list.keep_attachments(self.colour.iter().filter_map(|(t,_)| t.as_ref())
+            .chain(self.depth.iter().map(|(t,_)| t)));
+        let handles = self.colour.iter().map(|(t, desc)| host.rtv(t.as_ref().map(|t| &t.texture), desc.as_ref()));
         let mut inline = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
         let overflow;
         let rtvs = if handles.len() <= inline.len() {
@@ -1592,7 +1727,7 @@ impl BoundTargets {
             overflow = handles.collect::<Vec<_>>();
             &overflow
         };
-        let dsv = self.depth.as_ref().map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
+        let dsv = self.depth.as_ref().map(|(t, desc)| host.dsv(&t.texture, desc.as_ref()));
         // SAFETY: an open list and descriptors that still name the original attachments.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2110,7 +2245,7 @@ impl State {
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(texture) = crate::resource::host_copy(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -2129,16 +2264,16 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            keys.push((std::sync::Arc::as_ptr(&texture) as usize, record.key()));
             views.push((Some(texture), record.desc()));
-            keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let texture = crate::resource::host_copy(record.resource)?;
             let desc = record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, desc.as_ref());
+            self.depth_state = depth_state(&texture.texture, desc.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -2146,7 +2281,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record.key(), desc))
         });
-        let now = (keys, dsv.as_ref().map(|&(texture, key, _)| (texture.as_raw() as usize, key)));
+        let now = (keys, dsv.as_ref().map(|(t, key, _)| (std::sync::Arc::as_ptr(t) as usize, *key)));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
@@ -2160,22 +2295,22 @@ impl State {
                 None => (w, h),
             });
         };
-        for &(texture, ref desc) in &views {
+        for (texture, desc) in &views {
             if let Some(t) = texture
-                && let Some(b) = rtv_bounds(t, desc.as_ref())
+                && let Some(b) = rtv_bounds(&t.texture, desc.as_ref())
             {
                 fold_bounds(b);
             }
         }
         if let Some((texture, _, desc)) = &dsv {
-            fold_bounds(dsv_bounds(texture, desc.as_ref()));
+            fold_bounds(dsv_bounds(&texture.texture, desc.as_ref()));
         }
         let bounds_changed = self.target_bounds != bounds;
         self.target_bounds = bounds;
         let bound = BoundTargets {
             keys: now,
-            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
-            depth: dsv.map(|(texture, _, desc)| (texture.clone(), desc)),
+            colour: views,
+            depth: dsv.map(|(texture, _, desc)| (texture, desc)),
         };
         bound.restore(list, host);
         self.host_targets = Some(bound);
@@ -2503,6 +2638,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        why(Why::Other);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2515,10 +2651,12 @@ impl State {
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
+            why(Why::NoPipeline);
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            why(Why::Kind);
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -2540,6 +2678,7 @@ impl State {
             }
         }
         if !self.bind(list, p, false) {
+            why_unset(Why::Bind);
             return false;
         }
         let l = &list.list;
@@ -2573,6 +2712,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                why(Why::Index);
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -2749,6 +2889,7 @@ impl State {
             if made.iter().any(|m| m.1 == u32::MAX) {
                 TABLE_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
                 once!("a draw whose descriptor table found no free slots is dropped");
+                why(Why::TableSlots);
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -2773,6 +2914,7 @@ impl State {
                 };
                 let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                    why(Why::MemoryViews);
                     return false;
                 };
                 Some(ready)
@@ -3040,6 +3182,7 @@ impl State {
         if !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
+                why(Why::Root);
                 return false;
             };
             ready(a, &s);
@@ -3063,6 +3206,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
+            why(Why::Root);
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
@@ -3077,6 +3221,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
+                why(Why::Root);
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -3131,6 +3276,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
+            why(Why::Root);
             return false;
         };
         // A view that begins early is another view than one that does not
@@ -3153,6 +3299,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
+                why(Why::Root);
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
@@ -4686,17 +4833,20 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        why(Why::Other);
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(Why::Skipped);
+            count_drop();
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(Why::Builder);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4709,7 +4859,8 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why(Why::NoPipeline);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4725,7 +4876,8 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            why_unset(Why::Bind);
+            count_drop();
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5456,7 +5608,7 @@ impl State {
             false
         };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6127,7 +6279,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6218,6 +6370,7 @@ impl State {
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            why(Why::NoPipeline);
             return false;
         };
         let rects = u64::from(count / 3);
@@ -6240,9 +6393,11 @@ impl State {
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
+                why(Why::Rects);
                 return false;
             }
             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+                why(Why::Rects);
                 return false;
             };
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
@@ -6311,7 +6466,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

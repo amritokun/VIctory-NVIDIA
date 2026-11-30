@@ -1591,7 +1591,13 @@ impl<'a> Lower<'a> {
             exchange,
             private_exchange_dwords: 0,
             clane: None,
-            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
+            every_lane: if FOLDED.get()
+                || (!x.native.wave64 && console_lanes && host_max_wave() == 32)
+            {
+                all_lane_blocks(x.st)
+            } else {
+                None
+            },
             pair: None,
             halves,
             ticket,
@@ -3805,7 +3811,9 @@ impl<'a> Lower<'a> {
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
             || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if (self.exchange.is_some() && !self.local)
+                || (!self.x.native.wave64 && self.every_lane.is_some())
+            {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);

@@ -80,7 +80,7 @@ fn for_monitor((w, h): (u32, u32)) -> (u32, u32) {
     let height = h.min(DEFAULT.1) / 8 * 8;
     let width = (u64::from(height) * u64::from(w) / u64::from(h)) as u32 / 8 * 8;
     let size = (width.min(7680), height);
-    if usable(size) { size } else { DEFAULT }
+    if usable(size) && size.0 >= 1920 && size.1 >= 1080 { size } else { DEFAULT }
 }
 
 /// The main monitor's size in pixels.
@@ -347,6 +347,7 @@ mod tests {
         assert_eq!(for_monitor((5120, 1440)), (5120, 1440));
         assert_eq!(for_monitor((1920, 1200)), (1920, 1200));
         assert_eq!(for_monitor((2560, 1600)), (2304, 1440));
+        assert_eq!(for_monitor((1456, 912)), (2560, 1440));
         assert_eq!(for_monitor((0, 0)), (2560, 1440));
     }
 

@@ -9,6 +9,7 @@
 //! without the pipeline library, and the result logged.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -16,6 +17,43 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::Shader;
+
+/// The adapter budget samples between frames can miss pressure during a
+/// pipeline load or compile (#2997). Sample the first driver OOM for each
+/// kind, before a library fallback can hide which call failed.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PipelineStage {
+    Compute,
+    Graphics,
+    Mesh,
+}
+
+impl PipelineStage {
+    fn first_oom(self, seen: &AtomicU8, hr: windows::core::HRESULT) -> bool {
+        if hr != windows::Win32::Foundation::E_OUTOFMEMORY {
+            return false;
+        }
+        let bit = 1 << self as u8;
+        seen.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    pub(super) fn oom(self, operation: &str, error: &windows::core::Error) {
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        if !self.first_oom(&SEEN, error.code()) {
+            return;
+        }
+        let groups = crate::host::made_host().and_then(|h| h.video_memory_groups());
+        let private = crate::compilemem::process_memory().private;
+        tracing::warn!(
+            stage = ?self, operation,
+            local_usage_bytes = groups.map(|g| g[0][1]), local_budget_bytes = groups.map(|g| g[0][0]),
+            nonlocal_usage_bytes = groups.map(|g| g[1][1]), nonlocal_budget_bytes = groups.map(|g| g[1][0]),
+            private_commit_bytes = (private != 0).then_some(private),
+            available_system_commit_bytes = crate::ahead::system_commit_free(),
+            "first host pipeline E_OUTOFMEMORY"
+        );
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Caps {
@@ -194,6 +232,26 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Set when the host refused a pipeline only because it ran out of memory, and
+/// the device is still there. Such a refusal says nothing about the shader: on a
+/// card whose budget is nearly spent the title's streaming runs the process past
+/// it for a second or two, and a compile that happens to land in that second is
+/// refused, while the same compile a second later succeeds (#2520, where 157
+/// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
+/// after the memory had recovered).
+static OUT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a refusal since the last call was the host running out of memory:
+/// the caller asks this after a build came back empty, and makes the pipeline
+/// again later rather than recording it as refused for the run.
+pub(crate) fn take_out_of_memory() -> bool {
+    OUT_OF_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The one code that means "no memory right now" rather than "this cannot be
+/// made": `E_OUTOFMEMORY`, as `0x8007000E`.
+const E_OUTOFMEMORY: u32 = 0x8007_000E;
+
 fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     f(seen.get_or_insert_with(|| Seen {
@@ -225,6 +283,12 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    // A compile the memory guard put off gives the driver's E_OUTOFMEMORY but is no
+    // refusal: it is made again later. Counted here, a Linux run's 46 "failed
+    // 0x8007000e" pipelines were all put off for a commit floor (2026-11-29).
+    if crate::memguard::deferred() {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -232,6 +296,11 @@ pub(crate) fn failed(
         // SAFETY: a plain query of the device.
         .and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err())
         .map(|e| e.code().0 as u32);
+    // Out of memory, with the device still there: the pipeline is not refused
+    // for the run, only not made yet, and `make` asks again after its wait.
+    if hr == E_OUTOFMEMORY && removed.is_none() {
+        OUT_OF_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let messages = host.and_then(|h| h.log_messages());
     let lacks = lacks(code);
     let reason = if !lacks.is_empty() {
@@ -284,7 +353,9 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    // Not a compile the memory guard put off: straight from the driver, the retry
+    // would make it past the guard while the PC is short of memory.
+    if !retry_on() || !lacks(code).is_empty() || crate::memguard::deferred() {
         return None;
     }
     let made = create();
@@ -322,5 +393,41 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A compile the memory guard put off is not counted as a refused pipeline
+    /// (it is made again later), nor retried past the guard; a refusal of the
+    /// driver's own is counted.
+    #[test]
+    fn a_compile_put_off_for_memory_is_no_failure() {
+        let error = crate::memguard::refusal();
+        let keys = || super::seen(|s| s.keys.len());
+        let before = keys();
+        crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+        super::failed("graphics", &[], &error, &[]);
+        assert_eq!(keys(), before, "put off: not recorded");
+        assert!(super::retry(&[], &[], || panic!("not made past the guard")).is_none());
+        assert!(crate::memguard::take_deferred());
+        super::failed("graphics", &[], &error, &[]);
+        assert!(keys() >= before.max(1), "the driver's own refusal is recorded");
+    }
+}
+
+#[cfg(test)]
+mod oom_tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+
+    #[test]
+    fn first_oom_is_shared_by_load_and_create_and_independent_per_stage() {
+        let seen = AtomicU8::new(0);
+        for stage in [PipelineStage::Mesh, PipelineStage::Compute, PipelineStage::Graphics] {
+            assert!(!stage.first_oom(&seen, E_INVALIDARG));
+            assert!(stage.first_oom(&seen, E_OUTOFMEMORY));
+            assert!(!stage.first_oom(&seen, E_OUTOFMEMORY));
+        }
     }
 }

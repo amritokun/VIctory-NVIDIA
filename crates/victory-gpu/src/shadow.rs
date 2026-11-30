@@ -4670,8 +4670,8 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            for (first, past) in crate::watch::part_runs(parts) {
+                let (a, b) = ((page * PAGE + first * PART).max(from), (page * PAGE + past * PART).min(to));
                 if a >= b {
                     continue;
                 }
@@ -6183,6 +6183,26 @@ impl Shadow {
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
+    /// Where the title buffer this copy holds starts, how long it is, and
+    /// whether its memory is write-watched (1 or guarded) — for the refresh
+    /// census ([`crate::host`] `refresh_census`).
+    pub(crate) fn census_key(&self) -> (u64, u64, bool) {
+        (self.start, self.len, matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED))
+    }
+
+    /// For the refresh census: whether the memory is guarded (view memory,
+    /// found by faults) rather than write-watched, and whether shaders read a
+    /// copy of it in the card's own memory.
+    pub(crate) fn census_kind(&self) -> (bool, bool) {
+        (self.watched.load(Ordering::Relaxed) == GUARDED, self.card.is_some())
+    }
+
+    /// Microseconds the last [`Shadow::update`] on this thread spent asking the
+    /// write watch and the guards what was written (the rest is copying).
+    pub(crate) fn last_ask_us() -> u64 {
+        LAST_ASK_US.with(|c| c.replace(0))
+    }
+
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let n = self.update_ranges(address, len);
         #[cfg(feature = "diagnostics")]
@@ -6361,7 +6381,11 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asked = std::time::Instant::now();
+            let writes = crate::watch::writes(from, to, true);
+            let us = asked.elapsed().as_micros() as u64;
+            LAST_ASK_US.with(|c| c.set(c.get() + us));
+            if let Some((now, written)) = writes {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -6389,6 +6413,11 @@ impl Shadow {
         to - from
     }
 
+}
+
+thread_local! {
+    /// [`Shadow::last_ask_us`].
+    static LAST_ASK_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
