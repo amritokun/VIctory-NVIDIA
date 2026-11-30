@@ -3033,6 +3033,7 @@ pub(crate) fn let_go_idle() {
                 if free {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
                     made.take()
                 } else {
                     None
