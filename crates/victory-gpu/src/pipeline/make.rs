@@ -589,7 +589,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            if p.graphics.is_none() && compute_waits() && !p.scene_input && compute_wait_workers() {
+                wait_compute(p, frame);
+                if p.made.get().is_none() {
+                    dropped(p, frame);
+                }
+            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
                 p.make();
@@ -751,6 +756,93 @@ fn compute_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_COMPUTE_WAIT_WORKERS=1`: when a dispatch needs an unbuilt compute
+/// pipeline, wait on the background worker up to the frame's remaining
+/// `VICTORY_PIPELINE_COMPUTE_WAIT_MS` budget (boosting that worker to normal
+/// priority) instead of running `p.make()` inline on the title thread.
+///
+/// Inline `p.make()` cannot be interrupted once a cold `ptxas` compile starts
+/// (causing 4-17.5 s world-entry freezes even with a 250 ms budget) and runs
+/// as a non-worker thread in `compilemem::begin`, tripping its 1 s `WAIT_OTHER`
+/// deferral path. Warm library hits and fast cold computes still complete well
+/// within the budget with zero dropped dispatches; multi-second cold compiles
+/// wait once (`ran_out`) and finish in the background without freezing the
+/// game. Off by default.
+fn compute_wait_workers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_WAIT_WORKERS").is_some_and(|v| v == "1"))
+}
+
+/// Waits for a worker to build compute pipeline `p` within `frame`'s remaining
+/// [`compute_waits_most`] budget, returning unused budget immediately once
+/// built and marking `p.ran_out` if a slow cold compile outlasts the budget so
+/// subsequent frames do not stall repeatedly while the worker finishes.
+fn wait_compute(p: &Pending, frame: u64) {
+    wait_compute_with(p, frame, compute_waits_most(), held_room());
+}
+
+fn wait_compute_with(p: &Pending, frame: u64, budget: Duration, room: Option<Duration>) {
+    if p.ran_out.load(Ordering::Relaxed) || p.retry_waits() {
+        return;
+    }
+    if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
+        return;
+    }
+    let left = {
+        let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(time) = compute_time_for_frame(&mut spent, frame) else {
+            return;
+        };
+        let left = budget.saturating_sub(*time).min(room.unwrap_or(Duration::MAX));
+        *time += left;
+        left
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() && !p.retry_waits() {
+        let rest = left.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        let _span = crate::timeline::span("wait for demanded compute pipeline");
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    let deferred = p.made.get().is_none() && p.retry_waits();
+    drop(held);
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
+    let waited = started.elapsed().min(left);
+    if !deferred && p.made.get().is_none() {
+        p.ran_out.store(true, Ordering::Relaxed);
+    }
+    {
+        let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(time) = compute_time_for_frame(&mut spent, frame) {
+            *time = time.saturating_sub(left - waited);
+            if *time >= budget && time.saturating_sub(waited) < budget {
+                tracing::info!(
+                    frame,
+                    waited_ms = time.as_millis() as u64,
+                    "compute pipelines: this frame waited its most for them; the rest are made by the workers"
+                );
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::PipelineWaitUs,
+        started.elapsed().as_micros() as u64,
+    );
+}
+
 /// Outcome of [`now_state`]: `Ready` (host pipeline exists), `Deferred`
 /// (postponed by the memory guard — retryable once commit recovers), or
 /// `Refused` (left out or permanently rejected by the translator or driver).
@@ -856,12 +948,26 @@ pub(crate) fn early(p: &Arc<Pending>) {
     early_start(p);
 }
 
-fn early_start(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
-        return;
+/// `VICTORY_COMPUTE_EARLY=1`: non-long compute pipelines (anything other than
+/// [`long_compute`]) are queued at `EARLY` priority as soon as the title
+/// creates them so utility, culling, and lighting setup passes finish compiling
+/// during loading instead of stalling the world's first frames. Off by default.
+fn compute_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_EARLY").is_some_and(|v| v == "1"))
+}
+
+fn should_early_start(p: &Pending, screen_early_on: bool, compute_early_on: bool, wanted_early: bool) -> bool {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        return false;
     }
-    let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    let screen = p.screen && screens_first() && screen_early_on;
+    let compute = p.graphics.is_none() && !p.long && compute_early_on;
+    p.scene_input || screen || compute || wanted_early
+}
+
+fn early_start(p: &Arc<Pending>) {
+    if should_early_start(p, screen_early(), compute_early(), super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -1254,11 +1360,13 @@ fn longest_first() -> bool {
 
 const LONG_MS: u64 = 10_000;
 
-/// The unclaimed entry of `list` that took longest by `ms` (the first among
-/// equals); claimed ones are dropped from it.
-fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
+/// Take the first eligible slow job by historical build time. When the
+/// speculative compute slots are full, its compute jobs stay queued.
+fn ranked_slow<K: Ord>(list: &mut VecDeque<Arc<Pending>>, compute_free: bool, rank: impl Fn(&str) -> K) -> Option<Arc<Pending>> {
     list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
-    let at = (0..list.len()).max_by_key(|&i| (ms(&list[i].key), std::cmp::Reverse(i)))?;
+    let (at, _) = list.iter().enumerate()
+        .filter(|(_, p)| compute_free || p.graphics.is_some())
+        .min_by_key(|(_, p)| rank(&p.key))?;
     list.remove(at)
 }
 
@@ -1382,16 +1490,15 @@ impl Queue {
                     .map(|p| quickest(&mut self.requested, p));
             }
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
-            let mut early = p.is_none() && free && !asked_only;
-            if early {
+            if p.is_none() && free && !asked_only {
                 p = unclaimed(&mut self.early);
                 unasked = p.is_some();
             }
             if p.is_none() && free && !asked_only && self.slow_now < slow_limit {
                 p = if hits_first() {
-                    shortest(&mut self.slow, super::library::slow_ms)
+                    ranked_slow(&mut self.slow, compute_free, super::library::slow_ms)
                 } else if longest_first() {
-                    longest(&mut self.slow, super::library::slow_ms)
+                    ranked_slow(&mut self.slow, compute_free, |key| std::cmp::Reverse(super::library::slow_ms(key)))
                 } else {
                     unclaimed(&mut self.slow)
                 };
@@ -1401,8 +1508,7 @@ impl Queue {
                     unasked = true;
                 }
             }
-            early &= p.is_some();
-            if let Some(p) = p.as_ref().filter(|p| early && p.graphics.is_none() && self.early_compute_cap != usize::MAX) {
+            if let Some(p) = p.as_ref().filter(|p| unasked && p.graphics.is_none() && self.early_compute_cap != usize::MAX) {
                 p.was_early_compute.store(true, Ordering::Relaxed);
                 self.early_compute_now += 1;
             }
@@ -1481,14 +1587,6 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
 fn hits_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_HITS_FIRST").is_some_and(|v| v == "1"))
-}
-
-/// The unclaimed entry of `list` that took least by `ms` (the first among
-/// equals), for [`hits_first`]; claimed ones are dropped.
-fn shortest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Option<Arc<Pending>> {
-    list.retain(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
-    let at = (0..list.len()).min_by_key(|&i| (ms(&list[i].key), i))?;
-    list.remove(at)
 }
 
 /// `VICTORY_PIPELINE_MOST_DROPPED=1`: of the requested pipelines, the one
@@ -2306,7 +2404,9 @@ mod tests {
         };
         let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
         list[1].queue_state.store(MAKING, Ordering::Relaxed);
-        let taken: Vec<String> = std::iter::from_fn(|| longest(&mut list, ms)).map(|p| p.key.clone()).collect();
+        let rank = |key: &str| std::cmp::Reverse(ms(key));
+        assert!(ranked_slow(&mut list, false, rank).is_none());
+        let taken: Vec<String> = std::iter::from_fn(|| ranked_slow(&mut list, true, rank)).map(|p| p.key.clone()).collect();
         assert_eq!(taken, ["c", "d", "a", "e"]);
     }
 
@@ -2326,7 +2426,8 @@ mod tests {
         };
         let mut list: VecDeque<_> = ["a", "b", "c", "d", "e"].map(one).into();
         list[1].queue_state.store(MAKING, Ordering::Relaxed);
-        let taken: Vec<String> = std::iter::from_fn(|| shortest(&mut list, ms)).map(|p| p.key.clone()).collect();
+        assert!(ranked_slow(&mut list, false, ms).is_none());
+        let taken: Vec<String> = std::iter::from_fn(|| ranked_slow(&mut list, true, ms)).map(|p| p.key.clone()).collect();
         assert_eq!(taken, ["e", "c", "a", "d"]);
     }
 
@@ -2574,5 +2675,45 @@ mod tests {
             DeadRtPolicy { skip_dead: true, skip_gather_copy: false },
         );
         assert_eq!(state_of(&left_out), BuildState::Refused);
+    }
+
+    #[test]
+    fn compute_early_queues_normal_compute_but_skips_long_rt_resolves() {
+        let shader = |stage: &'static str, name: &[u8]| {
+            Arc::new(Shader {
+                stage,
+                hash: "1122334455667788".to_owned(),
+                container: name.to_vec(),
+                ambient: None,
+                mirror: None,
+                translated: OnceLock::from(None),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        let default_off = DeadRtPolicy { skip_dead: false, skip_gather_copy: false };
+        let utility = Pending::new_with(vec![shader("compute", b"CS_DepthCopy")], None, default_off);
+        let long_compute_p = Pending::new_with(vec![shader("compute", b"CS_GatherRaymarchedLocalLights")], None, default_off);
+
+        assert!(!should_early_start(&utility, false, false, false));
+        assert!(should_early_start(&utility, false, true, false));
+        assert!(long_compute_p.long);
+        assert!(!should_early_start(&long_compute_p, false, true, false));
+        assert!(should_early_start(&long_compute_p, false, true, true));
+    }
+
+    #[test]
+    fn wait_compute_bounds_wait_and_skips_subsequent_frames_after_timeout() {
+        let p = Pending::new(Vec::new(), None);
+        let budget = Duration::from_millis(25);
+        let t0 = Instant::now();
+        wait_compute_with(&p, 9_000_001, budget, None);
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert!(p.ran_out.load(Ordering::Relaxed), "timed-out compute marks ran_out");
+
+        // Subsequent frame skips waiting immediately while background worker compiles.
+        let t1 = Instant::now();
+        wait_compute_with(&p, 9_000_002, budget, None);
+        assert!(t1.elapsed() < Duration::from_millis(10));
     }
 }

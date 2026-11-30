@@ -10,7 +10,7 @@ from statistics import median
 FRAME = re.compile(
     r"\b(\d+(?:\.\d+)?) fps, (\d+(?:\.\d+)?) ms/frame"
     r" \((\d+(?:\.\d+)?) preparing:.*?\),\s*(\d+) draws/frame,"
-    r" dropped \d+ without a host pipeline \((\d+) being made\)"
+    r" dropped \d+ (?:draws or dispatches|without a host pipeline) \((\d+) being made\)"
 )
 ROOM = re.compile(
     r"the texture queue's room:.*?\+ (\d+) MB kept for render targets"
@@ -18,12 +18,15 @@ ROOM = re.compile(
 )
 UPLOADS = re.compile(r"texture uploads: (\d+) recorded, (\d+) left out")
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 MAX_OFFSET_SECONDS = 0.5
 
 
 def read_samples(lines):
     frames, budgets, uploads = [], [], []
     for line in lines:
+        if "\x1b" in line:
+            line = ANSI.sub("", line)
         match = FRAME.search(line)
         budget = ROOM.search(line)
         upload = UPLOADS.search(line) if "frame account per frame:" in line else None

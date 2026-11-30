@@ -78,7 +78,7 @@ enum NodeAt {
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// the node's address, for the second half of a 128-byte node, and
     /// whether there is a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    Memory { slot: V, handle: V, byte: V, low: V, high: V, mapped: V },
 }
 
 /// The ray operands, as floats.
@@ -109,6 +109,13 @@ pub(in crate::emit) fn bvh_miss() -> bool {
         std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
             && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
     })
+}
+
+/// Join the second half's address and slot before loading its words. A
+/// 128-byte node that crosses a page still performs its own page lookup.
+fn merge_box_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MERGE_LOADS").is_some_and(|v| v == "1"))
 }
 
 impl<'a> Lower<'a> {
@@ -235,8 +242,9 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard, true);
+                let (slot, handle, byte, mapped) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
+                    slot,
                     handle,
                     byte,
                     low,
@@ -301,10 +309,21 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    /// `top`: the code is in no branch of the instruction's own, so the loads
-    /// that come after it may take the node's page from this look
+    /// The code is in no branch of the instruction's own, so later loads
+    /// may take the node's page from this look
     /// ([`Lower::memory_near`]).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>, top: bool) -> (V, V, V) {
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, V) {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            let (slot, byte, mapped) = self.bvh_page(low, high);
+            return (slot, self.bvh_handle(slot), byte, mapped);
+        }
+        self.memory_near(low, high, (low, high), guard)
+    }
+
+    /// Descriptor index and byte of a fresh page lookup. The second half is
+    /// already inside the instruction's lane guard.
+    fn bvh_page(&mut self, low: V, high: V) -> (V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -312,7 +331,6 @@ impl<'a> Lower<'a> {
             // which is zeros.
             let c = self.cur;
             let slot = self.s.m.i32(slot);
-            let handle = self.s.heap_handle(c, slot, false, false, (11, 0));
             let (base_low, base_high) =
                 (self.s.m.i32(base as u32), self.s.m.i32((base >> 32) as u32));
             let at = self.s.m.bin(c, Bin::Sub, low, base_low);
@@ -321,15 +339,19 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (slot, at, inside);
         }
-        let (handle, byte) = if top {
-            self.memory_near(low, high, (low, high), guard)
-        } else {
-            self.memory(low, high, guard, false)
-        };
-        let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let page = self.memory_page(low, high);
+        let (slot, start, mapped) = self.memory_entry(page, None, false);
+        (slot, self.memory_byte(start, low), mapped)
+    }
+
+    fn bvh_handle(&mut self, slot: V) -> V {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            return self.s.heap_handle(self.cur, slot, false, false, (11, 0));
+        }
+        self.memory_handle(self.cur, slot)
     }
 
     /// The 12 dwords of the second 64 bytes of a 128-byte node, and for a
@@ -353,11 +375,11 @@ impl<'a> Lower<'a> {
             NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
                 // (As it was: `VICTORY_MEMORY_NEAR=0`.)
                 let (low, high) = self.address_plus(low, high, 64);
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None, false);
-                let second = NodeAt::Memory { handle, byte, low, high, mapped };
-                (self.bvh_node_words(second, None, 0, 12), Some(mapped))
+                let (slot, byte, mapped) = self.bvh_page(low, high);
+                let handle = self.bvh_handle(slot);
+                (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), Some(mapped))
             }
-            NodeAt::Memory { handle, byte, low, high, mapped } => {
+            NodeAt::Memory { slot, handle, byte, low, high, mapped } => {
                 let head = self.cur;
                 let (in_page, last_whole, size) = (self.s.m.i32(0xFFFF), self.s.m.i32(0xFF80), self.s.m.i32(64));
                 let within = self.s.m.bin(head, Bin::And, low, in_page);
@@ -370,30 +392,36 @@ impl<'a> Lower<'a> {
                 // The same page: the same copy, 64 bytes on.
                 self.cur = near;
                 let near_byte = self.s.m.bin(near, Bin::Add, byte, size);
-                let near_at = NodeAt::Memory { handle, byte: near_byte, low, high, mapped };
-                let near_words = self.bvh_node_words(near_at, None, 0, 12);
+                let merge = merge_box_loads();
+                let near_words = (!merge).then(|| {
+                    self.bvh_node_words(NodeAt::Buffer { handle, byte: near_byte }, None, 0, 12)
+                });
                 let near_end = self.cur;
                 self.s.m.terminate(near_end, Term::Br(join));
                 // The next page: a place, and a copy, of its own maybe.
                 self.cur = far;
                 let (far_low, far_high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (far_handle, far_byte, far_mapped) = self.bvh_memory(far_low, far_high, None, false);
-                let far_at = NodeAt::Memory {
-                    handle: far_handle,
-                    byte: far_byte,
-                    low: far_low,
-                    high: far_high,
-                    mapped: far_mapped,
-                };
-                let far_words = self.bvh_node_words(far_at, None, 0, 12);
+                let (far_slot, far_byte, far_mapped) = self.bvh_page(far_low, far_high);
+                let far_words = (!merge).then(|| {
+                    let handle = self.bvh_handle(far_slot);
+                    self.bvh_node_words(NodeAt::Buffer { handle, byte: far_byte }, None, 0, 12)
+                });
                 let far_end = self.cur;
                 self.s.m.terminate(far_end, Term::Br(join));
                 self.cur = join;
+                if merge {
+                    let (slot, byte, there) = self.memory_joined(
+                        join, (near_end, slot, near_byte, mapped), (far_end, far_slot, far_byte, far_mapped),
+                    );
+                    let handle = self.bvh_handle(slot);
+                    let words = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12);
+                    return (words, Some(there));
+                }
                 let i32t = self.s.t.i32;
-                let words = near_words
+                let words = near_words.expect("unmerged near box words")
                     .iter()
-                    .zip(&far_words)
+                    .zip(far_words.as_ref().expect("unmerged far box words"))
                     .map(|(&n, &f)| {
                         let phi = self.s.m.phi(join, i32t);
                         self.s.m.set_phi(phi, vec![(n, near_end), (f, far_end)]);

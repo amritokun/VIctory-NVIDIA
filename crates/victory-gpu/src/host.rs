@@ -3346,6 +3346,25 @@ fn make_or_free_and_retry<T>(
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+const PRIVATE_UPLOAD_CHUNK: usize = 64 << 20;
+
+/// In the tiled-texture diagnostic run of 2026-11-29, 168 MiB of dirty
+/// ranges remained when even a 64 MiB upload was refused at world entry.
+/// Keep all the ranges and use a smaller transfer buffer under commit pressure.
+fn private_upload_chunk<T>(
+    mut make: impl FnMut(u64) -> windows::core::Result<T>,
+) -> windows::core::Result<(T, usize)> {
+    const MIN: usize = 1 << 20;
+    let mut cap = PRIVATE_UPLOAD_CHUNK;
+    loop {
+        match make(cap as u64) {
+            Ok(upload) => return Ok((upload, cap)),
+            Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY && cap > MIN => cap /= 4,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 struct CardShared {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -7063,7 +7082,6 @@ impl Host {
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
             let (allocator, list) = &sync;
-            const CHUNK_STREAM_THRESHOLD: u64 = 64 << 20;
             let private_bytes: u64 = if own.is_none() && !upcheck::on() {
                 dirty
                     .iter()
@@ -7076,7 +7094,7 @@ impl Host {
             } else {
                 0
             };
-            let streamed_private = private_bytes > CHUNK_STREAM_THRESHOLD;
+            let streamed_private = private_bytes > PRIVATE_UPLOAD_CHUNK as u64;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
@@ -7494,13 +7512,15 @@ impl Host {
     }
 
     /// Streams a large burst of dirty ranges from private CPU mirrors into
-    /// their card buffers through one reusable 64 MiB upload buffer, closing,
-    /// executing, and waiting on a local fence between chunks.
+    /// their card buffers through one reusable upload buffer of up to 64 MiB.
     ///
     /// Why: when the title enters the world and populates ~2 GiB of carded
     /// buffers in one submission, allocating a single packed upload buffer or
     /// one snapshot per shadow spikes Windows commit by 2–4 GiB, triggering
     /// `E_OUTOFMEMORY`, deferring pipeline builds, and thrashing the pagefile.
+    /// `VICTORY_PRIVATE_UPLOAD_OVERLAP=1` divides that same buffer in two on
+    /// large bursts. The CPU fills one slice while the card reads the other.
+    /// Each slice and its command allocator are fenced before reuse.
     ///
     /// # Safety
     /// The caller holds exclusive access to `self.queue` (as in `card_record`)
@@ -7514,11 +7534,7 @@ impl Host {
         dirty: &[(std::sync::Arc<crate::shadow::Shadow>, crate::shadow::DirtyRanges)],
         total_bytes: u64,
     ) -> windows::core::Result<()> {
-        const CHUNK: usize = 64 << 20;
-        let cap = (total_bytes as usize).min(CHUNK);
-        let (upload, mapped) = self.upload_buffer(cap as u64).unwrap_or_else(|| {
-            fail(format_args!("could not allocate {cap}-byte chunked upload buffer for {total_bytes} dirty bytes"))
-        });
+        let ((upload, mapped), cap) = private_upload_chunk(|size| self.upload_buffer_own_result(size))?;
         name(&upload, || "chunked private mirror upload".into());
         // SAFETY: plain fence and auto-reset event local to this burst.
         let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
@@ -7534,83 +7550,106 @@ impl Host {
             }
         }
         let _event_guard = EventGuard(event);
+        let alternate = if crate::asked_for!("VICTORY_PRIVATE_UPLOAD_OVERLAP")
+            && cap == PRIVATE_UPLOAD_CHUNK && total_bytes >= 256 << 20
+        {
+            self.make_prelude()
+        } else {
+            None
+        };
+        let slots = if alternate.is_some() { 2 } else { 1 };
+        let cap = cap / slots;
+        let lists = [(allocator, list), alternate.as_ref().map_or((allocator, list), |(a, l)| (a, l))];
 
-        let mut fence_value = 0u64;
         let mut chunks = 0u64;
         let mut used = 0usize;
         let mut open = false;
-        let mut waited_residency = false;
 
-        let flush = |used: &mut usize,
-                     open: &mut bool,
-                     fence_value: &mut u64,
-                     chunks: &mut u64,
-                     waited_residency: &mut bool|
-         -> windows::core::Result<()> {
+        let wait = |target| {
+            // SAFETY: the fence and event belong to this burst and outlive the wait.
+            unsafe {
+                if target != 0 && !fence_reached(fence.GetCompletedValue(), target) {
+                    wait_host_fence(&fence, target, event, "chunked private mirror upload");
+                }
+            }
+        };
+        let flush = |used: &mut usize, open: &mut bool, chunks: &mut u64| -> windows::core::Result<()> {
             if !*open {
                 return Ok(());
             }
-            // SAFETY: open list owned by caller; `upload` and all shadows stay
-            // alive until the local fence wait completes below.
+            let (_, list) = lists[*chunks as usize % slots];
+            // SAFETY: open list from the current slot. The upload buffer,
+            // shadows and both allocators stay alive until the final wait.
             unsafe {
                 list.Close()?;
-                if !*waited_residency {
+                if *chunks == 0 {
                     before_send(&self.queue);
-                    *waited_residency = true;
                 }
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                *fence_value += 1;
-                self.queue.Signal(&fence, *fence_value)?;
-                if fence.GetCompletedValue() < *fence_value {
-                    fence.SetEventOnCompletion(*fence_value, event)?;
-                    WaitForSingleObject(event, INFINITE);
+                *chunks += 1;
+                if let Err(e) = self.queue.Signal(&fence, *chunks) {
+                    fail(format_args!("no completion fence for a private mirror upload ({e})"));
                 }
             }
             *used = 0;
             *open = false;
-            *chunks += 1;
             Ok(())
         };
 
         let began = Instant::now();
-        for (shadow, ranges) in dirty {
-            let Some((staging, _, _)) = shadow.card_sides() else {
-                continue;
-            };
-            if staging.is_some() || ranges.is_empty() {
-                continue;
-            }
-            let src = shadow.card_data();
-            for &(a, b) in ranges.iter() {
-                let mut pos = a;
-                while pos < b {
-                    if used == cap {
-                        flush(&mut used, &mut open, &mut fence_value, &mut chunks, &mut waited_residency)?;
-                    }
-                    if !open {
-                        // SAFETY: previous chunk (or prior submission) finished on `fence`.
-                        unsafe {
-                            allocator.Reset()?;
-                            list.Reset(allocator, None)?;
+        let recorded = (|| {
+            for (shadow, ranges) in dirty {
+                let Some((staging, _, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                if staging.is_some() || ranges.is_empty() {
+                    continue;
+                }
+                let src = shadow.card_data();
+                for &(a, b) in ranges.iter() {
+                    let mut pos = a;
+                    while pos < b {
+                        if used == cap {
+                            flush(&mut used, &mut open, &mut chunks)?;
                         }
-                        open = true;
+                        let slot = chunks as usize % slots;
+                        let (allocator, list) = lists[slot];
+                        if !open {
+                            wait(chunks.saturating_sub(slots as u64 - 1));
+                            // SAFETY: the previous use of this slot completed.
+                            unsafe {
+                                allocator.Reset()?;
+                                list.Reset(allocator, None)?;
+                            }
+                            open = true;
+                        }
+                        let take = (b - pos).min(cap - used);
+                        let offset = slot * cap + used;
+                        // SAFETY: the source range lies in the mirror. The
+                        // destination fits this slot, whose fence was waited
+                        // before opening it. The other slot is disjoint.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src.add(pos), mapped.add(offset), take);
+                            list.CopyBufferRegion(&shadow.buffer, pos as u64, &upload, offset as u64, take as u64);
+                        }
+                        used += take;
+                        pos += take;
                     }
-                    let take = (b - pos).min(cap - used);
-                    // SAFETY: `pos..pos+take` is within `shadow.card_data()`,
-                    // `used..used+take` is within `mapped[..cap]`, and `upload`
-                    // is idle while recording until `flush` waits on `fence`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(src.add(pos), mapped.add(used), take);
-                        list.CopyBufferRegion(&shadow.buffer, pos as u64, &upload, used as u64, take as u64);
-                    }
-                    used += take;
-                    pos += take;
                 }
             }
+            flush(&mut used, &mut open, &mut chunks)
+        })();
+        // Even a later recording failure must keep earlier copies alive.
+        wait(chunks);
+        if alternate.is_some() {
+            drop(alternate);
+            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
-        flush(&mut used, &mut open, &mut fence_value, &mut chunks, &mut waited_residency)?;
+        recorded?;
         tracing::info!(
             mb = total_bytes >> 20,
+            chunk_mib = cap >> 20,
+            slots,
             chunks,
             ms = began.elapsed().as_millis() as u64,
             "streamed large private buffer update in bounded upload chunks"
@@ -12236,6 +12275,8 @@ struct Batch {
     ahead: ByCopy<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
+    /// Reusable keep-flags for lock-free parallel refresh sifting ([`sift_spans`]).
+    sift_keep: Vec<std::sync::atomic::AtomicBool>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12304,22 +12345,37 @@ fn front_sift() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
 }
 
-/// [`front_sift`]: the spans that may copy something, in their order.
-fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+/// [`front_sift`] / [`flush_sift`]: keeps only the spans that may copy
+/// something, in their original order, using a pre-snapshotted `ahead_snap`
+/// and lock-free `nothing_new_with` across 32-item chunks with zero heap
+/// allocations after warm-up.
+fn sift_spans(
+    spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    ahead_snap: &[(usize, usize)],
+    keep: &mut Vec<std::sync::atomic::AtomicBool>,
+) {
     use std::sync::atomic::AtomicBool;
-    let spans = std::sync::Arc::new(spans);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..spans.len()).map(|_| AtomicBool::new(false)).collect());
-    let (s, k) = (spans.clone(), keep.clone());
-    crate::shadow::wide_each(spans.len(), move |i| {
-        let (shadow, from, to) = &s[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
+    let n = spans.len();
+    if keep.len() < n {
+        keep.resize_with(n, || AtomicBool::new(false));
+    }
+    let flags = &keep[..n];
+    crate::shadow::wide_each_scoped(n, 32, &|lo, hi| {
+        for i in lo..hi {
+            let (shadow, from, to) = &spans[i];
+            flags[i].store(!shadow.nothing_new_with(ahead_snap, *from, *to - *from), Ordering::Relaxed);
         }
     });
-    let spans = std::sync::Arc::try_unwrap(spans).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = spans.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(s, _)| s).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
+    let mut idx = 0usize;
+    spans.retain(|_| {
+        let kept = flags[idx].load(Ordering::Relaxed);
+        idx += 1;
+        kept
+    });
+    let skipped = (n - spans.len()) as u64;
+    if skipped != 0 {
+        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+    }
 }
 
 /// Start the largest texture first in this CPU worker batch, leaving every
@@ -12780,15 +12836,19 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
+        if !batch && !spans.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
         if front_sift() && !batch && spans.len() > FEW {
-            spans = sift_front(spans);
+            sift_spans(&mut spans, &self.ahead_snap, &mut self.sift_keep);
         } else {
             let all = spans.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|_| !same.next().unwrap_or(false));
             } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                let ahead_snap = &self.ahead_snap;
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
             let skipped = (all - spans.len()) as u64;
             if skipped != 0 {
@@ -12814,10 +12874,6 @@ impl Batch {
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12872,7 +12928,11 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         let started = std::time::Instant::now();
-        due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        if !due.is_empty() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            let ahead_snap = &self.ahead_snap;
+            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+        }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -12958,19 +13018,21 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
-        const MANY_CHUNK: usize = 8;
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
+        if light && !batch {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = self.refreshes.len();
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
             } else {
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                let ahead_snap = &self.ahead_snap;
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -12978,10 +13040,12 @@ impl Batch {
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
-        let sifted = many && flush_sift();
+        // The batch check already sifted these spans against the live journal.
+        // Its path does not take an ahead snapshot for this flush.
+        let sifted = many && !batch && flush_sift();
         if sifted {
             let started = std::time::Instant::now();
-            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
+            sift_spans(&mut self.refreshes, &self.ahead_snap, &mut self.sift_keep);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
@@ -13019,10 +13083,14 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
+                if check_noop && ahead {
+                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                }
+                let ahead_snap = &self.ahead_snap;
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new(*from, *to - *from) {
+                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
                             noops += 1;
                             continue;
                         }
@@ -13065,24 +13133,6 @@ impl Batch {
 fn flush_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
-}
-
-/// [`flush_sift`]: the refreshes that may copy something, in their order.
-fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::atomic::AtomicBool;
-    let refreshes = std::sync::Arc::new(refreshes);
-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
-    let (r, k) = (refreshes.clone(), keep.clone());
-    crate::shadow::wide_each(refreshes.len(), move |i| {
-        let (shadow, from, to) = &r[i];
-        if !shadow.nothing_new(*from, *to - *from) {
-            k[i].store(true, Ordering::Relaxed);
-        }
-    });
-    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
-    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
-    left
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -13567,6 +13617,10 @@ impl Host {
 
     /// [`Host::upload_buffer`] as an allocation of its own.
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_own_result(size).ok()
+    }
+
+    fn upload_buffer_own_result(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let (made, freed) = make_or_free_and_retry(|| self.make_upload_buffer(size), free_all_spares);
@@ -13581,14 +13635,10 @@ impl Host {
                 );
             }
         }
-        match made {
-            Ok(made) => Some(made),
-            Err(e) => {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
-                None
-            }
-        }
+        made.inspect_err(|e| {
+            crate::residency::allocation_error(e);
+            tracing::warn!(error = %e, size, "no upload buffer");
+        })
     }
 
     /// [`Host::upload_buffer`]'s one try.
@@ -16543,7 +16593,37 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::{Spare, make_or_free_and_retry};
+    use super::{Spare, make_or_free_and_retry, private_upload_chunk};
+
+    #[test]
+    fn private_upload_reduces_chunk_size_on_out_of_memory() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        use windows::core::Error;
+
+        let mut sizes = Vec::new();
+        let (upload, cap) = private_upload_chunk(|size| {
+            sizes.push(size);
+            if size > 4 << 20 { Err(Error::from(E_OUTOFMEMORY)) } else { Ok(size) }
+        }).unwrap();
+        assert_eq!(sizes, [64 << 20, 16 << 20, 4 << 20]);
+        assert_eq!((upload, cap), (4 << 20, 4 << 20));
+    }
+
+    #[test]
+    fn private_upload_stops_at_one_mib_or_at_a_different_error() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::Error;
+
+        for (error, expected) in [(E_OUTOFMEMORY, 4), (E_INVALIDARG, 1)] {
+            let mut tries = 0;
+            let result = private_upload_chunk::<()>(|_| {
+                tries += 1;
+                Err(Error::from(error))
+            });
+            assert_eq!(result.unwrap_err().code(), error);
+            assert_eq!(tries, expected);
+        }
+    }
 
     /// Refused for want of memory, a buffer is asked again once memory was
     /// given back; not when none was, nor after another refusal (#944).

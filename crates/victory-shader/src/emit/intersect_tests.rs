@@ -320,6 +320,11 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
             box_nodes.push((s.add(nodes::box16(ids, boxes), 16), 4));
         }
     }
+    // In the title-memory cases this node's first 64 bytes are at the end
+    // of one page and the second half must be read from the next page.
+    let split = (0xffc0 - (BASE as u32 & 0xffff) - NODES) as usize;
+    s.words.resize(split / 4, 0);
+    box_nodes.push((s.add(nodes::box32(ids, lined), 32), 5));
     // Triangles: one of the reference's tests, a pair as the title's
     // builder stores it, all four triangles of a full node with turned
     // ids, random ones.

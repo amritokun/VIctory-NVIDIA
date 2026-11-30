@@ -146,30 +146,51 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPARE_BLOCKS", "8"),
     ("VICTORY_COMMIT_FLOOR_MB", "1536"),
     // Phase 1b + Phase 3 loading & CPU pipeline optimizations (2026-11-29):
-    // cap parallel driver pipeline compiles at 4 general workers (+2 screen)
-    // and lower soft physical-RAM compile throttle to 512 MiB so 32 GB hosts
-    // with 18+ GiB free commit do not serialize compiles 1-at-a-time; pre-sift
-    // the ~86% no-op buffer refreshes in parallel before GetWriteWatch; index
-    // the texture queue by due frame; and pipeline submission sending and
-    // upload copies off the submitting thread.
+    // cap parallel driver pipeline compiles at 4 general workers (+2 screen
+    // +1 asked-only), rely on the hard 1.5 GiB commit floor rather than the
+    // soft physical-RAM throttle (so 32 GB hosts with 11+ GiB free commit do
+    // not serialize compiles 1-at-a-time or defer them), pre-sift the ~86%
+    // no-op buffer refreshes in parallel before GetWriteWatch, index the
+    // texture queue by due frame, and pipeline submission sending and upload
+    // copies off the submitting thread.
     ("VICTORY_PIPELINE_WORKERS", "4"),
-    ("VICTORY_MEMORY_FLOOR_MB", "512"),
+    ("VICTORY_MEMORY_FLOOR_MB", "0"),
     ("VICTORY_FLUSH_SIFT", "1"),
     ("VICTORY_FRONT_SIFT", "1"),
     ("VICTORY_DUE_INDEX", "1"),
     ("VICTORY_SUBMIT_SPLIT", "1"),
-    // Phase 3 Wave 2 stutter & CPU elimination (2026-11-29): wait for
-    // residency on texture blocks only (cuts 24k plain-buffer waits / 17.7 s
-    // of stalls), skip OS zeroing of title-filled textures, disable the
-    // 1.3 s/5 s VirtualQuery VAD-lock walk in release play, raise the
-    // in-flight list cap to 512 for 240-357-list Series X frames, avoid
-    // blocking RT recording threads on write-watch mutex convoys, and cap
-    // synchronous compute-pipeline compile waits to 250 ms.
+    // Phase 3 Wave 2+3A stutter, first-moment smoothness & CPU elimination
+    // (2026-11-29): wait for residency on texture blocks only, skip OS zeroing
+    // of title-filled textures, disable the 1.3 s/5 s VirtualQuery VAD-lock
+    // walk in release play, raise the in-flight list cap to 512 for Series X
+    // frames, avoid blocking RT recording threads on write-watch mutex convoys,
+    // sweep idle objects behind flights (kills 180-200 ms every-1.5 s settle
+    // spikes), overlap GetWriteWatch with card-step planning, serve fills
+    // behind placed copies on the GPU, pre-queue screen and non-long compute
+    // pipelines during loading, and bound compute waits on background workers
+    // so cold ptxas compiles never freeze the title thread for 4-17 s.
     ("VICTORY_WAIT_RESIDENT", "textures"),
     ("VICTORY_NOT_ZEROED", "1"),
     ("VICTORY_PROCESS_MEMORY", "0"),
     ("VICTORY_LATE_WAIT_LISTS", "512"),
     ("VICTORY_MEMORY_NO_WAIT", "1"),
+    ("VICTORY_SWEEP_AHEAD", "1"),
+    ("VICTORY_ASK_FIRST", "1"),
+    ("VICTORY_PLACED_FILLS", "1"),
+    ("VICTORY_SCREEN_EARLY", "1"),
+    ("VICTORY_SCREEN_WAIT_ONCE", "1"),
+    ("VICTORY_PIPELINE_WAIT_FREE", "1"),
+    ("VICTORY_PIPELINE_WAIT_MS", "100"),
+    ("VICTORY_PIPELINE_NOW_FIRST", "1"),
+    ("VICTORY_PIPELINE_MOST_DROPPED", "1"),
+    ("VICTORY_PIPELINE_HITS_FIRST", "1"),
+    ("VICTORY_COMPUTE_FIRST", "1"),
+    ("VICTORY_COMPUTE_AHEAD", "2"),
+    ("VICTORY_PIPELINE_QUICK_FIRST", "1"),
+    ("VICTORY_PIPELINE_ASKED_WORKERS", "1"),
+    ("VICTORY_COMPUTE_KEEP", "1"),
+    ("VICTORY_COMPUTE_EARLY", "1"),
+    ("VICTORY_COMPUTE_WAIT_WORKERS", "1"),
     ("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "250"),
 ];
 

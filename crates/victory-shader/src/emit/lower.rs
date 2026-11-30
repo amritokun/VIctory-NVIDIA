@@ -331,8 +331,6 @@ struct Lower<'a> {
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
-    /// Whether the page [`Lower::memory`] last looked for has a copy.
-    page_there: Option<V>,
     /// The looks in the directory of title memory that loads of a program
     /// that walks have made so far ([`Lower::memory_near`]), in the order
     /// they were lowered.
@@ -1519,7 +1517,6 @@ impl<'a> Lower<'a> {
             stale: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
-            page_there: None,
             looks: Vec::new(),
             idom: None,
             ordered: if x.native.stage == HwStage::Ps {
@@ -3144,8 +3141,7 @@ impl<'a> Lower<'a> {
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         let page = self.memory_page(lo, hi);
-        let (slot, start, there) = self.memory_entry(page, guard, store);
-        self.page_there = Some(there);
+        let (slot, start, _) = self.memory_entry(page, guard, store);
         self.memory_view(slot, start, lo)
     }
 
@@ -3244,14 +3240,15 @@ impl<'a> Lower<'a> {
     /// ([`Lower::memory_entry`]).
     fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
         let c = self.cur;
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let h = self.memory_handle(c, slot);
+        (h, self.memory_byte(start, lo))
+    }
+
+    fn memory_byte(&mut self, start: V, lo: V) -> V {
+        let c = self.cur;
         let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
-        let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        self.s.m.bin(c, Bin::Add, start, within)
     }
 
     /// Whether this program's loads by address share their looks in the
@@ -3270,14 +3267,16 @@ impl<'a> Lower<'a> {
     /// A read of the page an earlier read looked up takes that look's copy
     /// and start: no load from the directory, no test for a missing page.
     ///
-    /// This form gives a view's handle, for the node test's own loads; it
-    /// saves the look but picks the view anew (a handle cannot be joined).
+    /// Gives the slot, handle, byte and mapped bit for the node test. It saves the look
+    /// but picks the view anew (a handle cannot be joined).
     /// [`Lower::memory_near_words`] reads through the earlier look's view.
-    pub(super) fn memory_near(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>) -> (V, V) {
-        if !self.memory_shares() {
-            return self.memory(lo, hi, guard, false);
-        }
+    pub(super) fn memory_near(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>) -> (V, V, V, V) {
         let page = self.memory_page(lo, hi);
+        if !self.memory_shares() {
+            let (slot, start, there) = self.memory_entry(page, guard, false);
+            let (view, byte) = self.memory_view(slot, start, lo);
+            return (slot, view, byte, there);
+        }
         let (slot, start, there) = match self.look_before(base) {
             None => self.memory_entry(page, guard, false),
             Some(earlier) => {
@@ -3295,7 +3294,6 @@ impl<'a> Lower<'a> {
                 self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
             }
         };
-        self.page_there = Some(there);
         let (view, byte) = self.memory_view(slot, start, lo);
         self.looks.push(Look {
             ir: self.cur_ir,
@@ -3307,7 +3305,7 @@ impl<'a> Lower<'a> {
             home: self.cur,
             view: Some(view),
         });
-        (view, byte)
+        (slot, view, byte, there)
     }
 
     /// The slot, the start and "there is a copy" of a look at `join`, from
@@ -3351,7 +3349,6 @@ impl<'a> Lower<'a> {
         let page = self.memory_page(lo, hi);
         let Some(earlier) = self.look_before(base) else {
             let (slot, start, there) = self.memory_entry(page, guard, false);
-            self.page_there = Some(there);
             let (view, byte) = self.memory_view(slot, start, lo);
             self.looks.push(Look {
                 ir: self.cur_ir,
@@ -3407,7 +3404,6 @@ impl<'a> Lower<'a> {
             .collect();
         let (slot, start, there) =
             self.memory_joined(join, (short, look.slot, look.start, look.there), (far_end, slot, start, there));
-        self.page_there = Some(there);
         self.looks.push(Look {
             ir: self.cur_ir,
             base,
@@ -3422,7 +3418,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The handle of the raw view of title memory at heap slot `slot`, made
-    /// in `block`.
+    /// in `block`. Builder threads read what others in their dispatch wrote
+    /// during refit, so builder views are globally coherent.
     fn memory_handle(&mut self, block: usize, slot: V) -> V {
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         self.s.heap_handle(block, slot, false, true, (11 | 0x1000 | coherent, 0))

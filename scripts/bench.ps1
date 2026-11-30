@@ -8,11 +8,13 @@ compared.
 .DESCRIPTION
 Each run gets a folder of its own (default: <cache_dir's parent>\bench\<time>-<label>)
 holding the log, frames captured every -CaptureEvery seconds, the load
-sampled every -SampleEvery seconds (samples.csv), the run's copy of the
+sampled every -SampleEvery seconds (samples.csv), per-present durations
+and draw counts (frames.csv), the run's copy of the
 title's data, summary.md and summary.json. The summary gives medians and
-means of the frame lines, the p99 frame time (99th percentile of every
-frame's time) and fps by draws per frame (median, interquartile range and
-frame lines of each band). With a switch set to alt* the summary mixes the
+means of the frame lines, the p99 frame time and fps by draws per frame
+(median, interquartile range and frame lines of each band). It includes
+presents with at least 500 draws in the per-present CSV summary.
+With a switch set to alt* the summary mixes the
 two regimes: compare them band by band from the log instead.
 
 The frame rates are of frames the title renders (presents): the frame line's
@@ -47,8 +49,9 @@ profile), and its data folder then holds a save to start later runs from
 (-Seed <run folder>\data).
 
 Needs the diagnostics build (scripted keys, frame capture):
-    cargo build --profile diag -p victory --features diagnostics
+    cargo build --locked --profile diag -p victory --features diagnostics
 or pass -Build.
+Use Windows PowerShell (powershell.exe) to run the menu image classifier.
 
 .EXAMPLE
 .\scripts\bench.ps1 -Label baseline
@@ -173,7 +176,7 @@ $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropp
 $lineRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
     '\((?<prep>[\d.]+) preparing: copies (?<copyms>[\d.]+) ms [\d.]+ MB, textures (?<texms>[\d.]+) ms [\d.]+ MB; ' +
     '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
-    'dropped (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)')
+    'dropped (?<dropped>\d+) (?:draws or dispatches|without a host pipeline) \((?<making>\d+) being made\)')
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
 # (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
@@ -186,7 +189,7 @@ $fgRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS Frame Generat
 # than switches do, so runs are compared band by band.
 $bands = @(@(500, 2000), @(2000, 3000), @(3000, 4500), @(4500, 7000), @(7000, [int]::MaxValue))
 # The load sampled while the title runs (samples.csv, every -SampleEvery s).
-$sampleHead = 'at,cpu_pct,private_gb,commit_gb,gpu_pct,vram_mb,power_w'
+$sampleHead = 'at,cpu_pct,private_gb,commit_gb,gpu_pct,vram_mb,power_w,working_set_gb'
 
 function Format-Number($value) {
     if ($null -eq $value) { return '-' }
@@ -258,6 +261,24 @@ function Get-Median([double[]]$values) {
     return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
+# The CSV carries a draw count for each present, so resummarising a run
+# can exclude menus even when its text log was filtered to warnings.
+function Get-PresentWindow($rows, [double]$from, [double]$to) {
+    $times = [double[]]@($rows | Where-Object { $_.at -ge $from -and $_.at -lt $to } |
+        ForEach-Object { $_.ms } | Sort-Object)
+    if (-not $times.Count) { return }
+    $duration = ($times | Measure-Object -Sum).Sum
+    return [ordered]@{
+        frames = $times.Count
+        fps = [math]::Round(1000 * $times.Count / $duration, 2)
+        p95_ms = $times[[int][math]::Ceiling(0.95 * $times.Count) - 1]
+        p99_ms = $times[[int][math]::Ceiling(0.99 * $times.Count) - 1]
+        p999_ms = $times[[int][math]::Ceiling(0.999 * $times.Count) - 1]
+        max_ms = $times[-1]
+        over_100_ms = @($times | Where-Object { $_ -gt 100 }).Count
+    }
+}
+
 # Reads a run folder's log and writes summary.json and summary.md.
 function Write-Summary([string]$dir, [hashtable]$facts) {
     $log = Join-Path $dir 'victory.log'
@@ -269,7 +290,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
     $first = $null
-    foreach ($raw in [System.IO.File]::ReadLines($log)) {
+    # Read with sharing as Watch-Log does. The redirected writer can still
+    # hold its handle briefly after the title exits.
+    foreach ($raw in (Get-Content -LiteralPath $log -Encoding UTF8)) {
         # A log written with colours (no NO_COLOR) reads the same.
         $line = $raw -replace "$([char]27)\[[0-9;]*m", ''
         if (-not $first -and $line -match '^(\S+Z)\s') { $first = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime() }
@@ -314,6 +337,29 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         }
     }
     $world = $rows | Where-Object { $_.draws -ge $worldDraws } | Select-Object -First 1
+    $presents = $null
+    $presentPath = Join-Path $dir 'frames.csv'
+    if (Test-Path -LiteralPath $presentPath) {
+        $qualified = @(Import-Csv -LiteralPath $presentPath | ForEach-Object {
+            $at = 0.0
+            $ms = 0.0
+            if ([int]$_.draws -ge $worldDraws -and
+                [double]::TryParse($_.elapsed_ms, [Globalization.NumberStyles]::Float, $invariant, [ref]$at) -and
+                [double]::TryParse($_.frame_ms, [Globalization.NumberStyles]::Float, $invariant, [ref]$ms) -and $ms -gt 0) {
+                [pscustomobject]@{ at = $at; ms = $ms }
+            }
+        })
+        if ($qualified.Count) {
+            $first3d = $qualified[0].at
+            $presents = [ordered]@{
+                first_3d_s = [math]::Round($first3d / 1000, 2)
+                last_3d_s = [math]::Round($qualified[-1].at / 1000, 2)
+                min_draws = $worldDraws
+                first_30_s = Get-PresentWindow $qualified $first3d ($first3d + 30000)
+                measured = Get-PresentWindow $qualified ($first3d + $Warmup * 1000) ($first3d + ($Warmup + $Seconds) * 1000)
+            }
+        }
+    }
     $window = @()
     $dlssWin = @()
     $fgWin = @()
@@ -322,7 +368,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     if ($world) {
         $from = $world.at.AddSeconds($Warmup)
         $to = $from.AddSeconds($Seconds)
-        $window = @($rows | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $frameLines = @($rows | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $window = @($frameLines | Where-Object { $_.draws -ge $worldDraws })
         # Every frame of the window, for the p99 frame time (the 99th percentile
         # of frame times; the 5-second lines average the long frames away).
         $frameTimes = [double[]]@($times | Where-Object { $_.at -ge $from -and $_.at -le $to } | ForEach-Object { $_.each })
@@ -353,16 +400,20 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 $load[$k] = if ($values.Count) { [math]::Round(($values | Measure-Object -Average).Average, 1) } else { $null }
                 if ($k -eq 'vram_mb') {
                     $load['vram_peak_mb'] = if ($values.Count) { [math]::Round(($values | Measure-Object -Maximum).Maximum, 0) } else { $null }
+                } elseif ($k -eq 'working_set_gb') {
+                    $load['working_set_peak_gb'] = if ($values.Count) { [math]::Round(($values | Measure-Object -Maximum).Maximum, 2) } else { $null }
                 }
             }
         }
         # A frame line lands every 5 to 6 s (the log is due after 5 s and looked at once a second): fewer, or
         # none near the window's end, means the run stopped early.
-        $lastAt = if ($window.Count) { $window[-1].at } else { $from }
-        if ($window.Count -lt $Seconds / 7 -or $lastAt -lt $to.AddSeconds(-14)) {
-            $notes.Insert(0, ('incomplete run: ' + $window.Count + ' frame lines in the window, about ' +
+        $lastAt = if ($frameLines.Count) { $frameLines[-1].at } else { $from }
+        if ($frameLines.Count -lt $Seconds / 7 -or $lastAt -lt $to.AddSeconds(-14)) {
+            $notes.Insert(0, ('incomplete run: ' + $frameLines.Count + ' frame lines in the window, about ' +
                 (Format-Number ($Seconds / 5.5)) + ' expected'))
         }
+    } elseif ($presents) {
+        $notes.Add('frame lines missing from the text log; see the per-present CSV metrics')
     } else {
         $notes.Add('the world never started (no frame line with 500 draws or more)')
     }
@@ -379,8 +430,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $median[$k] = Get-Median $values
         $mean[$k] = if ($values.Count) { ($values | Measure-Object -Average).Average } else { $null }
     }
-    $p99 = Get-Percentile $frameTimes 0.99
-    $p999 = Get-Percentile $frameTimes 0.999
+    $measuredPresents = if ($presents) { $presents.measured }
+    $frameCount = if ($presents) { [int]$measuredPresents.frames } else { $frameTimes.Count }
+    $p99 = if ($presents) { $measuredPresents.p99_ms } else { Get-Percentile $frameTimes 0.99 }
+    $p999 = if ($presents) { $measuredPresents.p999_ms } else { Get-Percentile $frameTimes 0.999 }
     # What DLSS and frame generation did in the window: upscalings per frame (about 1 with DLSS on) and
     # the title's presents with frame generation on or off, and the frames it showed.
     $dlssUp = Get-Median ([double[]]@($dlssWin | ForEach-Object { $_.up }))
@@ -416,10 +469,11 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         peak_private_gb = $facts.peak_private_gb
         world_after_s   = if ($world -and $first) { [math]::Round(($world.at - $first).TotalSeconds) } else { $null }
         window          = "$Warmup-$($Warmup + $Seconds) s after the world's first frame"
+        presents        = $presents
         lines           = $window.Count
         median          = $median
         mean            = $mean
-        frames          = $frameTimes.Count
+        frames          = $frameCount
         p99_ms          = $p99
         low1_fps        = if ($p99) { [math]::Round(1000 / $p99, 1) } else { $null }
         p999_ms         = $p999
@@ -450,6 +504,18 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             ', pipeline book ' + $c.pipeline_book + '; fps and frame times are frames the title renders (not generated ones)')
     }
     $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
+    if ($presents) {
+        $md.Add('- per-present CSV: first 3D frame after ' + $presents.first_3d_s + ' s from the first present; ' +
+            $presents.min_draws + '+ draws per frame')
+        foreach ($phase in @(@('first 30 s of 3D', $presents.first_30_s), @('measurement window', $presents.measured))) {
+            $windowStats = $phase[1]
+            if ($windowStats) {
+                $md.Add('- ' + $phase[0] + ': ' + $windowStats.frames + ' frames, ' + (Format-Number $windowStats.fps) +
+                    ' fps, p95/p99/max ' + (($windowStats.p95_ms, $windowStats.p99_ms, $windowStats.max_ms | ForEach-Object { Format-Number $_ }) -join '/') +
+                    ' ms, ' + $windowStats.over_100_ms + ' over 100 ms')
+            }
+        }
+    }
     $md.Add('- shaders not translated: ' + $untranslated.Count + '; host pipelines refused: ' + $refused.Count +
         '; crashes.log lines: ' + $summary.crashes + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
     $md.Add('')
@@ -458,16 +524,16 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add('| median | ' + (($metrics | ForEach-Object { Format-Number $median[$_.key] }) -join ' | ') + ' |')
     $md.Add('| mean | ' + (($metrics | ForEach-Object { Format-Number $mean[$_.key] }) -join ' | ') + ' |')
     $md.Add('')
-    if ($frameTimes.Count) {
+    if ($frameCount) {
         $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
-            ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
+            ' fps; 99th percentile of ' + $frameCount + ' frame times); p99.9 ' + (Format-Number $p999) +
             ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
         if ($fgWin.Count) {
             $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
                 (Format-Number $fgOn) + ' presents on, ' + (Format-Number $fgOff) + ' off, ' + (Format-Number $fgShown) + ' frames shown by it')
         }
     } else {
-        $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+        $md.Add('- p99 frame time: - (no individual frame times in the measurement window)')
     }
     $md.Add('- by draws per frame (median frame line; IQR of ms/frame; frame lines): ' +
         (($bandRows | Where-Object { $_.lines } | ForEach-Object {
@@ -478,6 +544,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             (Format-Number $load.private_gb) + ' GB, commit ' + (Format-Number $load.commit_gb) + ' GB, card ' +
             (Format-Number $load.gpu_pct) + ' % (busy share, not proof of a GPU limit), video memory ' + (Format-Number $load.vram_mb) +
             ' MB (peak ' + (Format-Number $load.vram_peak_mb) + '), ' + (Format-Number $load.power_w) + ' W')
+        if ($null -ne $load.working_set_peak_gb) {
+            $md.Add('- process working set: ' + (Format-Number $load.working_set_gb) + ' GiB mean, ' +
+                (Format-Number $load.working_set_peak_gb) + ' GiB peak in the window')
+        }
     }
     if ($notes.Count) {
         $md.Add('')
@@ -487,7 +557,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     }
     $md | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.md')
     $md | ForEach-Object { Write-Host $_ }
-    return [bool]$world
+    return [bool]($world -or $presents)
 }
 
 if ($Compare) {
@@ -510,12 +580,12 @@ if ($From) {
 if ($Build) {
     Push-Location $root
     try {
-        cargo build --profile diag -p victory --features diagnostics
+        cargo build --locked --profile diag -p victory --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw 'build failed' }
     } finally { Pop-Location }
 }
 if (-not (Test-Path $victory)) {
-    throw "no diagnostics build at $victory (cargo build --profile diag -p victory --features diagnostics, or -Build)"
+    throw "no diagnostics build at $victory (cargo build --locked --profile diag -p victory --features diagnostics, or -Build)"
 }
 
 # The configuration as `victory config` resolves it (victory.toml and the
@@ -575,6 +645,10 @@ if ($FirstBoot) {
 $playSet = [ordered]@{
     VICTORY_KEYS_FILE     = $keys
     VICTORY_CAPTURE       = $frames
+    VICTORY_BENCH_CSV     = (Join-Path $outFull 'frames.csv')
+    # Watch-Log advances from menus on INFO frame lines. An inherited
+    # RUST_LOG=warn otherwise keeps sending menu input into the world.
+    VICTORY_LOG           = 'info'
     VICTORY_PIPELINE_BOOK = $(if ($PipelineBook -eq 'on') { '1' } else { '0' })
 }
 if ($RayTracing -ne 'default') { $playSet['VICTORY_BVH_BUILDER'] = $(if ($RayTracing -eq 'on') { '1' } else { '0' }) }
@@ -611,7 +685,8 @@ $config = [ordered]@{
 
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
 $menuNotes = New-Object System.Collections.Generic.List[string]
-$menuFile = Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'
+$playHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
+$menuFile = Join-Path $playHome 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
     foreach ($l in Get-Content -LiteralPath $menuFile) {
@@ -840,6 +915,7 @@ function Add-Sample($title) {
         $script:lastCpu = @{ id = $title.Id; used = $used; at = $now }
     }
     $private = if ($title) { ($title.PrivateMemorySize64 / 1GB).ToString('0.00', $invariant) } else { '' }
+    $workingSet = if ($title) { ($title.WorkingSet64 / 1GB).ToString('0.00', $invariant) } else { '' }
     $os = Get-CimInstance Win32_OperatingSystem
     $commit = (($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB).ToString('0.00', $invariant)
     $card = @('', '', '')
@@ -858,7 +934,7 @@ function Add-Sample($title) {
             })
         }
     }
-    $row = @($now.ToUniversalTime().ToString('o', $invariant), $cpu, $private, $commit) + $card
+    $row = @($now.ToUniversalTime().ToString('o', $invariant), $cpu, $private, $commit) + $card + @($workingSet)
     Add-Content -Encoding ASCII -LiteralPath $samplesPath -Value ($row -join ',')
 }
 if ($SampleEvery -gt 0) { Set-Content -Encoding ASCII -LiteralPath $samplesPath -Value $sampleHead }
@@ -882,17 +958,29 @@ try {
         Watch-Log
         $t = ((Get-Date) - $launched).TotalSeconds
         if ($proc.HasExited) { $exit = $proc.ExitCode; break }
-        # The title runs in a process `victory run` starts: the largest one.
-        $title = Get-Process -Name victory -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1
-        $mem = if ($title) { $title.PrivateMemorySize64 } else { 0 }
+        # victory play maps the title in this process. Another run on the
+        # same machine can be larger or have a later start time.
+        $proc.Refresh()
+        $mem = $proc.PrivateMemorySize64
         if ($mem -gt $peak) { $peak = $mem }
-        if ($SampleEvery -gt 0 -and $t - $lastSample -ge $SampleEvery) { Add-Sample $title; $lastSample = $t }
+        if ($SampleEvery -gt 0 -and $t - $lastSample -ge $SampleEvery) { Add-Sample $proc; $lastSample = $t }
         if (-not $worldAt) {
             if ($t -gt $BootTimeout) { Write-Warning "the world did not start within $BootTimeout s"; break }
             if ($t -lt 10 -or $t - $lastLook -lt 2) { continue }
             $lastLook = $t
             $frame = Get-Frame
-            $screen = if ($frame) { [BenchScreen]::Classify($frame) } else { 'other' }
+            $screen = 'other'
+            if ($frame) {
+                try {
+                    $screen = [BenchScreen]::Classify($frame)
+                } catch [System.Management.Automation.MethodInvocationException] {
+                    $imageError = $_.Exception.InnerException
+                    if ($imageError -isnot [System.ArgumentException] -and $imageError -isnot [System.IO.IOException]) { throw }
+                    # Capture can expose the PNG before it has finished writing.
+                    # Wait for the next capture instead of sending a guessed key.
+                    continue
+                }
+            }
             if ($screen -ne $lastScreen) {
                 Write-Host ('{0,5:0}s  {1}' -f $t, $screen)
                 $lastScreen = $screen
@@ -920,9 +1008,7 @@ try {
     # Stopping the title must not keep the variables from being put back.
     try {
         if ($proc -and -not $proc.HasExited) {
-            Get-Process -Name victory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Id -eq $proc.Id -or $_.StartTime -ge $launched } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
+            $proc.Kill()
             if (-not $proc.WaitForExit(30000)) { Write-Warning 'the title did not exit within 30 s of being stopped' }
         }
     } catch {
