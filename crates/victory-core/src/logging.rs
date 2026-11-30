@@ -20,7 +20,7 @@
 //! as before.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -39,6 +39,40 @@ const QUEUE: usize = 16_384;
 
 /// Lines dropped because the queue was full, since the last time that was said.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Lines handed to the writing thread, and lines it has written: a crash
+/// report waits for the second to reach the first ([`drain`]).
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Whether lines go through the writing thread (not `VICTORY_LOG_SYNC=1`).
+static QUEUING: AtomicBool = AtomicBool::new(false);
+
+/// The writing thread's name ([`drain`] does not wait on it).
+const WRITER: &str = "victory-log";
+
+/// Waits, at most `limit`, for the writing thread to write every line handed
+/// to it so far, so that a copy of the log file taken next has them (a crash
+/// report's copy, `victory_loader`'s `crash`). True once they are written, or
+/// with no writing thread; false on the writing thread itself (it would wait
+/// for itself) and when the time runs out (it may be the thread that
+/// faulted, or be stopped behind a lock the crash left taken).
+pub fn drain(limit: std::time::Duration) -> bool {
+    if !QUEUING.load(Ordering::Acquire) {
+        return true;
+    }
+    if std::thread::current().name() == Some(WRITER) {
+        return false;
+    }
+    let target = QUEUED.load(Ordering::Acquire);
+    let start = std::time::Instant::now();
+    while WRITTEN.load(Ordering::Acquire) < target {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
 
 /// Where a line goes.
 #[derive(Clone, Copy)]
@@ -71,8 +105,13 @@ impl Drop for Line {
             return;
         }
         let bytes = std::mem::take(&mut self.bytes);
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send((self.to, bytes)) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+        match self.queue.try_send((self.to, bytes)) {
+            Ok(()) => {
+                QUEUED.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -105,6 +144,7 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
                 }
             }
         }
+        WRITTEN.fetch_add(1, Ordering::AcqRel);
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
@@ -147,10 +187,11 @@ pub fn init(default_level: &str) {
         let has_file = file.is_some();
         let writer_file = file;
         let started = std::thread::Builder::new()
-            .name("victory-log".to_owned())
+            .name(WRITER.to_owned())
             .spawn(move || write_lines(lines, writer_file))
             .is_ok();
         if started {
+            QUEUING.store(true, Ordering::Release);
             let file_layer = has_file.then(|| {
                 tracing_subscriber::fmt::layer()
                     .with_target(true)

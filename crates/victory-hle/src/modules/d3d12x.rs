@@ -136,7 +136,7 @@ static DATA_IDS: [(&str, Iid); 31] = [
 #[cfg(windows)]
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    victory_loader::log_fatal(&format!("VIctory: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

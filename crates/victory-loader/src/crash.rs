@@ -58,8 +58,12 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// too, as it is the file players are asked to send.
 static RUN_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
-/// The folder of victory.exe: the game's folder, next to the launcher, where
-/// a crash leaves its files (see the module comment).
+/// The folder a crash leaves its files in (see the module comment): that of
+/// victory.exe (the game's folder, next to the launcher), or failing that the
+/// crash log's, whichever lies outside this repository
+/// (`victory_core::ensure_outside_repo`): a victory.exe run from
+/// `target\release` left a minidump, which holds the title's stacks, inside
+/// the checkout. None: no files are left.
 static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
 /// Set by the first report that left its files: a second fault while
@@ -77,10 +81,15 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             .filter(|p| !p.is_empty())
             .map(std::path::PathBuf::from),
     );
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    let log_dir = file.parent().map(std::path::Path::to_path_buf);
     let _ = ROOT.set(
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)),
+        exe_dir
+            .into_iter()
+            .chain(log_dir)
+            .find(|dir| victory_core::ensure_outside_repo(&dir.join("crash.dmp")).is_ok()),
     );
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
@@ -97,9 +106,23 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     }
 }
 
-/// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// Appends a failure that is not an exception to the crash log, with the
+/// title's last debug output, and prints it. Only that: the run may go on
+/// (memory the host refused, which the title may survive), and the crash
+/// files are left for the failure that ends it ([`log_fatal`]). Leaving
+/// them here took the run's one pair, and a fault that came later could
+/// not replace it with its own exception.
 pub fn log_crash(text: &str) {
+    let text = format!("{text}
+{}", title_output());
+    eprint!("{text}");
+    append_to_log(&text);
+}
+
+/// As [`log_crash`], for a failure that ends the run (the host GPU's, an
+/// unimplemented import trapped): the crash files are left too, the first
+/// time in a run.
+pub fn log_fatal(text: &str) {
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
@@ -143,21 +166,19 @@ fn leave_crash_files(text: &str, info: *const EXCEPTION_POINTERS) {
         return;
     }
     let run_log = RUN_LOG.get().and_then(Option::as_ref);
-    // The game's folder, or failing that the crash log's.
-    let dir = ROOT
-        .get()
-        .and_then(Option::as_deref)
-        .or_else(|| LOG.get().and_then(|l| l.parent()));
-    let Some(dir) = dir else {
+    // The game's folder, or failing that the crash log's, outside the
+    // repository ([`ROOT`]).
+    let Some(dir) = ROOT.get().and_then(Option::as_deref) else {
         append_to_log(text);
         return;
     };
-    // Named after the run's log (`play-<time>-<process>` becomes
-    // `crash-<time>-<process>`), so the two are matched at a glance.
-    let stem = run_log
-        .and_then(|l| l.file_stem())
-        .map(|s| s.to_string_lossy().replacen("play-", "crash-", 1))
-        .unwrap_or_else(|| format!("crash-{}", std::process::id()));
+    let stem = crash_stem(
+        run_log.and_then(|l| l.file_stem()).map(|s| s.to_string_lossy()).as_deref(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        std::process::id(),
+    );
     let (log_copy, dump) = (dir.join(format!("{stem}.log")), dir.join(format!("{stem}.dmp")));
     let note = format!(
         "  crash files for whoever reads this: {} and {}\n",
@@ -165,18 +186,42 @@ fn leave_crash_files(text: &str, info: *const EXCEPTION_POINTERS) {
         dump.display()
     );
     eprint!("{note}");
-    append_to_log(&format!("{text}{note}"));
-    // The copy is taken after the report went in, so it ends with it.
+    let report = format!("{text}{note}");
+    // The run's log as it stands once the writing thread has written what
+    // it was handed (`victory_core::logging::drain`: lines it still held
+    // were missing from the copy), then the report on the copy's end, so it
+    // ends with it whatever goes into the log after. Bounded: the writing
+    // thread may be the one that faulted.
+    let drained = victory_core::logging::drain(std::time::Duration::from_millis(500));
     let copied = match run_log {
-        Some(log) => std::fs::copy(log, &log_copy).map(|_| ()),
+        Some(log) => std::fs::copy(log, &log_copy).and_then(|_| {
+            let lagged = if drained { "" } else { "  (the log's last lines may be missing: its writing thread did not catch up)\n" };
+            append_record(&log_copy, &format!("{report}{lagged}"))
+        }),
         // No run log (a start without `victory play`): the report alone.
         None => std::fs::write(&log_copy, text),
     };
+    append_to_log(&report);
     if let Err(e) = copied {
         eprintln!("  could not write {}: {e}", log_copy.display());
     }
     if let Err(e) = write_minidump(&dump, info) {
         eprintln!("  could not write {}: {e}", dump.display());
+    }
+}
+
+/// The name of a run's crash files, beside its log (`stem`: the run log's
+/// stem, if it has one): `crash-` in place of the log's `play-`, matched at
+/// a glance (`victory-nvidia-play-<time>-<process>` gives
+/// `victory-nvidia-crash-<time>-<process>`). Any other log name, or none,
+/// gives `crash-<name>-<unix time>-<process>`: kept as it was, a custom
+/// `VICTORY_LOG_FILE` named the copy as the log itself (copied onto its own
+/// source) and every run's files alike.
+fn crash_stem(stem: Option<&str>, unix_time: u64, process: u32) -> String {
+    match stem {
+        Some(stem) if stem.contains("play-") => stem.replacen("play-", "crash-", 1),
+        Some(stem) => format!("crash-{stem}-{unix_time}-{process}"),
+        None => format!("crash-{unix_time}-{process}"),
     }
 }
 
@@ -1109,6 +1154,18 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run's crash files are named beside its log, and never as the log
+    /// itself: a log not named `play-...` (a custom `VICTORY_LOG_FILE`) gets
+    /// a crash name of its own, different from run to run.
+    #[test]
+    fn crash_files_never_take_the_logs_own_name() {
+        assert_eq!(crash_stem(Some("victory-nvidia-play-20261129-232440-15564"), 9, 7), "victory-nvidia-crash-20261129-232440-15564");
+        assert_eq!(crash_stem(Some("play-1-2"), 9, 7), "crash-1-2");
+        assert_eq!(crash_stem(Some("session"), 9, 7), "crash-session-9-7");
+        assert_ne!(crash_stem(Some("session"), 9, 7), crash_stem(Some("session"), 10, 8));
+        assert_eq!(crash_stem(None, 9, 7), "crash-9-7");
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
