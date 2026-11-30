@@ -256,6 +256,8 @@ mod tests {
             .iter()
             .flat_map(|(_, controls)| controls.iter())
             .filter_map(|&control| key_label(fallback_key(control)))
+            // and every other cap, such as the native mouse mode's (Space, Shift, LMB, digits)
+            .chain((0..=u8::MAX).filter_map(key_label))
             .flat_map(str::chars)
             .collect();
 

@@ -1,7 +1,8 @@
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    RIGHT_STICK, UP, VIEW, X, Y, FALLBACK_BUTTONS, KeyState, pad_key,
 };
+use victory_core::pad::NATIVE_BUTTON_PREFIX;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -113,8 +114,56 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
 
 struct Bindings {
     buttons: Vec<(u8, u32)>,
+    native: NativeButtons,
     axes: [Vec<u8>; 6],
     sensitivity: f32,
+}
+
+#[derive(Default)]
+struct NativeButtons {
+    keys: Vec<(u8, u32)>,
+    remapped: u32,
+}
+
+impl NativeButtons {
+    fn sample(&self, keys: &[KeyState], driving: bool) -> u32 {
+        keys.iter().fold(0, |all, key| {
+            let assigned = self.keys.iter().filter(|&&(binding, _)| {
+                binding == key.virtual_key || matches!(
+                    (binding, key.virtual_key),
+                    (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5)
+                )
+            }).fold(0, |bits, &(_, button)| bits | button);
+            if assigned != 0 {
+                // An assigned key belongs to its new action: F should enter
+                // a vehicle without also pressing the default left-stick click.
+                return all | assigned;
+            }
+            let vk = pad_key(key);
+            if driving && matches!(vk, 0xA0..=0xA3) {
+                return all;
+            }
+            FALLBACK_BUTTONS.iter().filter(|&&(bind, button)| {
+                bind == vk && self.remapped & button == 0
+            }).fold(all, |bits, &(_, button)| bits | button)
+        })
+    }
+}
+
+/// The `Native.<Button>` keys of the bindings file at `path`, in file order, for the prompts
+/// (`super::native_prompt_key_map`); none when the file does not read, as the input then
+/// keeps the fixed layout too.
+pub(super) fn native_keys_in(path: &std::ffi::OsStr) -> Vec<(u8, u32)> {
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| parse(&file))
+        .map(|b| b.native.keys)
+        .unwrap_or_default()
+}
+
+pub(super) fn native_buttons(keys: &[KeyState], driving: bool) -> Option<u32> {
+    let bindings = config()?;
+    (bindings.native.remapped != 0).then(|| bindings.native.sample(keys, driving))
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -154,6 +203,7 @@ fn key(name: &str) -> Option<u8> {
 fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings {
         buttons: Vec::new(),
+        native: NativeButtons::default(),
         axes: Default::default(),
         sensitivity: 0.045,
     };
@@ -178,7 +228,15 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .split(',')
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some((_, bit)) = BUTTONS
+        let native_prefix = &NATIVE_BUTTON_PREFIX[..NATIVE_BUTTON_PREFIX.len() - 1];
+        if let Some((_, name)) = out.split_once('.').filter(|(prefix, _)| prefix.eq_ignore_ascii_case(native_prefix)) {
+            let (_, button) = BUTTONS.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).ok_or_else(err)?;
+            if keys.iter().any(|key| *key < 8 || matches!(*key, WHEEL_UP | WHEEL_DOWN)) {
+                return Err(err());
+            }
+            b.native.remapped |= button;
+            b.native.keys.extend(keys.into_iter().map(|key| (key, *button)));
+        } else if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
         {
@@ -400,6 +458,37 @@ pub(super) fn sample() -> Option<PadState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_lines_reach_the_prompts_in_file_order() {
+        use victory_core::pad::PadControl as C;
+        let config = parse("Y = F\nNative.Y = F\nNative.A = 1, Space\n").unwrap();
+        assert_eq!(config.native.keys, [(b'F', Y), (b'1', A), (0x20, A)]);
+        let map = super::super::native_prompt_keys(&config.native.keys);
+        let of = |control| map.iter().find(|&&(c, _)| c == control).map(|&(_, vk)| vk);
+        assert_eq!(of(C::Y), Some(b'F'));
+        assert_eq!(of(C::A), Some(b'1'));
+        assert_eq!(of(C::X), Some(b'X'));
+    }
+
+    #[test]
+    fn native_vehicle_binding_replaces_y_and_takes_f_from_the_horn() {
+        let config = parse("Y = F\nNative.Y = F\n").unwrap();
+        let key = |virtual_key| KeyState {
+            scan_code: super::super::letter_position(virtual_key).unwrap_or(0),
+            virtual_key,
+            ..Default::default()
+        };
+        assert_eq!(config.buttons, [(b'F', Y)]);
+        for driving in [false, true] {
+            assert_eq!(config.native.sample(&[key(b'F')], driving), Y);
+            assert_eq!(config.native.sample(&[key(b'Y')], driving), 0);
+            assert_eq!(config.native.sample(&[key(b'F'), key(b'E')], driving), Y | RIGHT_SHOULDER);
+        }
+        let legacy = parse("Y = F\n").unwrap();
+        assert_eq!(legacy.native.remapped, 0);
+        assert_eq!(legacy.native.sample(&[key(b'F')], true), LEFT_STICK);
+    }
     #[test]
     fn continuous_motion_and_release() {
         let mut m = Mouse::default();

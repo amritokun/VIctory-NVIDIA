@@ -215,6 +215,19 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
     (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
+    Holding `RMB` keeps LB pressed once the radial wheel has opened, so the
+    wheel stays open until `RMB` is released (`VICTORY_WHEEL_HOLD=0` turns
+    this off).
+  - **Key bindings**: F1 edits the native keyboard buttons in `bindings.ini`
+    under `Native.` names, such as `Native.Y = F`. Assigned keys take
+    precedence over the default layout. Reassign older bindings in F1
+    while native aiming is on to use them in this mode.
+  - **Prompts**: the game's button prompts show the keys of this mode: the
+    layout above with the `Native.` keys over it, one key per control (`Space`
+    for A, `R` for B, `F` for L3, `RMB` / `LMB` for LT / RT as on foot,
+    `MMB` for R3). Look prompts keep the right-stick picture. Read at start,
+    so a change in F1 shows after a restart. `VICTORY_PROMPTS_FROM_BINDINGS=0`
+    keeps the Xbox pictures.
   - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
     `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
     `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_VEHICLE_AUTO_CENTER=1`,

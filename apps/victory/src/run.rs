@@ -864,7 +864,18 @@ fn show_keys_in_prompts(
         println!("prompts        gamepad pictures: keyboard prompts require a known build");
         return;
     };
-    if std::env::var_os("VICTORY_MNK_BINDINGS").is_some() {
+    let bindings = std::env::var_os("VICTORY_MNK_BINDINGS");
+    // Native mouse mode: the keys drawn are the ones that act there, the native layout with
+    // F1's `Native.<Button>` keys over it, read once now (a rebinding shows after a restart).
+    // On by default; VICTORY_PROMPTS_FROM_BINDINGS=0 keeps the gamepad pictures.
+    let native = victory_hle::modules::gameinput::native_mouse_enabled()
+        && std::env::var_os("VICTORY_PROMPTS_FROM_BINDINGS").is_none_or(|v| v != "0");
+    if native {
+        victory_game::prompts::set_key_map(
+            victory_hle::modules::gameinput::native_prompt_key_map(bindings.as_deref()),
+        );
+        println!("prompts        native mouse mode: the native layout's keys, Native.<Button> lines over it");
+    } else if bindings.is_some() {
         println!("prompts        gamepad pictures: keyboard prompts use the stock Victory bindings");
         return;
     }
