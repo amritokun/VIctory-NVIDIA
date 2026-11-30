@@ -2341,6 +2341,11 @@ fn first_upload_decision(
     // one that finds no usable range makes the pool ask for a new block. So
     // over budget an upload must fit in a free range that exists now
     // (`widest_free`).
+    // At the DXGI budget, an unknown-size texture can require a new allocation.
+    // When existing free blocks cannot cover the overage, leave them for eviction.
+    if used >= budget && (reserve <= 1 || used.saturating_sub(free_blocks) >= budget) {
+        return FirstUpload::WholeCard;
+    }
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
     if needs_new_block && used.saturating_add(new_card_bytes) >= budget.saturating_sub(first_upload_card_headroom()) {
@@ -7119,8 +7124,8 @@ float4 lit() : SV_Target { return 1.0; }
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
-        // A range it fits in takes no new card memory: still admitted.
-        assert_eq!(decide(reserve), super::FirstUpload::Allow);
+        // Free texture ranges cannot cover this card's existing overage.
+        assert_eq!(decide(reserve), super::FirstUpload::WholeCard);
     }
 
     /// After the stale reserve is gone, the fresh retest still held 25,717
@@ -7144,6 +7149,21 @@ float4 lit() : SV_Target { return 1.0; }
     }
 
     /// The cap on texture copies: 1 GB by default on a PC of under 24 GB of RAM,
+    #[test]
+    fn past_the_budget_a_texture_of_unknown_size_is_not_admitted() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6815 * MIB;
+        let filled = 1024 * MIB;
+        let free = 893 * MIB;
+        let decide = |used, reserve| super::first_upload_decision(
+            Some([budget, used, 0, 0]), reserve, false, false, 128,
+            filled, 0, free, free, Some(filled),
+        );
+        assert_eq!(decide(7000 * MIB, 1), super::FirstUpload::WholeCard);
+        assert_eq!(decide(7000 * MIB, MIB), super::FirstUpload::Allow);
+        assert_eq!(decide(5000 * MIB, 1), super::FirstUpload::Allow);
+    }
+
     /// none elsewhere; `VICTORY_TEXTURE_CAP_MB` sets it or (0, or not a number)
     /// takes it off.
     #[test]
