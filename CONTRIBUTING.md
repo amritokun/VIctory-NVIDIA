@@ -8,6 +8,20 @@
 - After resolving conflicts, inspect the final diff against `main` and verify that the intended changes from both sides survived.
 - Review CI results for the tested merge revision. Report failures and skipped checks in the PR.
 
+## Manual integration builds
+
+Once the workflow is on the default branch, open **Actions → Windows Integration → Run workflow** and select `main`. Enter up to 10 distinct PR numbers in merge order, separated by commas or spaces. Each PR must be open and target `main`. You can also dispatch the build from the command line.
+
+```sh
+gh workflow run integration.yml --repo trustno1-coder/VIctory-NVIDIA --ref main --field 'prs=123 456'
+```
+
+Preparation uses the `main` commit recorded at dispatch and snapshots the PR heads. It fails if a fetched head differs from its snapshot or a merge conflicts. All four CI checks use the same combined revision.
+
+Use the run summary for the exact base, ordered PR heads and tested combined SHA. A rerun that repeats preparation resolves the PR heads again, so verify the SHAs in that attempt. If the release artifact is available, its manifest identifies the tested executable.
+
+Link the run in the PR and record the tested combined SHA and PR numbers in merge order. Once the prerequisites land, update the dependent branch against `main` and review its ordinary PR checks on the new merge revision.
+
 ## Enabling required checks on `main`
 
 After the four checks pass on `main` and on a PR merge revision, require these GitHub Actions checks in branch protection as proposed in [#1902](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/1902).

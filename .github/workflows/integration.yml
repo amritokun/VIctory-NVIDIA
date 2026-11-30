@@ -1,0 +1,117 @@
+name: Windows Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      prs:
+        description: Open PR numbers in merge order, separated by spaces or commas (up to 10)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# A manual run on main can build changes from forks.
+cache-mode: none
+
+jobs:
+  prepare:
+    name: Prepare integration revision
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - name: Verify the dispatch branch
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+            throw 'Run Windows Integration on main.'
+          }
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin PR heads and create integration revision
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTEGRATION_PRS: ${{ inputs.prs }}
+        run: |
+          $raw = ([string]$env:INTEGRATION_PRS).Trim()
+          if ($raw -cnotmatch '\A[1-9][0-9]*(?:(?:[ \t]*,[ \t]*|[ \t]+)[1-9][0-9]*){0,9}\z') {
+            throw 'Enter 1 to 10 PR numbers separated by spaces or commas.'
+          }
+          $numbers = $raw -split '[ ,\t]+'
+          if (@($numbers | Sort-Object -Unique).Count -ne $numbers.Count) {
+            throw 'Each PR number must appear only once.'
+          }
+
+          $base = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $base -cne $env:GITHUB_SHA) {
+            throw 'The checkout does not match the dispatch commit.'
+          }
+          $pulls = foreach ($number in $numbers) {
+            $json = gh api --method GET "repos/$env:GITHUB_REPOSITORY/pulls/$number" --jq '{state, base: .base.ref, head: .head.sha}'
+            if ($LASTEXITCODE -ne 0) { throw "Could not read PR #$number." }
+            $pr = $json | ConvertFrom-Json
+            if ($pr.state -cne 'open' -or $pr.base -cne 'main' -or $pr.head -cnotmatch '\A[0-9a-f]{40}\z') {
+              throw "PR #$number must be open and target main with a valid head commit."
+            }
+            [pscustomobject]@{ Number = $number; Sha = $pr.head }
+          }
+          Remove-Item Env:GH_TOKEN
+
+          $info = @("Integration base commit $base")
+          '### Integration inputs in merge order' >> $env:GITHUB_STEP_SUMMARY
+          "- Integration base commit $base" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($pull in $pulls) {
+            $line = "PR #$($pull.Number) head commit $($pull.Sha)"
+            $info += $line
+            "- $line" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+          foreach ($pull in $pulls) {
+            git fetch --no-tags origin "refs/pull/$($pull.Number)/head"
+            if ($LASTEXITCODE -ne 0) { throw "Could not fetch PR #$($pull.Number)." }
+            $fetched = git rev-parse FETCH_HEAD
+            if ($LASTEXITCODE -ne 0 -or $fetched -cne $pull.Sha) {
+              throw "PR #$($pull.Number) changed during preparation. Start a new run."
+            }
+            git -c "core.hooksPath=$env:RUNNER_TEMP/disabled-git-hooks" -c 'user.name=Victory CI' -c 'user.email=ci@users.noreply.github.com' merge --no-ff --no-edit --no-gpg-sign $pull.Sha
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not merge PR #$($pull.Number) at $($pull.Sha) in the requested order."
+            }
+          }
+
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -ceq $base) {
+            throw 'No integration commit was created.'
+          }
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/victory-integration"
+          $info | Set-Content -LiteralPath (Join-Path $dir 'integration-info.txt') -Encoding utf8
+          git update-ref refs/heads/ci-integration $sha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git bundle create (Join-Path $dir 'integration.bundle') refs/heads/ci-integration "^$base"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "- Integration commit $sha" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v6
+        id: bundle
+        with:
+          name: victory-integration-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/victory-integration/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  checks:
+    name: Integration checks
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      integration_sha: ${{ needs.prepare.outputs.sha }}
+      integration_artifact_id: ${{ needs.prepare.outputs.artifact-id }}
