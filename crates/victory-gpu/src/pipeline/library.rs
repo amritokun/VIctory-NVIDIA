@@ -814,24 +814,23 @@ fn never_load() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
 }
 
+mod creation;
+pub(super) use creation::{BuildError, CreateError, finish_creation, rect_gs_failure};
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
-pub(crate) fn pipeline(
+pub(super) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, CreateError<windows::core::Error>> {
     let wide = HSTRING::from(name);
+    let admit = || crate::compilemem::begin(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
-        // The driver's compiler takes gigabytes for a big program, and where
-        // it finds no memory it ends the process: not started while the PC is
-        // short (`crate::compilemem`); the maker is told, and makes the
-        // pipeline again later.
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
-        };
-        MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return creation::create_with_permit(admit, || {
+            MADE.fetch_add(1, Ordering::Relaxed);
+            create()
+        });
     };
     let began = std::time::Instant::now();
     let (loaded, named, held, during_save) = if never_load() {
@@ -888,13 +887,10 @@ pub(crate) fn pipeline(
         Err(e) => e,
     };
     // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
-        };
+    let pso = creation::create_with_permit(admit, || {
         let _call = call("make", name);
-        create()?
-    };
+        create()
+    })?;
     MADE.fetch_add(1, Ordering::Relaxed);
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {

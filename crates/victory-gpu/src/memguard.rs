@@ -124,15 +124,8 @@ pub(crate) fn floors() -> Floors {
 /// Compiles refused (put off), since the start.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    /// Set when a compile on this thread was refused for the PC's memory
-    /// ([`take_deferred`]).
-    static DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A compile the gate (`crate::compilemem`) did not let start: counted, said
-/// in the log (the first, and every power of two after), and told to the
-/// pipeline's maker, which makes the pipeline again later.
+/// Counts compiles that the gate did not start and logs the first and each
+/// power of two after it.
 pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figures>) {
     let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
@@ -145,26 +138,6 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
             "memory guard: a compile is put off (it is made again later; the process goes on)"
         );
     }
-    DEFERRED.set(true);
-}
-
-/// Whether a compile on this thread was refused by the guard since the last
-/// call. A pipeline whose compile was refused so is not refused for good: it
-/// is made again later (`pipeline::make`).
-pub(crate) fn take_deferred() -> bool {
-    DEFERRED.replace(false)
-}
-
-/// Whether a compile on this thread was refused since [`take_deferred`]
-/// (looked at, not taken).
-pub(crate) fn deferred() -> bool {
-    DEFERRED.get()
-}
-
-/// The error a refused compile gives: what the driver itself gives when it
-/// finds no memory.
-pub(crate) fn refusal() -> windows::core::Error {
-    windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
 }
 
 #[cfg(test)]
@@ -225,15 +198,5 @@ mod tests {
         let commit_only = floors_of(Some("0"), None);
         assert_eq!(decide(0, figures(0, 40 * GB), commit_only), Verdict::Allow);
         assert_eq!(decide(0, figures(40 * GB, 0), commit_only), Verdict::Commit);
-    }
-
-    #[test]
-    fn a_compile_refused_for_memory_is_told_to_its_maker_once() {
-        super::take_deferred();
-        assert!(!super::deferred());
-        super::refuse_compile("a test", Verdict::Commit, figures(GB, 2 * GB));
-        assert!(super::deferred(), "looking does not take it");
-        assert!(super::take_deferred(), "refused: told");
-        assert!(!super::take_deferred(), "and taken");
     }
 }

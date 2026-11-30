@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::library::BuildError;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -391,28 +392,23 @@ impl Pending {
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::build(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
     }
 
-    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+    fn make_with(&self, build: impl FnOnce() -> Result<HostPipeline, BuildError>) {
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
-                crate::memguard::take_deferred();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
-                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
-                    Err(_) => {
-                        tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
-                        crate::memguard::take_deferred();
-                        (None, false)
-                    }
-                };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                let built = catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|_| {
+                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                    Err(BuildError::Unavailable)
+                });
+                if !settle(&self.made, built) && self.made.get().is_none() {
                     self.defer();
                 }
             }
@@ -428,14 +424,14 @@ impl Pending {
 const RETRY_AFTER_MS: u64 = 1000;
 
 /// Records what a build gave in `slot`, once: true if it was recorded. A build
-/// that gave nothing because the memory guard put off its compile (`deferred`)
+/// that gave nothing because the memory guard put off its compile (`Deferred`)
 /// is not recorded: the pipeline is not refused, only not made yet, and the
 /// next ask makes it. (A refusal of the host's own is recorded for the run.)
-fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
-    if deferred && built.is_none() {
-        return false;
+fn settle<T>(slot: &OnceLock<Option<T>>, built: Result<T, BuildError>) -> bool {
+    match built {
+        Err(BuildError::Deferred) => false,
+        other => slot.set(other.ok()).is_ok(),
     }
-    slot.set(built).is_ok()
 }
 
 impl Pending {
@@ -1876,19 +1872,15 @@ mod tests {
     fn a_compile_put_off_for_memory_is_tried_again_not_recorded() {
         let slot: OnceLock<Option<u32>> = OnceLock::new();
         // Put off for memory: nothing recorded, so a later build still can be.
-        assert!(!settle(&slot, None, true));
+        assert!(!settle(&slot, Err(BuildError::Deferred)));
         assert!(slot.get().is_none());
         // The memory is back: made, and recorded once.
-        assert!(settle(&slot, Some(7), false));
+        assert!(settle(&slot, Ok(7)));
         assert_eq!(slot.get(), Some(&Some(7)));
-        assert!(!settle(&slot, Some(8), false), "recorded once");
-        // A build that gave something is recorded even if a compile of
-        // another pipeline was put off on the thread meanwhile.
-        let other: OnceLock<Option<u32>> = OnceLock::new();
-        assert!(settle(&other, Some(1), true));
+        assert!(!settle(&slot, Ok(8)), "recorded once");
         // The host's own refusal is recorded for the run, as before.
         let own: OnceLock<Option<u32>> = OnceLock::new();
-        assert!(settle(&own, None, false));
+        assert!(settle(&own, Err(BuildError::Unavailable)));
         assert_eq!(own.get(), Some(&None));
     }
 
@@ -1899,16 +1891,10 @@ mod tests {
     fn a_pipeline_whose_compile_was_put_off_for_memory_is_made_later() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.make_with(|| {
-            // What the gate does on this thread when it will not start a compile.
-            let low = Some(crate::memguard::Figures { physical: 1 << 35, free_physical: 1 << 36, free_commit: 1 << 30 });
-            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
-            None
-        });
+        p.make_with(|| Err(BuildError::Deferred));
         assert!(p.made.get().is_none(), "not recorded as refused");
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "the next ask queues it again");
         assert!(p.retry_waits(), "but not at once");
-        assert!(!crate::memguard::deferred(), "the thread's flag is taken");
         // Not queued during the pause, and a draw does not wait for it.
         start(&p, REQUESTED);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
@@ -1921,21 +1907,20 @@ mod tests {
         let mut ran = false;
         p.make_with(|| {
             ran = true;
-            None
+            Err(BuildError::Unavailable)
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
     }
 
-    /// A panic after a compile was put off on the thread is a failure of its
-    /// own, recorded, not a pause.
+    /// A later panicking attempt completes an entry that was deferred.
     #[test]
     fn a_panicking_build_is_recorded_even_after_a_put_off_compile() {
         let p = Arc::new(Pending::new(Vec::new(), None));
-        p.make_with(|| {
-            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
-            panic!("synthetic build panic after a compile was put off")
-        });
+        p.make_with(|| Err(BuildError::Deferred));
+        assert!(p.made.get().is_none());
+        p.retry_at.store(0, Ordering::Relaxed);
+        p.make_with(|| panic!("synthetic build panic on the next attempt"));
         assert!(matches!(p.made.get(), Some(None)));
         assert!(!p.retry_waits());
     }
@@ -1964,7 +1949,7 @@ mod tests {
         let next = good.clone();
         let worker = std::thread::spawn(move || {
             failed.make_with(|| panic!("synthetic pipeline build panic"));
-            next.make_with(|| None);
+            next.make_with(|| Err(BuildError::Unavailable));
         });
 
         worker.join().expect("the pipeline worker should survive");

@@ -234,9 +234,8 @@ impl Drop for Permit {
 }
 
 /// Asks to start a driver compile of the program `name` (its hash). `None`:
-/// not now, for the PC's memory (the maker is told through `crate::memguard`
-/// and makes the pipeline again later). `Some`: go ahead, and hold the
-/// permit for the compile's length.
+/// defer this attempt for memory pressure. `Some`: hold the permit
+/// for the length of the compile.
 pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
@@ -526,18 +525,5 @@ mod tests {
         }
         let sizes: Vec<u64> = s.biggest.iter().map(|b| b.0 / GB).collect();
         assert_eq!(sizes, vec![5, 4, 3]);
-    }
-
-    /// A compile that is put off tells its maker (the thread's flag), and a
-    /// permit that is dropped leaves the gate free.
-    #[test]
-    fn begin_lets_one_compile_run_and_frees_the_gate_when_it_ends() {
-        crate::memguard::take_deferred();
-        // With nothing running it goes ahead wherever the PC has room; where
-        // the PC has none it is put off, and says so.
-        let permit = begin("a test");
-        assert_eq!(permit.is_none(), crate::memguard::take_deferred());
-        drop(permit);
-        assert!(!crate::memguard::take_deferred());
     }
 }

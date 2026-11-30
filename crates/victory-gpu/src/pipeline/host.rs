@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::library::{BuildError, CreateError, finish_creation, rect_gs_failure};
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -457,20 +458,25 @@ pub(crate) struct HostPipeline {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Result<HostPipeline, BuildError> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
         seen.push(reason);
         tracing::warn!(?shaders, "no host pipeline: {reason} (logged once)");
     }
-    None
+    Err(BuildError::Unavailable)
 }
 
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::build(shaders, g).ok()
+    }
+
+    pub(super) fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Result<Self, BuildError> {
+        use BuildError::Unavailable;
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -502,13 +508,13 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if mesh.is_some() && !host().ok_or(Unavailable)?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         for (s, _) in &stages {
-            s.translated()?;
+            s.translated().ok_or(Unavailable)?;
         }
-        let host = host()?;
+        let host = host().ok_or(Unavailable)?;
 
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
@@ -520,7 +526,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+            let t = &shader.translated().ok_or(Unavailable)?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -596,7 +602,7 @@ impl HostPipeline {
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().ok_or(Unavailable)?;
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -647,7 +653,7 @@ impl HostPipeline {
             Err(e) => {
                 let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                 super::refused::failed("root signature", shaders, &e, &dxils);
-                return None;
+                return Err(Unavailable);
             }
         };
         // Not from the library if it has static samplers whose places in the
@@ -684,18 +690,15 @@ impl HostPipeline {
                 // SAFETY: as above.
                 || unsafe { host.device.CreateComputePipelineState(&desc) },
             );
-            let pso = match made {
-                Ok(pso) => pso,
-                Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("compute", shaders, &e, &dxils);
-                    // SAFETY: as above.
-                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
-                }
-            };
+            let pso = finish_creation(made, |error| {
+                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                super::refused::failed("compute", shaders, &error, &dxils);
+                // SAFETY: as above.
+                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })
+            })?;
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
+            return Ok(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
@@ -737,7 +740,7 @@ impl HostPipeline {
             let linked_ps;
             let mut ms = code(0);
             let mut ps = code(1);
-            if mesh_shader.translated()?.mesh_requires_link {
+            if mesh_shader.translated().ok_or(Unavailable)?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
                     .get(1)
@@ -749,11 +752,11 @@ impl HostPipeline {
                     })
                     .transpose()
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
-                    .ok()?;
+                    .map_err(|_| Unavailable)?;
                 let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
                 linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
-                    .ok()?;
+                    .map_err(|_| Unavailable)?;
                 let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: bytes.as_ptr().cast(),
                     BytecodeLength: bytes.len(),
@@ -769,17 +772,15 @@ impl HostPipeline {
                 &[&code_bytes(&ms), &code_bytes(&ps)],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
-                Ok(pso) => pso,
-                Err(e) => {
-                    let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                    super::refused::failed("mesh", shaders, &e, &dxils);
-                    return None;
-                }
-            };
+            let made = mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name);
+            let pso = finish_creation(made, |error| {
+                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+                super::refused::failed("mesh", shaders, &error, &dxils);
+                None
+            })?;
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
+            return Ok(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
@@ -800,7 +801,7 @@ impl HostPipeline {
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let vs = &stages[0].0.translated().ok_or(Unavailable)?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
@@ -867,26 +868,23 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
+        if let Some(error) = rect_gs_failure(&made, rect_gs.is_some()) {
             // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
+            tracing::warn!(?shaders, %error, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
             made = make(&desc, &name(None));
         }
-        let pso = match made {
-            Ok(pso) => pso,
-            Err(e) => {
-                let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
-                super::refused::failed("graphics", shaders, &e, &dxils);
-                if depth_bounds {
-                    return None;
-                }
-                // SAFETY: as above.
-                super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
+        let pso = finish_creation(made, |error| {
+            let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
+            super::refused::failed("graphics", shaders, &error, &dxils);
+            if depth_bounds {
+                return None;
             }
-        };
+            // SAFETY: as above.
+            super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })
+        })?;
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
@@ -899,7 +897,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
-        Some(HostPipeline {
+        Ok(HostPipeline {
             compute: false,
             mesh: false,
             pso,
@@ -949,13 +947,13 @@ fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, CreateError<windows::core::Error>> {
     use windows::core::Interface;
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let device = device.cast::<ID3D12Device2>().map_err(CreateError::Driver)?;
     super::library::pipeline(
         name,
         // SAFETY: the stream holds whole subobjects pointing at live data.
@@ -974,7 +972,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, CreateError<windows::core::Error>> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream {
@@ -1047,7 +1045,7 @@ fn mesh_pipeline(
     g: &GraphicsState,
     depth_bounds: bool,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
+) -> Result<ID3D12PipelineState, CreateError<windows::core::Error>> {
     use windows::core::Interface;
     #[repr(C)]
     struct Stream<D> {
