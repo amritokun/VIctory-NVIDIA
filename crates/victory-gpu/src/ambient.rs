@@ -929,7 +929,7 @@ fn bound_asked() -> bool {
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
+    /// The scene's depth, for the roles whose passes read it ([`reads_depth`]).
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
@@ -1095,6 +1095,19 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     true
 }
 
+/// Whether the passes that follow `role` read the scene's depth (`t0`, root
+/// table 1) and so are given its view there: the resolve's place, gather and
+/// raise and the miss program's place, gather and reflect all call `seen`.
+/// The radiance's keep and mean and the air's clear read none, and are given
+/// nothing there: the one view they have is an image UAV, not a valid
+/// descriptor for that SRV range. A pass that reads depth and is given no
+/// view there reads an undefined table (setting the root signature leaves
+/// every root argument unset): the miss program's three were, while only the
+/// resolve was given it.
+fn reads_depth(role: Role) -> bool {
+    matches!(role, Role::Resolve | Role::Miss)
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -1156,7 +1169,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        // Only the resolve's and the miss program's passes read depth. The
+        // radiance and air roles have only an image UAV, which is not a valid
+        // descriptor for this SRV range even when their shaders leave the
+        // range unused.
+        if reads_depth(role) {
+            l.SetComputeRootDescriptorTable(1, views.depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -1424,6 +1443,32 @@ mod tests {
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
         assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+    }
+
+    /// The roles given the depth's view are those whose passes read it
+    /// (`seen`), as [`after`] runs them: the miss program's place, gather
+    /// and reflect read it as the resolve's do, and were once left with no
+    /// view there; the radiance's and the air's read none.
+    #[test]
+    fn the_roles_given_depth_are_those_whose_passes_read_it() {
+        let part = |name: &str| {
+            let start = SOURCE.find(&format!("#ifdef {name}")).unwrap_or_else(|| panic!("no part {name}"));
+            let rest = &SOURCE[start..];
+            &rest[..rest.find("#endif").unwrap_or_else(|| panic!("no end of {name}"))]
+        };
+        let passes: [(Role, &[&str]); 4] = [
+            (Role::Resolve, &["PLACE", "GATHER", "RAISE"]),
+            (Role::Radiance, &["KEEP"]),
+            (Role::Air, &["AIR"]),
+            (Role::Miss, &["PLACE", "GATHER", "REFLECT"]),
+        ];
+        for (role, parts) in passes {
+            let reads = parts.iter().any(|name| part(name).contains("seen("));
+            assert_eq!(reads_depth(role), reads, "{role:?} ({parts:?})");
+        }
+        assert!(reads_depth(Role::Resolve) && reads_depth(Role::Miss));
+        // The one without a depth reads none either (it is given the image's view).
+        assert!(!part("BOUND").contains("seen("));
     }
 
     #[test]

@@ -2581,7 +2581,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
-    if on != calls.framegen_on || times != calls.framegen_times {
+    let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
+    if on != calls.framegen_on || times != calls.framegen_times || raise {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
@@ -2604,7 +2605,6 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             tracing::warn!(asked = asked + 1, given = generated + 1, "DLSS Frame Generation: more frames asked than this card generates");
         }
         options.num_frames_to_generate = generated;
-        FG_TIMES.store(if on { generated + 1 } else { 1 }, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = crate::host::BUFFERS;
         options.color_width = planes.size[0];
@@ -2626,7 +2626,13 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         if on && code == abi::RESULT_WARN_OUT_OF_VRAM {
             tracing::warn!(times = generated + 1, "DLSS Frame Generation is on with the card's memory past its budget: frames may come unevenly (the launcher leaves it room when it is on from the start)");
         }
-        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+        // What it gives now, and a raise it refused asked again at the next present.
+        let (given, owed) = options_answered(code, if on { generated + 1 } else { 1 }, FG_TIMES.load(Relaxed), raise);
+        FG_TIMES.store(given, Relaxed);
+        if owed {
+            FG_RAISE.store(true, Relaxed);
+        }
+        if options_taken(code) {
             calls.framegen_on = on;
             // What was asked (the driver may give fewer): not set again until that changes.
             calls.framegen_times = times;
@@ -2728,8 +2734,42 @@ pub(crate) fn framegen_times() -> u32 {
     })
 }
 
-/// Frames shown for each one rendered, as last given to frame generation.
+/// Frames shown for each one rendered, as frame generation last took them
+/// (options it refused leave this as it was: [`options_answered`]).
 static FG_TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+/// Re-apply frame generation options once `slDLSSGGetState` reports a higher
+/// `num_frames_to_generate_max` than was reported before the first generated frame.
+/// Ported from `readmet3xt-lab/foxhound@4349ab5`.
+static FG_RAISE: AtomicBool = AtomicBool::new(false);
+
+/// Whether `slDLSSGSetOptions` took the options it returned `code` for: on 0,
+/// and on 39 ("warning: out of VRAM"), with which they are set all the same.
+fn options_taken(code: i32) -> bool {
+    matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM)
+}
+
+/// After `slDLSSGSetOptions` returned `code` for options of `times` frames shown
+/// for each rendered one (1: off), when frame generation gave `given`
+/// ([`FG_TIMES`]) and the options carried a raise ([`FG_RAISE`]): the frames it
+/// gives now, and whether a raise is still owed. Options it took
+/// ([`options_taken`]) give `times` and settle the raise; refused ones change
+/// nothing, and a raise they carried is asked again at the next present. Stored
+/// before the call whatever it returned, a raise from 2X to 6X it refused left
+/// 6 there: the state after the present showed no shortfall
+/// ([`more_possible`]), the raise had been taken off already, and generation
+/// stayed at 2X with nothing to ask it again.
+fn options_answered(code: i32, times: u32, given: u32, raise: bool) -> (u32, bool) {
+    if options_taken(code) { (times, false) } else { (given, raise) }
+}
+
+/// Whether frame generation is to be asked again for more frames
+/// ([`FG_RAISE`]): it gives `times` frames shown for each rendered one
+/// ([`FG_TIMES`]), fewer than the `wanted`, and a state read after a present
+/// says it can generate more than it does (`max`).
+fn more_possible(times: u32, wanted: u32, max: u32) -> bool {
+    let generating = times.saturating_sub(1);
+    generating > 0 && generating < wanted.saturating_sub(1) && max > generating
+}
 
 /// What is asked of frame generation now: 0 off, 2..6 frames shown for each one rendered;
 /// `u32::MAX`: not asked yet (then [`framegen_times`], the start's).
@@ -2842,6 +2882,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             FG_PER.store(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            if more_possible(FG_TIMES.load(Relaxed), framegen_wanted(), state.num_frames_to_generate_max) {
+                FG_RAISE.store(true, Relaxed);
+            }
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -3772,5 +3815,37 @@ mod framegen_tests {
         assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
         assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
         assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
+    }
+
+    /// A raise of frame generation that `slDLSSGSetOptions` refuses is asked again: what it
+    /// gives stays what it was, so the raise is still owed and the state after the present
+    /// still shows the shortfall. One it takes (also with the card past its memory budget,
+    /// 39) gives the frames asked and settles it.
+    #[test]
+    fn a_raise_frame_generation_refuses_is_asked_again() {
+        // 2X given, 6X wanted, and a state after a present says 5 generated are possible.
+        assert!(more_possible(2, 6, 5));
+        // Refused (38 "invalid state", 25 "invalid parameter"): still 2X, the raise owed.
+        for code in [38, 25] {
+            let (given, owed) = options_answered(code, 6, 2, true);
+            assert_eq!((given, owed), (2, true), "{}", abi::result_name(code));
+            assert!(more_possible(given, 6, 5), "{}", abi::result_name(code));
+        }
+        // Taken: 6X, nothing more to ask.
+        for code in [abi::RESULT_OK, abi::RESULT_WARN_OUT_OF_VRAM] {
+            assert!(options_taken(code), "{}", abi::result_name(code));
+            let (given, owed) = options_answered(code, 6, 2, true);
+            assert_eq!((given, owed), (6, false), "{}", abi::result_name(code));
+            assert!(!more_possible(given, 6, 5), "{}", abi::result_name(code));
+        }
+        // A refused change that carried no raise owes none (its own mismatch asks again).
+        assert_eq!(options_answered(38, 6, 2, false), (2, false));
+        // Taken off: one frame shown for each rendered one.
+        assert_eq!(options_answered(abi::RESULT_OK, 1, 6, false), (1, false));
+        // Off, as many as wanted, or no more than the card makes: nothing to raise.
+        assert!(!more_possible(1, 6, 5));
+        assert!(!more_possible(6, 6, 5));
+        assert!(!more_possible(4, 6, 3));
+        assert!(more_possible(4, 6, 4));
     }
 }
