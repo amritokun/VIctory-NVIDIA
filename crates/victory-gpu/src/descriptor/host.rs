@@ -3557,9 +3557,10 @@ impl HostHeap {
     /// under way has landed): memory that arrived is uploaded, memory that
     /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
     /// texture streamed into the place of another of the same description
-    /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. A heap that lags behind the retained ranges
-    /// rescans its placed slots once. Returns how many slots it made due.
+    /// is uploaded although no descriptor says so. A recently tabled slot
+    /// gives its draw a grace period to refresh it before the indexed pass
+    /// takes over. A heap that lags behind the retained ranges rescans its
+    /// placed slots once. Returns how many slots it made due.
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         self.texture_slots_page_written(frame);
         self.refresh_remapped(&REMAPPED, frame)
@@ -3590,7 +3591,6 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
         *cursor = latest;
         if slots.is_empty() {
             return 0;
@@ -3598,11 +3598,14 @@ impl HostHeap {
         let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
+            // A later table read can take this entry out. Keep a fallback
+            // for a shader that switches to indexing the same descriptor.
+            let due = frame + if self.tabled_lately(slot, frame) { TABLED_GRACE } else { 1 };
             if !gone.is_empty() && gone.remove(&slot) {
-                textures.changed_soon(slot, frame, frame + 1);
+                textures.changed_soon(slot, frame, due);
                 GONE_NEUTRAL[1].fetch_add(1, Relaxed);
             } else {
-                textures.changed(slot, frame, frame + 1);
+                textures.changed(slot, frame, due);
             }
         }
         drop(gone);
@@ -8765,12 +8768,18 @@ void main() {
             ranges.record(at + 4 * len, at + 4 * len + 0x1000, 2);
             ranges.record(at + 8 * len, at + 8 * len + 0x1000, 2);
         }
-        // Both heaps catch up once. A draw-table-owned slot still waits for
-        // its draw, even when its heap has to rescan all placed slots.
-        assert_eq!(other.refresh_remapped(&history, 52), 1);
+        // An evicted history covers both slots. The recently tabled one
+        // waits through the grace period in case its table draw returns.
+        assert_eq!(other.refresh_remapped(&history, 52), 2);
         assert_eq!(heap.refresh_remapped(&history, 52), 1);
         assert_eq!(other.refresh_remapped(&history, 53), 0);
-        assert_eq!(other.texture_slots_due(53, 8).0[0].0, 4);
+        let due = |at| {
+            other.texture_slots_due(at, 8).0.into_iter().map(|(slot, _)| slot).collect::<Vec<_>>()
+        };
+        assert_eq!(due(52 + TABLED_GRACE - 1), [4]);
+        assert!(due(52 + TABLED_GRACE).contains(&3));
+        other.tabled_in(3, true, 54);
+        assert_eq!(due(52 + TABLED_GRACE), [4]);
         assert_eq!(heap.refresh_remapped(&history, 53), 0);
         assert_eq!(slots(53), [1]);
         // A wider texture written at the same address: slot 1 is stale.
