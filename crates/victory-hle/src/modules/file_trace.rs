@@ -4,7 +4,8 @@
 //! tab-separated file of its own (`VICTORY_FILE_TRACE_FILE`, else
 //! `file-trace.tsv` in `VICTORY_DIAG_SESSION`, else in the current
 //! directory), never the log. No file content is recorded: paths, access,
-//! sizes, offsets, times and threads only.
+//! sizes, offsets, times and threads only. A file inside the repository is
+//! refused ([`destination`]): then nothing is traced, and a warning says so.
 //!
 //! Lines (`kind ms ms_last tid file api detail offset end count bytes path
 //! host`; `ms` counts from the trace's start, whose Unix time the header
@@ -284,6 +285,26 @@ struct Global {
     started: Instant,
 }
 
+/// Where the trace goes: `file` (`VICTORY_FILE_TRACE_FILE`), else
+/// `file-trace.tsv` in `session` (`VICTORY_DIAG_SESSION`), else in the
+/// current directory. Never inside the repository (rule #1,
+/// `docs/asset-policy.md`: which files the title has, how big they are and
+/// which parts it reads are from the game too), and the current directory is
+/// the repository's when `scripts\play-foxhound.ps1` starts the game: the
+/// switch alone, given with `-More`, wrote `file-trace.tsv` into the
+/// repository's folder.
+fn destination(
+    file: Option<std::ffi::OsString>,
+    session: Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, victory_core::PolicyError> {
+    let path = file
+        .map(std::path::PathBuf::from)
+        .or_else(|| session.map(|d| std::path::Path::new(&d).join("file-trace.tsv")))
+        .unwrap_or_else(|| "file-trace.tsv".into());
+    victory_core::ensure_outside_repo(&path)?;
+    Ok(path)
+}
+
 fn global() -> Option<MutexGuard<'static, Global>> {
     static GLOBAL: OnceLock<Option<Mutex<Global>>> = OnceLock::new();
     if !on() {
@@ -291,10 +312,17 @@ fn global() -> Option<MutexGuard<'static, Global>> {
     }
     GLOBAL
         .get_or_init(|| {
-            let path = std::env::var_os("VICTORY_FILE_TRACE_FILE")
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("VICTORY_DIAG_SESSION").map(|d| std::path::Path::new(&d).join("file-trace.tsv")))
-                .unwrap_or_else(|| "file-trace.tsv".into());
+            let asked = destination(
+                std::env::var_os("VICTORY_FILE_TRACE_FILE"),
+                std::env::var_os("VICTORY_DIAG_SESSION"),
+            );
+            let path = match asked {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(%error, "file trace: nothing is traced (VICTORY_FILE_TRACE_FILE names a file elsewhere)");
+                    return None;
+                }
+            };
             let file = match std::fs::File::create(&path) {
                 Ok(f) => f,
                 Err(error) => {
@@ -537,5 +565,24 @@ mod tests {
         t.access(0, 1, "dstorage", false, 0xdead0, 0x10000, 0x4000);
         t.flush_idle(u64::MAX);
         assert_eq!(fields(lines(t).last().unwrap())[4], "1");
+    }
+
+    #[test]
+    fn the_trace_is_never_written_inside_the_repository() {
+        let inside = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let asked = |p: std::path::PathBuf| Some(p.into_os_string());
+        assert!(destination(asked(inside.join("file-trace.tsv")), None).is_err());
+        assert!(destination(None, asked(inside.join("run"))).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        // The file asked for goes over the session's folder.
+        let file = outside.path().join("a.tsv");
+        assert_eq!(
+            destination(asked(file.clone()), asked(inside.to_path_buf())).unwrap(),
+            file
+        );
+        assert_eq!(
+            destination(None, asked(outside.path().to_path_buf())).unwrap(),
+            outside.path().join("file-trace.tsv")
+        );
     }
 }

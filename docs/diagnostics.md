@@ -39,7 +39,7 @@ The timeline's GPU timestamps run out on long captures; a warning says when.
 | Switch | What it does |
 |---|---|
 | `VICTORY_FILE_TRACE` | Which files the title opens (the functions `victory-hle`'s `files` binds, DirectStorage, save blobs) and which parts of them it reads and writes, as runs of requests. Paths, access, sizes, offsets, times and threads only: no file content. |
-| `VICTORY_FILE_TRACE_FILE=<file>` | Where the tab-separated trace goes; else `file-trace.tsv` in `VICTORY_DIAG_SESSION`, else in the current folder. |
+| `VICTORY_FILE_TRACE_FILE=<file>` | Where the tab-separated trace goes; else `file-trace.tsv` in `VICTORY_DIAG_SESSION`, else in the current folder. Never inside the repository: `scripts\play-foxhound.ps1` starts the game from the repository's folder, so the switch alone is refused there (a warning says so, nothing is traced). |
 | `VICTORY_DIAG_SESSION=<folder>` | A diagnostic run's folder (set by `START_FRAME_DIAG.ps1`). |
 
 The line format is at the top of `crates/victory-hle/src/modules/file_trace.rs`.
