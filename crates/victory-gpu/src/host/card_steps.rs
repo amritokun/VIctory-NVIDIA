@@ -1181,6 +1181,21 @@ mod late {
         *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LEARN").is_some_and(|v| v == "1"))
     }
 
+    /// Forgets what was learned of the pages of `[from, to)`. For the tests:
+    /// what they learn stays for the process, and the memory one of them
+    /// learns of may be on pages an earlier one learned of before it let
+    /// its own go (`fills_done_on_the_cpu_are_learned_too` and then
+    /// `places_written_after_sending_are_learned`).
+    #[cfg(test)]
+    pub(super) fn forget(from: usize, to: usize) {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pages.as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                p.remove(&page);
+            }
+        }
+    }
+
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2108,6 +2123,7 @@ mod tests {
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget(memory.as_ptr() as usize, memory.as_ptr() as usize + memory.len());
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -2130,6 +2146,7 @@ mod tests {
     fn fills_done_on_the_cpu_are_learned_too() {
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget(memory.as_ptr() as usize, memory.as_ptr() as usize + memory.len());
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
