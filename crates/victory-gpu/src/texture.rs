@@ -856,18 +856,32 @@ pub(crate) fn seed_later(view: This, source: This) {
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
 
+/// Whether `view` still waits for its levels from the texture the host
+/// copied into ([`seed_later`]): [`seed_pending`] has not recorded their copy.
+pub(crate) fn seed_waits(view: This) -> bool {
+    SEEDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|seeds| seeds.contains_key(&(view as usize)))
+}
+
+/// `view` takes its levels from no texture any more ([`seed_later`]).
+fn forget_seed(view: This) {
+    if let Some(seeds) = SEEDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        seeds.remove(&(view as usize));
+    }
+}
+
 /// If `view` is waiting for its levels ([`seed_later`]): they are copied
 /// now, through a buffer (the formats differ: a BC3 texture's blocks read as
-/// BC7). Whether something was recorded.
+/// BC7). Whether something was recorded. The seed stays while the copy
+/// cannot be recorded yet (no host texture for either side, no buffer: an
+/// allocation refused, as one in system memory may be for a while), for the
+/// next use to try again; taken before them, it was lost, and the view's
+/// host copy never had the texels. Textures whose shapes differ drop it.
 pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let source = {
-        let mut seeds = SEEDS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(seeds) = seeds.as_mut() else { return false };
-        if seeds.is_empty() {
-            return false;
-        }
-        match seeds.remove(&(view as usize)) {
-            Some(s) => s as This,
+        let seeds = SEEDS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(seeds) = seeds.as_ref() else { return false };
+        match seeds.get(&(view as usize)) {
+            Some(&s) => s as This,
             None => return false,
         }
     };
@@ -884,6 +898,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let layers = u32::from(of_to.DepthOrArraySize.max(1));
     let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
     if levels_to > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+        forget_seed(view);
         return false;
     }
     let mut parts = Vec::new();
@@ -900,6 +915,7 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             }
             let (fa, fb) = (a.Footprint, b.Footprint);
             if (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch) {
+                forget_seed(view);
                 return false;
             }
             at = at.next_multiple_of(512);
@@ -910,6 +926,8 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         }
     }
     let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
+    // Recorded below: the levels are the view's from here on.
+    forget_seed(view);
     list.keep(&buffer);
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);
