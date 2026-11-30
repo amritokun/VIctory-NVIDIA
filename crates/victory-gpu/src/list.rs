@@ -1007,13 +1007,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
+            let (texture, before, after) = list.transition(b.first, wanted)?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(after),
             })
         }
         1 => Some(Barrier {
@@ -1066,6 +1066,15 @@ fn wait_needed(this: This) -> bool {
     needed
 }
 
+/// Whether nothing that writes has been recorded in `this` since the last full
+/// wait (`crate::draw::State::is_quiet`).
+#[cfg(windows)]
+fn is_quiet(this: This) -> bool {
+    let mut quiet = false;
+    with_state(this, |list, state| quiet = state.is_quiet(list));
+    quiet
+}
+
 /// `VICTORY_BARRIER_STATS`: the title's wait for shader writes just recorded on `this`
 /// (`global`: for every resource).
 #[cfg(windows)]
@@ -1086,9 +1095,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let needs_uav = barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) && wait_needed(this);
         let submit = |slice: &[Barrier]| {
             if slice.iter().any(|h| h.kind == 2) {
                 title_wait(this, slice.iter().any(|h| h.kind == 2 && h.first.is_null()));
@@ -1180,7 +1186,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 crate::host::place::NARROW_STATS[5].fetch_add(narrowed, Relaxed);
             }
             if !enhanced_bufs.is_empty() {
-                let emitted = if let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() {
+                let emitted = if let Some(list7) = list.list7() {
                     let group = [D3D12_BARRIER_GROUP {
                         Type: D3D12_BARRIER_TYPE_BUFFER,
                         NumBarriers: enhanced_bufs.len() as u32,
@@ -1188,6 +1194,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                             pBufferBarriers: enhanced_bufs.as_ptr(),
                         },
                     }];
+                    flush_transitions(&list.list);
+                    crate::barstat::enhanced(0, enhanced_bufs.len(), 0);
                     // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
                     unsafe { list7.Barrier(&group) };
                     true
@@ -1202,7 +1210,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     need_global = true;
                 }
             }
-            if need_global {
+            if need_global && wait_needed(this) {
                 host.push(UAV_BARRIER);
                 crate::host::place::NARROW_STATS[6].fetch_add(1, Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -1213,6 +1221,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // Every other batch goes through one list, short ones too: with
             // the second wave, a stack array for short batches made foliage
             // vanish. Seen in play, not yet understood.
+            let needs_uav = barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            }) && wait_needed(this);
             let mut host: Vec<Barrier> = barriers
                 .iter()
                 .filter_map(|b| host_barrier(list, b))
@@ -1228,15 +1239,110 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+#[cfg(windows)]
+struct PendingTransitions {
+    list: usize,
+    resources: Vec<usize>,
+    barriers: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PENDING_TRANSITIONS: std::cell::RefCell<PendingTransitions> = const {
+        std::cell::RefCell::new(PendingTransitions {
+            list: 0,
+            resources: Vec::new(),
+            barriers: Vec::new(),
+        })
+    };
+}
+
+/// Batches disjoint [`ensure_state`] texture transitions on `list` for the
+/// duration of a draw or dispatch preparation into a single `ResourceBarrier`
+/// call. Flushes automatically on drop, before any duplicate-resource
+/// transition, or before any other barrier or copy command on `list`.
+#[cfg(windows)]
+pub(crate) struct TransitionBatch<'a> {
+    list: &'a windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl<'a> TransitionBatch<'a> {
+    pub(crate) fn new(list: &'a windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -> Self {
+        use windows::core::Interface;
+        let raw = list.as_raw() as usize;
+        let active = PENDING_TRANSITIONS.with(|cell| {
+            let mut p = cell.borrow_mut();
+            if p.list == 0 {
+                p.list = raw;
+                true
+            } else {
+                false
+            }
+        });
+        Self { list, active }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TransitionBatch<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            flush_transitions(self.list);
+            PENDING_TRANSITIONS.with(|cell| {
+                cell.borrow_mut().list = 0;
+            });
+        }
+    }
+}
+
+/// Flushes any pending [`ensure_state`] transitions queued for `list`.
+#[cfg(windows)]
+pub(crate) fn flush_transitions(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
+    use windows::core::Interface;
+    let raw = list.as_raw() as usize;
+    PENDING_TRANSITIONS.with(|cell| {
+        let mut p = cell.borrow_mut();
+        if p.list == raw && !p.barriers.is_empty() {
+            // SAFETY: open list; all transition barriers hold borrowed pointers
+            // to host textures kept alive by `HostList`.
+            unsafe { crate::barstat::rb_raw(list, &p.barriers) };
+            p.barriers.clear();
+            p.resources.clear();
+        }
+    });
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+    use windows::core::Interface;
+    if let Some((texture, before, after)) = list.transition(resource, state) {
+        let barrier = crate::host::transition(texture, State(before as i32), State(after as i32));
+        let list_raw = list.list.as_raw() as usize;
+        let tex_raw = texture.as_raw() as usize;
+        let unqueued = PENDING_TRANSITIONS.with(|cell| {
+            let mut p = cell.borrow_mut();
+            if p.list != list_raw {
+                return Some(barrier);
+            }
+            // D3D12 forbids transitioning the same resource twice in one ResourceBarrier call.
+            if p.resources.contains(&tex_raw) {
+                // SAFETY: open list; all queued barriers name live host textures.
+                unsafe { crate::barstat::rb_raw(&list.list, &p.barriers) };
+                p.barriers.clear();
+                p.resources.clear();
+            }
+            p.resources.push(tex_raw);
+            p.barriers.push(barrier);
+            None
+        });
+        if let Some(barrier) = unqueued {
+            // SAFETY: an open list and a live texture.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
     }
 }
 
@@ -1827,11 +1933,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1855,7 +1958,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else if let Some(list1) = list.list1() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1946,12 +2049,12 @@ extern "system" fn clear_rtv(
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+            if let Some((_, before, after)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
                 crate::barstat::rb(&list.list, &[crate::host::transition(
                     texture,
                     State(before as i32),
-                    State(RENDER_TARGET as i32),
+                    State(after as i32),
                 )]);
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
@@ -3480,6 +3583,10 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     if count == 0 || items.is_null() {
         return;
     }
+    if is_quiet(this) {
+        crate::host::place::NARROW_STATS[1].fetch_add(1, Relaxed);
+        return;
+    }
     let Some(list) = host_list(this) else {
         return;
     };
@@ -3589,15 +3696,18 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
         }
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        title_wait(this, true);
+        if wait_needed(this) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
         return;
     }
     let mut emitted_enhanced = false;
     if (!globals.is_empty() || !buffers.is_empty())
-        && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+        && let Some(list7) = list.list7()
     {
         let mut groups = Vec::with_capacity(2);
         if !globals.is_empty() {
@@ -3618,6 +3728,8 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                 },
             });
         }
+        flush_transitions(&list.list);
+        crate::barstat::enhanced(globals.len(), buffers.len(), 0);
         // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
         unsafe { list7.Barrier(&groups) };
         emitted_enhanced = true;
@@ -3628,10 +3740,13 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     }
     if !emitted_enhanced && (!globals.is_empty() || !buffers.is_empty()) {
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        title_wait(this, true);
+        if wait_needed(this) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
         return;
     }
     if !legacy_uavs.is_empty() {
@@ -3643,7 +3758,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             )
         };
         // SAFETY: open list and live resources.
-        unsafe { list.list.ResourceBarrier(host) };
+        unsafe { crate::barstat::rb(&list.list, host) };
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }

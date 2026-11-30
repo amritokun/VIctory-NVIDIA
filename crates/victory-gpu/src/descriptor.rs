@@ -1168,6 +1168,45 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Batched [`constant_slot`] for one worker partition (`index / 4 % parts == part`):
+/// acquires `SHADER_HEAPS` read lock once per partition, caches the last resolved
+/// `HostHeap`, and reuses `buffer_gpu` across all ops in the partition.
+#[cfg(windows)]
+pub(crate) fn constant_slots_part(
+    ops: &[(usize, u32, u64, u32)],
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer_gpu: u64,
+    part: usize,
+    parts: usize,
+) {
+    let Some(gpu_host) = crate::host::host() else {
+        return;
+    };
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    for &(heap, index, gpu, size) in ops {
+        if index as usize / 4 % parts != part {
+            continue;
+        }
+        let target = match cached {
+            Some((h, target)) if h == heap => target,
+            _ => {
+                let target = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+                } else {
+                    None
+                };
+                cached = Some((heap, target));
+                target
+            }
+        };
+        if let Some(host_heap) = target {
+            host_heap.constant_at_with(gpu_host, index, buffer, buffer_gpu, gpu, size);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

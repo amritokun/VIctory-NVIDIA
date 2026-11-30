@@ -250,8 +250,6 @@ pub(crate) struct Bars {
     clear: bool,
     hysteresis: Hysteresis,
     slots: Vec<Slot>,
-    /// Resources replaced while a list may still use them.
-    kept: Vec<ID3D12Resource>,
     zero: Option<(ID3D12Resource, u64)>,
     frame: u64,
     /// The band last given, and the one last logged.
@@ -272,7 +270,7 @@ impl Bars {
         if mode != Mode::Off || clear {
             tracing::info!(?mode, clear, "FSR 3 frame generation: generation rectangle switches");
         }
-        Bars { mode, clear, hysteresis: Hysteresis::default(), slots: Vec::new(), kept: Vec::new(), zero: None, frame: 0, band: None, logged: None }
+        Bars { mode, clear, hysteresis: Hysteresis::default(), slots: Vec::new(), zero: None, frame: 0, band: None, logged: None }
     }
 
     /// The band the configuration names (`None`: the whole back buffer).
@@ -363,8 +361,9 @@ impl Bars {
             ]
         };
         let result = detected(runs(false), runs(true), layout.display_height.max(display));
-        // SAFETY: mapped above.
-        unsafe { slot.buffer.Unmap(0, None) };
+        // SAFETY: mapped above; read-only map wrote no bytes back to the buffer.
+        let written = D3D12_RANGE { Begin: 0, End: 0 };
+        unsafe { slot.buffer.Unmap(0, Some(&written)) };
         Some(result)
     }
 
@@ -402,7 +401,7 @@ impl Bars {
             let fresh = Slot { buffer, size, layout: None };
             if index < self.slots.len() {
                 let old = std::mem::replace(&mut self.slots[index], fresh);
-                self.kept.push(old.buffer);
+                crate::host::retire_resource(old.buffer);
             } else {
                 self.slots.resize_with(index, || Slot { buffer: fresh.buffer.clone(), size: 0, layout: None });
                 self.slots.push(fresh);
@@ -475,7 +474,7 @@ impl Bars {
             let need = pitch * u64::from(rows);
             if self.zero.as_ref().is_none_or(|(_, size)| *size < need) {
                 if let Some((old, _)) = self.zero.take() {
-                    self.kept.push(old);
+                    crate::host::retire_resource(old);
                 }
                 self.zero = host.upload_buffer(need).map(|(buffer, _)| (buffer, need));
             }

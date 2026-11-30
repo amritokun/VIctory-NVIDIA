@@ -1839,6 +1839,7 @@ impl TextureQueue {
                 c[2] += 1;
             }
             let sampled_wake = e.due > frame
+                && !self.held.is_empty()
                 && self.held.get(&e.index) == Some(&e.write)
                 && crate::sampled::sampled_lately(e.index, 24) == Some(true);
             if e.due <= frame || sampled_wake {
@@ -2320,7 +2321,7 @@ pub(crate) struct QueueBatch {
 }
 
 impl QueueBatch {
-    const LIMIT: usize = 64;
+    const LIMIT: usize = 256;
 
     fn has_slot(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
@@ -4538,7 +4539,7 @@ impl HostHeap {
         let lately = stamp != 0 && u64::from(now.wrapping_sub(stamp & !TABLED_READ)) <= TABLED_FRAMES;
         // Made now by a draw of this frame that read it through a table:
         // up to date.
-        let read_now = seen && stamp == now | TABLED_READ;
+        let read_now = seen && (FOR_TABLE_READ.get() || stamp == now | TABLED_READ);
         let keeps = texture && !read_now;
         // Nothing changes when a slot made (not written) is one the queue
         // holds: it stays as it is (`TextureQueue::written`); or when the
@@ -4634,6 +4635,17 @@ impl HostHeap {
         FOR_PASS.set(true);
         let view = self.mirror(index, handle, true);
         FOR_PASS.set(false);
+        view
+    }
+
+    /// [`HostHeap::mirror`] for a draw's descriptor table entry whose caller
+    /// immediately brings a texture view up to date and calls
+    /// [`HostHeap::texture_slot_tabled`]: skips inserting the slot into the
+    /// texture queue only to remove it a few lines later.
+    pub(crate) fn mirror_for_table(&self, index: u32, handle: u64) -> Option<View> {
+        let prev = FOR_TABLE_READ.replace(true);
+        let view = self.mirror(index, handle, true);
+        FOR_TABLE_READ.set(prev);
         view
     }
 
@@ -5215,9 +5227,26 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        let Some(host) = host() else { return };
+        // SAFETY: `buffer` is a live D3D12 buffer owned by the caller.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        self.constant_at_with(host, index, buffer, buffer_gpu, gpu, size);
+    }
+
+    /// [`HostHeap::constant_at`] with pre-resolved `host` and `buffer_gpu` so
+    /// batched slot writers (`card_steps::Slots::write`) avoid repeating
+    /// `host()` and `GetGPUVirtualAddress()` thousands of times per frame.
+    pub(crate) fn constant_at_with(
+        &self,
+        host: &crate::host::Host,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -5231,8 +5260,7 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -5883,20 +5911,36 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_inner(view, true)
+}
+
+/// Like [`buffer_copy`], without updating `Shadow::used` / `Shadow::frames`.
+/// Used by background `BufferSweep` passes over unchanged descriptor slots so
+/// cold bindless windows/buffers remain eligible for VRAM LRU demotion.
+pub(crate) fn buffer_copy_passive(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_copy_inner(view, false)
+}
+
+fn buffer_copy_inner(view: &View, touch: bool) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
+    let find = if touch {
+        crate::shadow::find
+    } else {
+        crate::shadow::find_passive
+    };
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = find(base, width)
     {
         return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
     }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 
@@ -10770,4 +10814,6 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether this thread is in [`HostHeap::mirror_for_table`].
+    static FOR_TABLE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

@@ -84,7 +84,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: std::sync::RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> = std::sync::RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -112,30 +112,40 @@ pub(crate) fn kept() -> [u64; 7] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+    let key = *full.as_bytes();
+    if let Some(existing) = SHADERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key).cloned())
+    {
+        return existing;
+    }
+    let built = Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        container: bytes.to_vec(),
+        #[cfg(windows)]
+        ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+        #[cfg(windows)]
+        mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+        #[cfg(windows)]
+        masked: false,
+        #[cfg(windows)]
+        masked_twin: OnceLock::new(),
+    });
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = shaders.get_or_insert_with(HashMap::new);
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(o) => o.get().clone(),
+        std::collections::hash_map::Entry::Vacant(v) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-                #[cfg(windows)]
-                masked: false,
-                #[cfg(windows)]
-                masked_twin: OnceLock::new(),
-            })
-        })
-        .clone()
+            v.insert(built).clone()
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.

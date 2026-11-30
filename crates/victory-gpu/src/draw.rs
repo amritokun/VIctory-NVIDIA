@@ -1680,17 +1680,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
-    let changed = host.buffer_changes();
+    let mut changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let all_active = !all && !heap_spread();
+    let mut active_sorted = Vec::new();
     let mut slots = if all {
         ranges.clear();
+        changed.sort_unstable();
+        active_sorted = changed;
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
+        slots.extend(changed.iter().copied());
+        changed.sort_unstable();
+        active_sorted = changed;
         slots
     } else {
         changed
@@ -1750,8 +1756,18 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
         }
         // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (mut shadow, mut address, mut len) = crate::descriptor::host::buffer_copy(&view)?;
+        // view's range alone would find. Only slots written since the last
+        // sweep touch LRU `used`; background re-scans stay passive so cold
+        // bindless windows/buffers can be demoted under VRAM pressure.
+        let active = all_active || active_sorted.binary_search(&index).is_ok();
+        let copy_of = |v: &View| {
+            if active {
+                crate::descriptor::host::buffer_copy(v)
+            } else {
+                crate::descriptor::host::buffer_copy_passive(v)
+            }
+        };
+        let (mut shadow, mut address, mut len) = copy_of(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1775,7 +1791,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
             view = host.mirror(index, heap.handle(index)?, true)?;
-            (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+            (shadow, address, len) = copy_of(&view)?;
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_STILL_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -2495,17 +2511,17 @@ impl State {
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
-    /// Brings the host list up to date for a draw; false if the draw cannot
+    /// Brings the host list up to date for a draw; `None` if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<&'static HostPipeline> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
         // Under a sample mask: the pipeline whose pixel shader discards the
         // pixels it leaves out, once made (the plain one meanwhile).
@@ -2514,12 +2530,10 @@ impl State {
             .pixel_mask()
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
-        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
-            return false;
-        };
+        let p = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This))?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2539,8 +2553,9 @@ impl State {
                 }
             }
         }
+        let _transitions = crate::list::TransitionBatch::new(&list.list);
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
@@ -2573,7 +2588,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+                return None;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -2614,7 +2629,7 @@ impl State {
                 self.last_depth_state = state;
             }
         }
-        true
+        Some(p)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -4724,14 +4739,17 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
-        if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            // A stage of the structure builder that cannot be bound is a
-            // dropped stage: the others stop too.
-            if crate::pipeline::is_builder(self.pipeline as This) {
-                crate::pipeline::builder_rests("one of its dispatches could not be bound");
+        {
+            let _transitions = crate::list::TransitionBatch::new(&list.list);
+            if !self.bind(list, p, true) {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                // A stage of the structure builder that cannot be bound is a
+                // dropped stage: the others stop too.
+                if crate::pipeline::is_builder(self.pipeline as This) {
+                    crate::pipeline::builder_rests("one of its dispatches could not be bound");
+                }
+                return;
             }
-            return;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -5431,26 +5449,24 @@ impl State {
         let ran = if let Some(([x, y, z], _total)) = grid
             && mesh_test() != 1
             && mesh_kept(self.pipeline)
-            && self.prepare_for(list, false, true)
+            && let Some(p) = self.prepare_for(list, false, true)
         {
-            match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            match list.list6() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
-                    }
+                    list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(Some(p));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             }
         } else {
             false
@@ -5580,7 +5596,7 @@ impl State {
         if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
-        if let Some(mut view) = host.mirror(index, handle, true) {
+        if let Some(mut view) = host.mirror_for_table(index, handle) {
             // A slot made on a window a longer one took the place of is made
             // again on the longer one here, as the pass over the heap does
             // for the slots it looks at (`crate::shadow::grow`): the pass
@@ -5591,7 +5607,7 @@ impl State {
             // after the copy back and a refresh: a frame late.
             if host.shows_taken_over(index) {
                 host.make_again(index);
-                match host.mirror(index, handle, true) {
+                match host.mirror_for_table(index, handle) {
                     Some(again) => view = again,
                     None => return,
                 }
@@ -6097,8 +6113,9 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if ran {
+        let ran = if let Some(p) = ready
+            && (!rects || self.rectangles(list, vertices, first))
+        {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -6122,10 +6139,13 @@ impl State {
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(Some(p));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        } else {
+            false
+        };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6297,8 +6317,8 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
-        if ran {
+        let prepared = if lost { None } else { self.prepare(list, true) };
+        let ran = if let Some(p) = prepared {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -6306,10 +6326,13 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(Some(p));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        } else {
+            false
+        };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6428,6 +6451,16 @@ impl State {
     /// A copy, clear or resolve was recorded ([`quiet_waits`]).
     pub(crate) fn wrote(&mut self) {
         self.quiet = false;
+    }
+
+    /// Whether nothing that writes has been recorded in `list` since the last
+    /// full wait (without marking `list` quiet — safe for narrow barriers).
+    pub(crate) fn is_quiet(&mut self, list: &HostList) -> bool {
+        const QUIET_USE: usize = usize::MAX - 0x79;
+        if list.first_use(QUIET_USE) {
+            self.quiet = false;
+        }
+        self.quiet && quiet_waits()
     }
 
     /// Whether a full wait recorded now in `list` has anything to wait for,
@@ -6767,10 +6800,13 @@ impl State {
         crate::copystat::stage("ei.window_bound", &mut mark);
         if !joined {
             let ran = match kind {
-                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
+                DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
+                MESH => self.prepare_for(list, false, true).is_some(),
                 DISPATCH => {
-                    let bound = self.bind(list, p, true);
+                    let bound = {
+                        let _transitions = crate::list::TransitionBatch::new(&list.list);
+                        self.bind(list, p, true)
+                    };
                     if bound {
                         note_defrag(p, None);
                     }
@@ -7779,7 +7815,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Some(l1) = list.list1()
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };

@@ -1310,9 +1310,11 @@ pub(crate) fn ready(
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
+        let mut in_buf_cached: Option<Option<(u64, u64)>> = None;
+        let mut in_buf = || *in_buf_cached.get_or_insert_with(|| crate::shadow::in_buffer(at, 1));
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
-            && crate::shadow::in_buffer(at, 1).is_none()
+            && in_buf().is_none()
             && m.possible(at / PAGE)
         {
             // What it needs, as far as it is known now; the rest when the
@@ -1339,7 +1341,7 @@ pub(crate) fn ready(
             m.bring_up(list);
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
-            if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+            if let Some((start, len)) = in_buf()
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
                 && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
@@ -1347,7 +1349,7 @@ pub(crate) fn ready(
                 m.small(list, start, len);
             }
             m.opens(at);
-            if !packed && crate::shadow::in_buffer(at, 1).is_none() {
+            if !packed && in_buf().is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
@@ -1362,7 +1364,7 @@ pub(crate) fn ready(
             continue;
         }
         let before = held(m);
-        match crate::shadow::in_buffer(at, 1) {
+        match in_buf() {
             Some(_) => {
                 m.ready(at, 1);
                 m.named_in_upload(at);

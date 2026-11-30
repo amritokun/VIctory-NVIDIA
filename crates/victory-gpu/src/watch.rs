@@ -59,10 +59,11 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        let effective_parts = if parts == WHOLE || !parts_on() { WHOLE } else { parts };
         if self.sync_epochs {
-            WRITTEN_EPOCHS.set(page, now);
+            WRITTEN_EPOCHS.set(page, before, effective_parts, now);
         }
-        if parts == WHOLE || !parts_on() {
+        if effective_parts == WHOLE {
             self.parts.remove(&page);
             return before;
         }
@@ -91,8 +92,28 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     if pages.is_empty() {
         return Vec::new();
     }
-    let j = journal();
-    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+    if !parts_on() {
+        return vec![WHOLE; pages.len()];
+    }
+    let mut out = Vec::with_capacity(pages.len());
+    let mut missing = Vec::new();
+    for (i, &(page, taken)) in pages.iter().enumerate() {
+        match WRITTEN_EPOCHS.try_parts_since(page, taken) {
+            Some(parts) => out.push(parts),
+            None => {
+                out.push(WHOLE);
+                missing.push(i);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let j = journal();
+        for i in missing {
+            let (page, taken) = pages[i];
+            out[i] = j.parts_since(page, taken);
+        }
+    }
+    out
 }
 
 /// Consecutive written 4 KiB parts within one 64 KiB page, in address order.
@@ -138,6 +159,40 @@ fn next_asking() -> u64 {
 /// few pages `crate::memory` itself had just written.
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
+/// Lock-free seqlock mirror of [`OWNED`] so parallel refresh workers never
+/// contend on the global `OWNED` read-write lock.
+const OWNED_INLINE: usize = 64;
+static OWNED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWNED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static OWNED_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_SLOTS: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); OWNED_INLINE] =
+    [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; OWNED_INLINE];
+
+/// Publishes `owned` into the lock-free mirror. Caller must hold [`OWNED`] write lock.
+fn publish_owned_snapshot(owned: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let seq = OWNED_SEQ.load(Relaxed);
+    OWNED_SEQ.store(seq + 1, Release);
+    std::sync::atomic::fence(Release);
+    let mut min = usize::MAX;
+    let mut max = 0usize;
+    for &(a, b) in owned {
+        min = min.min(a);
+        max = max.max(b);
+    }
+    if owned.len() <= OWNED_INLINE {
+        for (i, &(a, b)) in owned.iter().enumerate() {
+            OWNED_SLOTS[i].0.store(a, Relaxed);
+            OWNED_SLOTS[i].1.store(b, Relaxed);
+        }
+    }
+    OWNED_MIN.store(min, Relaxed);
+    OWNED_MAX.store(max, Relaxed);
+    OWNED_COUNT.store(owned.len(), Relaxed);
+    OWNED_SEQ.store(seq + 2, Release);
+}
+
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`VICTORY_MEMORY_OWNED=0`: asked of the kernel, as
 /// before).
@@ -155,6 +210,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     }
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.push((start / PAGE, (start + len) / PAGE));
+    publish_owned_snapshot(&owned);
     true
 }
 
@@ -162,10 +218,43 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 pub(crate) fn disown(start: usize) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
+    publish_owned_snapshot(&owned);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
 fn owned(first: usize, last: usize) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if OWNED_COUNT.load(Acquire) == 0 {
+        return false;
+    }
+    for _ in 0..2 {
+        let s1 = OWNED_SEQ.load(Acquire);
+        if s1 & 1 != 0 {
+            break;
+        }
+        let n = OWNED_COUNT.load(Relaxed);
+        if n == 0 {
+            std::sync::atomic::fence(Acquire);
+            if OWNED_SEQ.load(Relaxed) == s1 {
+                return false;
+            }
+            continue;
+        }
+        if n > OWNED_INLINE {
+            break;
+        }
+        let min = OWNED_MIN.load(Relaxed);
+        let max = OWNED_MAX.load(Relaxed);
+        let hit = if first < min || last > max {
+            false
+        } else {
+            (0..n).any(|i| OWNED_SLOTS[i].0.load(Relaxed) <= first && last <= OWNED_SLOTS[i].1.load(Relaxed))
+        };
+        std::sync::atomic::fence(Acquire);
+        if OWNED_SEQ.load(Relaxed) == s1 {
+            return hit;
+        }
+    }
     let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
     owned_in(&owned, first, last)
 }
@@ -196,15 +285,18 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
     }
     let mut j = journal_mut();
     let now = next_asking();
-    // As in `wrote`: what is copied from now on is copied after this write.
-    if j.kept {
-        j.ahead_asked = now;
-    }
     for page in first..last {
         let (from, to) = (at.max(page * PAGE) - page * PAGE, (at + len).min((page + 1) * PAGE) - page * PAGE);
         let (a, b) = (from / KERNEL_PAGE, to.div_ceil(KERNEL_PAGE));
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
         j.note(page, parts, now);
+    }
+    // As in `wrote`: what is copied from now on is copied after this write.
+    // Published after `j.note` so lock-free `WRITTEN_EPOCHS` readers that see
+    // `now` in `AHEAD_ASKED` also see every page epoch written for `now`.
+    if j.kept {
+        j.ahead_asked = now;
+        AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -252,6 +344,10 @@ struct Journal {
 /// Lock-free mirror of [`Journal::kept`] so callers can skip redundant `ask_ahead`/`ask_ahead_done` locks.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Lock-free mirror of [`Journal::ahead_asked`], published after all `WRITTEN_EPOCHS`
+/// updates for that asking are visible.
+static AHEAD_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the submission's one asking ([`ask_once`]) currently stands.
 pub(crate) fn is_kept() -> bool {
     KEPT.load(std::sync::atomic::Ordering::Acquire)
@@ -264,11 +360,36 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.extend_from_slice(&journal().ahead);
 }
 
+/// Snapshot of the current `ahead` page ranges and `ahead_asked` epoch into `out`.
+pub(crate) fn ahead_snapshot_with_epoch(out: &mut Vec<(usize, usize)>) -> u64 {
+    let j = journal();
+    out.clear();
+    out.extend_from_slice(&j.ahead);
+    j.ahead_asked
+}
+
+/// Per-64 KiB page lock-free write metadata: latest write epoch plus packed
+/// `(prev_epoch_48bit << 16) | last_parts_16bit` (or `u64::MAX` when a reader
+/// must consult [`Journal::parts`]). Both atomics sit in the same cache line.
+struct EpochSlot {
+    epoch: std::sync::atomic::AtomicU64,
+    prev_parts: std::sync::atomic::AtomicU64,
+}
+
+impl EpochSlot {
+    const fn new() -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            prev_parts: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
-type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+type EpochLeaf = [EpochSlot; PageEpochs::L2_LEN];
 type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
 
 impl PageEpochs {
@@ -283,7 +404,7 @@ impl PageEpochs {
         Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN])
     }
 
-    fn set(&self, page: usize, now: u64) {
+    fn set(&self, page: usize, before: u64, parts: u16, now: u64) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let l0 = page >> Self::L0_SHIFT;
         let Some(slot0) = self.0.get(l0) else {
@@ -307,7 +428,7 @@ impl PageEpochs {
         let slot1 = &mid[l1];
         let mut leaf_ptr = slot1.load(Acquire);
         if leaf_ptr.is_null() {
-            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            let fresh = Box::into_raw(Box::new([const { EpochSlot::new() }; Self::L2_LEN]));
             match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
                 Ok(_) => leaf_ptr = fresh,
                 Err(existing) => {
@@ -318,9 +439,74 @@ impl PageEpochs {
             }
         }
         // SAFETY: `leaf_ptr` is non-null and permanently allocated.
-        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
+        // Exclusive `JOURNAL` write lock serializes writers. Invalidate `prev_parts`
+        // before bumping `epoch`, then publish the packed `(before, parts)` so
+        // lock-free readers validate `(epoch == epoch2 && prev_parts != u64::MAX)`.
         let leaf = unsafe { &*leaf_ptr };
-        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+        let slot = &leaf[page & (Self::L2_LEN - 1)];
+        let packed = if before == now || before >= (1u64 << 48) {
+            u64::MAX
+        } else {
+            (before << 16) | u64::from(parts)
+        };
+        slot.prev_parts.store(u64::MAX, Release);
+        slot.epoch.store(now, Release);
+        if packed != u64::MAX {
+            slot.prev_parts.store(packed, Release);
+        }
+    }
+
+    #[inline]
+    fn slot(&self, page: usize) -> Option<&EpochSlot> {
+        use std::sync::atomic::Ordering::Acquire;
+        if page >= Self::MAX_PAGES {
+            return None;
+        }
+        let mid_ptr = self.0[page >> Self::L0_SHIFT].load(Acquire);
+        if mid_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+        if leaf_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        Some(&leaf[page & (Self::L2_LEN - 1)])
+    }
+
+    #[inline]
+    fn get(&self, page: usize) -> u64 {
+        self.slot(page)
+            .map_or(0, |slot| slot.epoch.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Lock-free `parts_since(page, taken)` when the single latest write covers
+    /// everything since `taken` (or wrote the whole page). Returns `None` if
+    /// multiple partial writes occurred since `taken` or a concurrent update tore.
+    #[inline]
+    fn try_parts_since(&self, page: usize, taken: u64) -> Option<u16> {
+        use std::sync::atomic::Ordering::Acquire;
+        let Some(slot) = self.slot(page) else {
+            return Some(WHOLE);
+        };
+        let w1 = slot.epoch.load(Acquire);
+        if w1 == 0 {
+            return Some(WHOLE);
+        }
+        let pp = slot.prev_parts.load(Acquire);
+        let w2 = slot.epoch.load(Acquire);
+        if w1 != w2 || pp == u64::MAX {
+            return None;
+        }
+        let parts = (pp & 0xffff) as u16;
+        if parts == WHOLE || (pp >> 16) <= taken {
+            Some(parts)
+        } else {
+            None
+        }
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -347,7 +533,7 @@ impl PageEpochs {
             }
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
-            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            let w = leaf[first & (Self::L2_LEN - 1)].epoch.load(Acquire);
             return w <= t;
         }
         if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
@@ -375,7 +561,7 @@ impl PageEpochs {
                 // SAFETY: non-null and permanently allocated.
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
-                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    let w = leaf[page & (Self::L2_LEN - 1)].epoch.load(Acquire);
                     if w != 0 {
                         let t = taken[page - first].load(Acquire).max(ranged);
                         if w > t {
@@ -838,12 +1024,13 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     note_hot(&written);
     let mut j = journal_mut();
-    j.ahead_asked = next_asking();
-    j.ahead = merged(asked);
-    let now = j.ahead_asked;
+    let now = next_asking();
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    j.ahead_asked = now;
+    AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
+    j.ahead = merged(asked);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -1241,10 +1428,11 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // second, copied it, and the title written it since. Under the first
     // part's number that write was older than the copy, and never copied.
     let now = next_asking();
-    j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    j.ahead_asked = now;
+    AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
@@ -1276,10 +1464,6 @@ pub(crate) fn wrote(at: usize, len: usize) {
         return;
     }
     let now = next_asking();
-    // What is copied from now on counts as copied after these writes (fork
-    // PR 410): answers older than the writes in them made every refresh
-    // until the next asking copy the pages again.
-    j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.note(page, WHOLE, now);
     }
@@ -1288,6 +1472,11 @@ pub(crate) fn wrote(at: usize, len: usize) {
             j.note(other / PAGE, WHOLE, now);
         }
     }
+    // What is copied from now on counts as copied after these writes (fork
+    // PR 410): answers older than the writes in them made every refresh
+    // until the next asking copy the pages again.
+    j.ahead_asked = now;
+    AHEAD_ASKED.store(now, std::sync::atomic::Ordering::Release);
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1391,6 +1580,51 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
         return false;
     }
     ASKING.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, b)| a < last && first < b)
+}
+
+/// Lock-free lookup of a 64 KiB page's latest write epoch in [`WRITTEN_EPOCHS`].
+#[inline]
+pub(crate) fn page_write_epoch(page: usize) -> u64 {
+    WRITTEN_EPOCHS.get(page)
+}
+
+/// Lock-free fast path for [`writes`] when `[start, end)` is already covered by
+/// the pre-snapshotted `ahead` ranges, [`own`]ed memory, or [`published`] view
+/// bits. Returns the asking number `now` without locking [`JOURNAL`] or
+/// allocating a `Vec<(usize, u64)>`; callers read per-page write epochs directly
+/// via [`page_write_epoch`]. Returns `None` if the kernel/guards must be asked.
+pub(crate) fn writes_known_epoch(
+    ahead: &[(usize, usize)],
+    ahead_asked: u64,
+    start: usize,
+    end: usize,
+    guarded: bool,
+) -> Option<u64> {
+    if guarded && soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if last > PageEpochs::MAX_PAGES {
+        return None;
+    }
+    if ahead_contains(ahead, first, last) {
+        let now = AHEAD_ASKED.load(std::sync::atomic::Ordering::Acquire).max(ahead_asked);
+        if now != 0 {
+            return Some(now);
+        }
+    }
+    if owned(first, last) {
+        return Some(next_asking());
+    }
+    if guarded && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        return Some(next_asking());
+    }
+    None
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -4496,14 +4730,14 @@ mod parts_tests {
         assert!(!table.all_within(100, 101, &untaken, 0));
         assert!(table.all_within(100, 101, &untaken, 5));
         // Writing page 102 at epoch 6 invalidates [100, 104) and [102, 103), not [100, 102).
-        table.set(102, 6);
+        table.set(102, 0, WHOLE, 6);
         assert!(table.all_within(100, 102, &taken[..2], 0));
         assert!(!table.all_within(102, 103, &taken[2..3], 0));
         assert!(!table.all_within(100, 104, &taken, 0));
         assert!(table.all_within(100, 104, &taken, 6));
         // Cross-L1 / L0 boundary page (beyond 64 MiB and 4 GiB) works cleanly.
         let high = (1usize << 16) + 1025;
-        table.set(high, 12);
+        table.set(high, 0, WHOLE, 12);
         let one = [AtomicU64::new(11)];
         assert!(!table.all_within(high, high + 1, &one, 0));
         assert!(table.all_within(high, high + 1, &one, 12));
@@ -6935,6 +7169,65 @@ mod ask_holds {
 
         // 6. Times out once `longest_us` elapses while still opening.
         assert_eq!(wait_open_done_with(1, 500, || true, || false), OpenWait::TimedOut);
+    }
+
+    #[test]
+    fn owned_seqlock_tracks_ranges_and_overflow_fallback() {
+        use super::{OWNED_INLINE, PAGE, disown, own, owned};
+        // Pick a high page base far from real test allocations.
+        let base_page = 0x3000_0000usize;
+        let bases: Vec<usize> = (0..OWNED_INLINE + 4).map(|i| (base_page + i * 4) * PAGE).collect();
+        for &addr in &bases[..3] {
+            assert!(own(addr, 2 * PAGE));
+        }
+        assert!(owned(base_page, base_page + 2));
+        assert!(owned(base_page + 4, base_page + 5));
+        assert!(!owned(base_page + 2, base_page + 3));
+        assert!(!owned(base_page - 1, base_page + 1));
+        assert!(!owned(base_page + 1000, base_page + 1001));
+        // Overflow past inline capacity still answers accurately via RwLock fallback.
+        for &addr in &bases[3..] {
+            assert!(own(addr, 2 * PAGE));
+        }
+        assert!(owned(base_page + (OWNED_INLINE + 3) * 4, base_page + (OWNED_INLINE + 3) * 4 + 2));
+        assert!(!owned(base_page + (OWNED_INLINE + 3) * 4 + 2, base_page + (OWNED_INLINE + 3) * 4 + 3));
+        for &addr in &bases {
+            disown(addr);
+        }
+        assert!(!owned(base_page, base_page + 2));
+    }
+
+    #[test]
+    fn page_epochs_lockfree_parts_since_handles_single_multi_and_whole() {
+        use super::{PageEpochs, WHOLE};
+        let epochs = PageEpochs::new();
+        let page = 42usize;
+        assert_eq!(epochs.get(page), 0);
+        assert_eq!(epochs.try_parts_since(page, 1), Some(WHOLE));
+
+        // First partial write at epoch 10 (before = 0).
+        epochs.set(page, 0, 0b0000_0000_0000_0101, 10);
+        assert_eq!(epochs.get(page), 10);
+        assert_eq!(epochs.try_parts_since(page, 5), Some(0b0101));
+
+        // Second partial write at epoch 20 (before = 10):
+        // taken >= 10 -> single write since taken -> lock-free exact mask;
+        // taken < 10 -> multiple writes since taken -> None (falls back to journal).
+        epochs.set(page, 10, 0b0000_0000_0001_0000, 20);
+        assert_eq!(epochs.get(page), 20);
+        assert_eq!(epochs.try_parts_since(page, 10), Some(0b1_0000));
+        assert_eq!(epochs.try_parts_since(page, 15), Some(0b1_0000));
+        assert_eq!(epochs.try_parts_since(page, 9), None);
+
+        // WHOLE write at epoch 30 supersedes all prior partial writes regardless of `taken`.
+        epochs.set(page, 20, WHOLE, 30);
+        assert_eq!(epochs.get(page), 30);
+        assert_eq!(epochs.try_parts_since(page, 1), Some(WHOLE));
+        assert_eq!(epochs.try_parts_since(page, 25), Some(WHOLE));
+
+        // Same-epoch write (`before == now`) falls back to journal conservatively.
+        epochs.set(page, 30, 0b1, 30);
+        assert_eq!(epochs.try_parts_since(page, 29), None);
     }
 }
 
