@@ -2797,10 +2797,49 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            waited(3, || spun().unwrap_or_else(|| GUARDS.lock().unwrap_or_else(|e| e.into_inner())))
+        }
     };
     settle(&mut g);
     g
+}
+
+/// How long a thread that finds the guards' lock held tries again before it
+/// sleeps for it (`VICTORY_GUARD_SPIN=<microseconds>`, at most 1000; 0 or
+/// unset: it sleeps at once, as before). The lock is held some 11
+/// microseconds at a time, more than a thousand times a frame, by refreshes
+/// (RTX 3080 Ti, 24 logical processors). A waiter that sleeps is woken through
+/// the scheduler, and threads that come meanwhile take the lock ahead of it;
+/// one that tries again for a while has it as the holder lets go.
+fn spin_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_GUARD_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(1000)
+    })
+}
+
+/// The guards' lock, had by trying again for [`spin_us`]; `None` if it was
+/// not let go in that time (or the switch is off).
+fn spun() -> Option<std::sync::MutexGuard<'static, Guards>> {
+    let us = spin_us();
+    if us == 0 {
+        return None;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_micros(us);
+    loop {
+        for _ in 0..32 {
+            std::hint::spin_loop();
+        }
+        match GUARDS.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
