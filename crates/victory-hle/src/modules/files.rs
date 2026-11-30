@@ -1244,6 +1244,7 @@ fn bounced_read(
     let mut tmp = vec![0u8; CHUNK.min(len as usize)];
     let mut offset = overlapped_offset(overlapped);
     let mut total: u32 = 0;
+    let mut failed = None;
     while total < len {
         let want = ((len - total) as usize).min(CHUNK) as u32;
         let mut got: u32 = 0;
@@ -1263,6 +1264,7 @@ fn bounced_read(
             // SAFETY: plain call.
             let error = unsafe { GetLastError() };
             if total > 0 {
+                failed = Some(error);
                 break;
             }
             // SAFETY: plain call.
@@ -1288,14 +1290,20 @@ fn bounced_read(
         unsafe { *read = total };
     }
     if !overlapped.is_null() {
-        // The title's OVERLAPPED says it is done, with how much.
+        // The title's OVERLAPPED says it is done, with how much and any error.
         // SAFETY: its Internal (status) and InternalHigh (bytes).
         unsafe {
-            (overlapped as *mut u64).write_unaligned(0);
+            (overlapped as *mut u64).write_unaligned(u64::from(failed.unwrap_or(0)));
             (overlapped as *mut u64)
                 .add(1)
                 .write_unaligned(u64::from(total));
         }
+    }
+    if let Some(error) = failed {
+        // A later chunk failed: partial bytes do not make the request a success.
+        // SAFETY: restore the error captured from the failed host call.
+        unsafe { SetLastError(error) };
+        return 0;
     }
     1
 }
