@@ -436,7 +436,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let fg_type = saved("VICTORY_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
-    let pc_fsr = fg_type == "fsr4";
+    // The PC FidelityFX upscaler in DLSS's place: FSR 4, or FSR 3 where NVIDIA's files are not.
+    let pc_fsr = fg_type == "fsr4" || fg_type == "fsr" && streamline.is_none();
     let fps = saved("VICTORY_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -487,7 +488,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
     let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
     if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
-        set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
+        set("VICTORY_FSR_FRAMEGEN", if fg_type == "fsr4" { "4" } else { "1" });
         if matches!(fg_type, "fsr" | "fsr4") {
             s.remove("VICTORY_FRAMEGEN");
         }
@@ -530,7 +531,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FPS", &fps.to_string());
     if !dlss_on {
         let mut off = Vec::new();
-        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+        if !pc_fsr && fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
         if series_s && s_res != "720" {
@@ -1655,6 +1656,20 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+    }
+
+    #[test]
+    fn fsr_chosen_without_nvidia_files_uses_pc_upscaling() {
+        let mut o = options();
+        o.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_FG_TYPE=fsr\r\n");
+        let (s, _) = settings(&o, &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get("VICTORY_PC_FSR"), get("VICTORY_FSR_FRAMEGEN")), (Some("1"), Some("1")));
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (None, Some("2")));
+        assert_eq!(get(NO_DLSS_NOTE), None);
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!((s.get("VICTORY_PC_FSR"), s.get("VICTORY_DLSS").map(String::as_str)), (None, Some("1")));
     }
 
     #[test]

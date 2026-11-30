@@ -216,6 +216,31 @@ So on this setup MFG Unlocker does not give frame generation; FSR 3 frame
 generation is the way on RTX 20 and 30 cards. Why NGX refuses the feature
 under Proton was not found.
 
+## AMD FSR 3 frame generation without DLSS
+
+With FSR 3 chosen in F1 and no NVIDIA files, the PC FidelityFX upscaler
+(`VICTORY_PC_FSR=1`) takes DLSS's place, so the title's own upscaler stays off
+and FSR 3 frame generation gets the inputs DLSS would give it. Checked on
+2026-11-29:
+
+| | |
+|---|---|
+| System | Arch Linux, kernel 7.3.6, Resizable BAR on |
+| Card and driver | Radeon RX 9060 XT 16 GB, Mesa 26.3.1 (RADV) |
+| CPU | Ryzen 5 3600 |
+| Proton | Proton Experimental 11.0-20261123b with the view-tree wine server below, through Heroic |
+| Settings | Series S profile, 1280x720 scene, 1920x1080 output, frame generation 2x |
+
+- The log had `PC FidelityFX upscaler created render=[1280, 720]
+  output=[1920, 1080]` and FidelityFX's frame interpolation swap chain; the
+  title did not stop at +0x2219650.
+- In open water 13 to 15 frames were rendered and 26 to 30 shown. Generated
+  frames showed small artefacts at the edges of the picture.
+- The frame is CPU-bound there (about 60 ms preparing, 2 to 7 ms on the card),
+  so the upscaler's quality mode does not change the frame rate.
+- With AMD's files taken away, the start notice said `FRAME GEN OFF: AMD FSR 3
+  FILES NOT FOUND`, not that DLSS is needed.
+
 ## Not tested
 
 DLSS in the title, frame generation (DLSS or FSR 3), HDR, other cards and
