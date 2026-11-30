@@ -543,6 +543,10 @@ when they differ (another build of the title).
     10/30/60 seconds, without the game's cheat (saving and achievements stay).
 27. **F1 action rows** merged with upstream's SAVE AND CLOSE GAME: the three
     rows that save stand last, PROFILE 1 SAVE/LOAD kept.
+28. **Diagnostics** (diagnostics builds only): wake, fence and host-fence
+    timeline details, thread sampling, a file-access trace
+    (`VICTORY_FILE_TRACE`), and `START_FRAME_DIAG.ps1`; see
+    [docs/diagnostics.md](docs/diagnostics.md).
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
