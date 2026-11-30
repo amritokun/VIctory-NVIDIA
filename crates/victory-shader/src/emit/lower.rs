@@ -6644,8 +6644,8 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let src32 = |l: &mut Self, k: usize| -> Result<V, Why> {
-            // These SOPK instructions read the old destination as their first source.
-            if k == 0 && matches!(name, "s_addk_i32" | "s_mulk_i32" | "s_cmovk_i32") {
+            // SOPK arithmetic reads its destination as the first source.
+            if k == 0 && matches!(name, "s_addk_i32" | "s_mulk_i32") {
                 let d = dst.as_ref().ok_or("a missing operand")?;
                 return l.operand(inst, d);
             }
@@ -6926,6 +6926,20 @@ impl<'a> Lower<'a> {
                     }
                     Ok(())
                 }
+                "s_cmov_b64" => {
+                    // As in fold.rs, each dword selects on the same, unchanged SCC.
+                    let cond = self.scc_in(inst)?;
+                    let d = dst_code.ok_or("a missing operand")?;
+                    for (h, out) in [(0, lo), (1, hi)] {
+                        let Some(out) = out else { continue };
+                        let old = inst.read(Reg::S(d + h)).ok_or("an unread operand")?;
+                        let old = self.i32_of(old)?;
+                        let new = half(self, 0, h)?;
+                        let r = self.s.m.select(c, cond, new, old);
+                        self.set(Some(out), Val::I32(r));
+                    }
+                    Ok(())
+                }
                 "s_cselect_b64" => {
                     let cond = self.scc_in(inst)?;
                     for (h, v) in [(0, lo), (1, hi)] {
@@ -6943,12 +6957,17 @@ impl<'a> Lower<'a> {
         let (r, scc_value): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
-            "s_cmovk_i32" => {
-                // RDNA 2 ISA §12.2: keep the destination when SCC is clear.
+            "s_cmov_b32" | "s_cmovk_i32" => {
                 let cond = self.scc_in(inst)?;
-                let old = src32(self, 0)?;
-                let imm = sext16(self);
-                (self.s.m.select(c, cond, imm, old), None)
+                let new = if name == "s_cmovk_i32" {
+                    sext16(self)
+                } else {
+                    src32(self, 0)?
+                };
+                let old = self.operand(inst, dst.as_ref().ok_or("a missing operand")?)?;
+                let r = self.s.m.select(c, cond, new, old);
+                self.set(lo, Val::I32(r));
+                return Ok(());
             }
             "s_quadmask_b32" => {
                 let pixels = src32(self, 0)?;
