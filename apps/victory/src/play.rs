@@ -158,11 +158,19 @@ const KEPT: &[&str] = &[
     "VICTORY_MENU_PAD",
     "VICTORY_NATIVE_MOUSE",
     "VICTORY_MOUSE_SENS",
+    "VICTORY_MOUSE_AS_STICK",
+    "VICTORY_MOUSE_FLOOR",
+    "VICTORY_MOUSE_CURVE",
+    "VICTORY_MOUSE_LEFT",
+    "VICTORY_MOUSE_RIGHT",
+    "VICTORY_MOUSE_MIDDLE",
     "VICTORY_MOUSE_INVERT_Y",
     "VICTORY_WHEEL_SENS",
     "VICTORY_WHEEL_SCROLL_INVERT",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
+    // (Read at the first allocation, before `prepare`.)
+    "VICTORY_MIMALLOC",
 ];
 
 /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.

@@ -200,9 +200,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let id = file_id(&kept, &file);
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), id };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -405,6 +406,8 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// The file by its path ([`file_id`]): what the decode cache knows it by.
+    id: u32,
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -416,6 +419,29 @@ fn source_path(request: &Request) -> &str {
     }
     // SAFETY: a file object we created; the title keeps it open.
     &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
+}
+
+/// A number per file opened, the same each time the same file is opened
+/// again: by its path (case ignored), its size and the time it was last
+/// written, all read when it is opened. A file object's address may be
+/// another file's once it is closed; a path may be a file the title wrote
+/// since (its local storage is a drive it writes), which its size or time
+/// tells apart. While open, nobody writes it (it is opened sharing reads
+/// only).
+fn file_id(path: &str, file: &std::fs::File) -> u32 {
+    static IDS: Mutex<Option<HashMap<(String, u64, u128), u32>>> = Mutex::new(None);
+    let (len, written) = file.metadata().map_or((u64::MAX, u128::MAX), |m| {
+        let written = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(u128::MAX, |d| d.as_nanos());
+        (m.len(), written)
+    });
+    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let ids = ids.get_or_insert_with(HashMap::new);
+    let next = ids.len() as u32 + 1;
+    *ids.entry((path.to_lowercase(), len, written)).or_insert(next)
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -2134,6 +2160,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let started = std::time::Instant::now();
+    // Decoded before (`VICTORY_DSTORAGE_CACHE`): its bytes, neither read nor
+    // decoded again.
+    let key = cache_key(request);
+    if let Some(bytes) = key.as_ref().and_then(cache_get) {
+        into_destination(request, size, |out| {
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        })
+        .map_err(|hr| fail(hr, "writing from the decode cache"))?;
+        note_decoded(request, started.elapsed(), size, true);
+        return Ok(());
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -2144,12 +2184,26 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let mut decoded: Option<Vec<u8>> = None;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        // What was produced, for the cache: the destination's first bytes
+        // (the rest, if the stream ended short, is left as it was, as it
+        // is when served from the cache).
+        if key.is_some() && n <= cache_budget() / 8 {
+            decoded = Some(out[..n].to_vec());
+        }
+        Ok(n)
     })?;
+    if let (Some(key), Some(bytes)) = (key, decoded) {
+        cache_put(key, bytes);
+    }
+    note_decoded(request, started.elapsed(), size, false);
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -2157,6 +2211,197 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Since the last line: requests inflated or unpacked, their bytes out, the
+/// microseconds they took (reading included, all workers); the same for those
+/// of them that a request with the same file, offset, size and options asked
+/// before in this session. Whether keeping what was decoded would spare the
+/// CPU's decoding (BCPack and zlib were some 0.5 core in heavy play, profile
+/// of 2026-11-28), or only decoding on the card would.
+struct Decoded {
+    seen: HashMap<(usize, u64, u32, u64), u32>,
+    since: Option<std::time::Instant>,
+    counts: [u64; 8],
+}
+static DECODED: Mutex<Option<Decoded>> = Mutex::new(None);
+/// Requests remembered at most, past which the memory starts over (some
+/// 40 MB).
+const DECODED_MOST: usize = 1 << 20;
+
+/// Counts a decoded request ([`Decoded`]) and logs the counts every 10 s.
+fn note_decoded(request: &Request, took: std::time::Duration, size: usize, cached: bool) {
+    // A request out of memory says nothing of what was read.
+    let from_file = request.options & MEMORY_SOURCE == 0;
+    let key = (request.source as usize, request.offset, request.source_size, request.options);
+    let us = took.as_micros() as u64;
+    let mut held = DECODED.lock().unwrap_or_else(|e| e.into_inner());
+    let d = held.get_or_insert_with(|| Decoded {
+        seen: HashMap::new(),
+        since: None,
+        counts: [0; 8],
+    });
+    let again = from_file && {
+        if d.seen.len() >= DECODED_MOST {
+            d.seen.clear();
+        }
+        let n = d.seen.entry(key).or_insert(0);
+        *n = n.saturating_add(1);
+        *n > 1
+    };
+    d.counts[0] += 1;
+    d.counts[1] += size as u64;
+    d.counts[2] += us;
+    if again {
+        d.counts[3] += 1;
+        d.counts[4] += size as u64;
+        d.counts[5] += us;
+    }
+    if cached {
+        d.counts[6] += 1;
+        d.counts[7] += size as u64;
+    }
+    let since = *d.since.get_or_insert_with(std::time::Instant::now);
+    let seconds = since.elapsed().as_secs_f64();
+    if seconds < 10.0 {
+        return;
+    }
+    let c = std::mem::take(&mut d.counts);
+    d.since = Some(std::time::Instant::now());
+    drop(held);
+    tracing::info!(
+        "dstorage: decoded per second over {:.0} s: {:.1} requests, {:.1} MB out, {:.1} ms decoding (all workers); \
+         of them asked before in this session (same file, offset, size, options): {:.1} requests, {:.1} MB, {:.1} ms; \
+         served from the decode cache (VICTORY_DSTORAGE_CACHE={} MB, {:.0} MB held): {:.1} requests, {:.1} MB",
+        seconds,
+        c[0] as f64 / seconds,
+        c[1] as f64 / seconds / 1e6,
+        c[2] as f64 / seconds / 1e3,
+        c[3] as f64 / seconds,
+        c[4] as f64 / seconds / 1e6,
+        c[5] as f64 / seconds / 1e3,
+        cache_budget() >> 20,
+        cache_held() as f64 / 1e6,
+        c[6] as f64 / seconds,
+        c[7] as f64 / seconds / 1e6,
+    );
+}
+
+/// `VICTORY_DSTORAGE_CACHE=<MB>` (off by default): what compressed requests
+/// decoded to is kept, up to that many MB of the PC's memory, and a request
+/// for the same bytes again is served from it, neither read nor decoded. The
+/// title asks again for what it was given before nearly every time (some
+/// 99 % of 600-1,000 requests a second in heavy play, all decoded anew: about
+/// one core, measured 2026-11-28). The least recently served goes first.
+fn cache_budget() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_DSTORAGE_CACHE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        if mb > 0 {
+            tracing::info!(mb, "dstorage: decoded requests kept for asking again (VICTORY_DSTORAGE_CACHE)");
+        }
+        mb << 20
+    })
+}
+
+/// What a cached request is known by: the file by its path, where and how
+/// much is read, how it is decoded and to how much.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey {
+    file: u32,
+    offset: u64,
+    source: u32,
+    intermediate: u32,
+    destination: u32,
+    options: u64,
+}
+
+/// The kept requests and, for letting the least recently served go, their
+/// uses in order: an entry of `uses` whose stamp is not its request's any
+/// more was used again later and is passed over.
+struct DecodeCache {
+    kept: HashMap<CacheKey, (std::sync::Arc<[u8]>, u64)>,
+    uses: VecDeque<(CacheKey, u64)>,
+    held: usize,
+    clock: u64,
+}
+
+static CACHE: Mutex<Option<DecodeCache>> = Mutex::new(None);
+
+/// The key of a request the cache may serve: decoded from a file (not out
+/// of memory, which may change), with the cache on.
+fn cache_key(request: &Request) -> Option<CacheKey> {
+    if cache_budget() == 0 || request.options & MEMORY_SOURCE != 0 || request.options & (ZLIB | BCPACK) == 0 {
+        return None;
+    }
+    // SAFETY: a file object we created (not a memory source); the title
+    // keeps it open while its requests run.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() }.state.id;
+    Some(CacheKey {
+        file,
+        offset: request.offset,
+        source: request.source_size,
+        intermediate: request.intermediate_size,
+        destination: request.destination_size,
+        options: request.options,
+    })
+}
+
+fn cache_held() -> usize {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.held)
+}
+
+/// The bytes `key` decoded to, if kept; counted as a use.
+fn cache_get(key: &CacheKey) -> Option<std::sync::Arc<[u8]>> {
+    let mut held = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = held.as_mut()?;
+    cache.clock += 1;
+    let stamp = cache.clock;
+    let (bytes, used) = cache.kept.get_mut(key)?;
+    *used = stamp;
+    let bytes = bytes.clone();
+    cache.uses.push_back((*key, stamp));
+    // Uses passed over pile up as requests are served again: dropped when
+    // they are most of the list.
+    if cache.uses.len() > 4 * cache.kept.len() + 1024 {
+        let DecodeCache { kept, uses, .. } = cache;
+        uses.retain(|(k, s)| kept.get(k).is_some_and(|(_, used)| used == s));
+    }
+    Some(bytes)
+}
+
+/// Keeps what `key` decoded to, letting the least recently served go past
+/// the budget. A request larger than an eighth of the budget is not kept.
+fn cache_put(key: CacheKey, bytes: Vec<u8>) {
+    let budget = cache_budget();
+    if bytes.is_empty() || bytes.len() > budget / 8 {
+        return;
+    }
+    let mut held = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = held.get_or_insert_with(|| DecodeCache {
+        kept: HashMap::new(),
+        uses: VecDeque::new(),
+        held: 0,
+        clock: 0,
+    });
+    cache.clock += 1;
+    let stamp = cache.clock;
+    let len = bytes.len();
+    if let Some((old, _)) = cache.kept.insert(key, (bytes.into(), stamp)) {
+        cache.held -= old.len();
+    }
+    cache.held += len;
+    cache.uses.push_back((key, stamp));
+    while cache.held > budget {
+        let Some((old, at)) = cache.uses.pop_front() else {
+            break;
+        };
+        if cache.kept.get(&old).is_some_and(|(_, used)| *used == at)
+            && let Some((bytes, _)) = cache.kept.remove(&old)
+        {
+            cache.held -= bytes.len();
+        }
+    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

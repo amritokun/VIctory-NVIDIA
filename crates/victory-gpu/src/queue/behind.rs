@@ -292,6 +292,8 @@ impl<W: Work> Lane<W> {
     fn serve(&self) -> ! {
         let mut blocked = Reason::Unknown;
         loop {
+            // (`VICTORY_CCX_HUDDLE`: where it runs, as the switch says now.)
+            crate::cores::huddle_keep(true);
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {

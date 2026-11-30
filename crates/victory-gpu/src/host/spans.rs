@@ -168,7 +168,7 @@ impl Host {
                 _back: back,
                 data: data as usize,
                 lists,
-                ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
+                ticks_per_ms: self.queue().GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 last_fence: [0; SPANS],
                 sums: Sums::default(),
@@ -184,6 +184,7 @@ static STAMPED: Mutex<(u64, u64, u64, Vec<usize>)> = Mutex::new((0, 0, 0, Vec::n
 
 /// The title's GPU timestamp at `at` was given the value `now` (ticks of 10
 /// ns).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn stamped(at: usize, now: u64) {
     if !on() {
         return;
@@ -200,6 +201,7 @@ pub(crate) fn stamped(at: usize, now: u64) {
 
 /// The viewports' sizes seen (each said once): whether the title draws its
 /// scene at sizes of its choice.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn viewport(width: u32, height: u32) {
     if !on() || width < 1024 || height < 576 {
         return;
@@ -251,6 +253,40 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{SlotRead, Sums, reserve_slot};
+
+    /// The whole way on the card, on the path the title's lists take: past
+    /// [`super::SPANS`] submissions, slots are read, and the card's stamps
+    /// count. In a process of its own, with the sending thread or without:
+    /// `VICTORY_CARD_SPANS=1 VICTORY_RELAY=2 VICTORY_CARD_STEPS=2
+    /// cargo test --release -p victory-gpu --lib
+    /// stamps_come_back_from_the_card -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "wants VICTORY_CARD_SPANS=1 and a process of its own"]
+    fn stamps_come_back_from_the_card() {
+        assert!(super::on(), "set VICTORY_CARD_SPANS=1");
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let mut lists = Vec::new();
+        for _ in 0..super::SPANS + 100 {
+            let list = host.new_list().unwrap();
+            list.close();
+            host.execute_own(&list);
+            crate::host::settle_now(crate::host::WHY_SYNC);
+            lists.push(list);
+        }
+        let made = super::SPANS_MADE.lock().unwrap();
+        let spans = made.as_ref().and_then(Option::as_ref).expect("the stamps' lists were made");
+        let sums = spans.sums;
+        println!(
+            "the card's stamps: {} submissions counted, {:.3} ms inside their brackets, {} samples skipped",
+            sums.count,
+            sums.busy as f64 / spans.ticks_per_ms,
+            sums.skipped
+        );
+        assert!(sums.count >= 50, "only {} submissions were counted", sums.count);
+        assert!(sums.busy > 0);
+    }
 
     #[test]
     fn unused_timestamp_slot_is_reserved_without_reading_a_result() {

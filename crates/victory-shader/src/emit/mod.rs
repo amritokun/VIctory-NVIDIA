@@ -567,6 +567,52 @@ pub struct UserData {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
+thread_local! {
+    /// The form this thread's last translation gave a console wave64 compute
+    /// program on a 32-lane host ([`take_form`]); empty for any other program.
+    static FORM: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// The form the last translation on this thread gave a wave64 compute
+/// program ("" if none, or if it came from the cache), and forgets it: for
+/// the log line of each translation, to find which forms the dominant
+/// passes took (point 7 of 2026-11-30).
+pub fn take_form() -> &'static str {
+    FORM.replace("")
+}
+
+fn set_form(form: &'static str) {
+    FORM.set(form);
+}
+
+thread_local! {
+    /// The host's name of the program this thread translates ([`translating`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The host names the program it is about to translate (the first sixteen
+/// hex digits of the BLAKE3 of its container, as its log lines name it), for
+/// `VICTORY_WAVE_FOLDED_SKIP_HASH` ([`fold_named`]).
+pub fn translating(hash: &str) {
+    PROGRAM.with_borrow_mut(|p| {
+        p.clear();
+        p.push_str(hash);
+    });
+}
+
+/// A fixed name for a retry's form, from what `VICTORY_WAVE_WHY` says of it.
+fn form_label(what: &str) -> &'static str {
+    const KNOWN: [&str; 6] = [
+        "without skips",
+        "wave-wide branches, halves",
+        "wave-wide branches",
+        "local waves (idiom",
+        "local waves (APPROXIMATE",
+        "folded",
+    ];
+    KNOWN.iter().find(|k| what.starts_with(**k)).copied().unwrap_or("other retry")
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (the key its pair meetings note a run-out by, SLOT_PAIR_MISSES; and whether
     // VICTORY_WAVE_PAIR_NOT keeps the program out of the pair form)
@@ -651,6 +697,7 @@ pub fn emit(
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
             eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
         }
+        set_form("known write-only LDS kernel");
         return Ok(shader);
     }
     first
@@ -785,6 +832,9 @@ fn emit_strict(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    if native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+        set_form(if stuck { "retried" } else { "exact" });
+    }
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         if why {
@@ -792,6 +842,9 @@ fn emit_strict(
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
         }
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+            if matches!(r, Ok((_, wave)) if *wave != Some(64)) {
+                set_form(form_label(what));
+            }
             if why {
                 match r {
                     Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
@@ -809,6 +862,7 @@ fn emit_strict(
                     if why {
                         eprintln!("WAVE64-RETRY folded: wave Some(32)");
                     }
+                    set_form("folded");
                     return Ok(shader);
                 }
                 Err(e) => {
@@ -970,6 +1024,7 @@ fn emit_strict(
                         }
                     }
                     if let Ok(shader) = r {
+                        set_form("folded (before wave-wide)");
                         return Ok(shader);
                     }
                 }
@@ -1102,6 +1157,7 @@ fn emit_strict(
                 }
             }
             if let Ok(shader) = r {
+                set_form("folded (last resort)");
                 return Ok(shader);
             }
         }
@@ -1423,6 +1479,15 @@ fn fold_named(c: &Container) -> bool {
             c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
         })
     };
+    // `VICTORY_WAVE_FOLDED_SKIP_HASH=<hash>,...`: none of the programs the host
+    // names so (point 7 of 2026-11-30: the dominant pass 2561af9577c47289 and
+    // c06aa62112ffba4c were folded; this tries them in their next form).
+    static SKIP_HASH: Texts = std::sync::OnceLock::new();
+    if let Some(hashes) = SKIP_HASH.get_or_init(|| texts("VICTORY_WAVE_FOLDED_SKIP_HASH"))
+        && PROGRAM.with_borrow(|p| hashes.iter().any(|h| h == p))
+    {
+        return false;
+    }
     let only = ONLY.get_or_init(|| texts("VICTORY_WAVE_FOLDED_ONLY"));
     let skip = SKIP.get_or_init(|| texts("VICTORY_WAVE_FOLDED_SKIP"));
     only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)

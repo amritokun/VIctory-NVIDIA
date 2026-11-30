@@ -109,6 +109,21 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// The program's name as the title's container spells it (`CS_RayMiss_...`,
+/// `PS_...`), the first one found: for the log line of a translation, so
+/// that a pipeline named by its hash in the card's times can be told apart.
+fn program_name(container: &[u8]) -> Option<&str> {
+    let starts = |w: &[u8]| matches!(w, [b'C' | b'V' | b'P' | b'M' | b'A' | b'G' | b'H' | b'D', b'S', b'_', ..]);
+    (0..container.len().saturating_sub(6)).find_map(|i| {
+        let w = &container[i..];
+        if !starts(w) || (i > 0 && (container[i - 1].is_ascii_alphanumeric() || container[i - 1] == b'_')) {
+            return None;
+        }
+        let len = w.iter().take(96).take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+        (len >= 6).then(|| std::str::from_utf8(&w[..len]).ok()).flatten()
+    })
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -171,7 +186,11 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
+                let _ = victory_shader::emit::take_form();
+                victory_shader::emit::translating(&self.hash);
                 let done = translate(&self.container, self.masked);
+                // ("" when it came from the cache, or is no wave64 compute program.)
+                let form = victory_shader::emit::take_form();
                 let ms = began.elapsed().as_millis() as u64;
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -197,9 +216,11 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        name = program_name(&self.container).unwrap_or("?"),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         ms,
+                        wave64 = if form.is_empty() { "-" } else { form },
                         "shader translated"
                     ),
                     Err(e) => {

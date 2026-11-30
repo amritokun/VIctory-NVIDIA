@@ -10,7 +10,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::Layout;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -185,7 +185,7 @@ pub extern "system" fn XApuConnect(
         return E_INVALIDARG;
     };
     // SAFETY: non-zero size.
-    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+    let memory = unsafe { System.alloc_zeroed(layout) };
     if memory.is_null() {
         return E_OUTOFMEMORY;
     }
@@ -194,7 +194,7 @@ pub extern "system" fn XApuConnect(
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
             // SAFETY: allocated above with `layout`.
-            unsafe { std::alloc::dealloc(memory, layout) };
+            unsafe { System.dealloc(memory, layout) };
             return E_OUTOFMEMORY;
         }
         event
@@ -246,7 +246,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
         unsafe { CloseHandle(connection.event) };
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
-    unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
+    unsafe { System.dealloc(connection.memory, connection.layout) };
     S_OK
 }
 

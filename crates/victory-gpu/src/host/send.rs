@@ -276,8 +276,8 @@ pub(super) struct Own {
 /// read (`VICTORY_SEND_BESIDE=1`; off by default: copied before the list is
 /// recorded).
 fn beside() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
+    // (On and off while the title runs when `VICTORY_AB` names it.)
+    crate::asked_for!("VICTORY_SEND_BESIDE")
 }
 
 /// Runs whose pairs are one piece of work.

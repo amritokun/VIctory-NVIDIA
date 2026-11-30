@@ -476,6 +476,39 @@ struct LookConfig {
     sens: f32,
     floor: f32,
     invert_y: bool,
+    /// Of [`MouseStick`]: the push goes as the speed to the power `1 / curve`.
+    curve: f32,
+    /// Of [`MouseStick`]: what the left, right and middle buttons are.
+    buttons: [MouseButtonAs; 3],
+}
+
+/// What a mouse button is on the pad ([`MouseStick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseButtonAs {
+    Nothing,
+    LeftTrigger,
+    RightTrigger,
+    Button(u32),
+}
+
+/// By the pad's names (`VICTORY_MOUSE_LEFT`, `_RIGHT`, `_MIDDLE`); `unset`
+/// for none given or one not known.
+fn mouse_button_as(name: Option<&str>, unset: MouseButtonAs) -> MouseButtonAs {
+    use MouseButtonAs::{Button, LeftTrigger, Nothing, RightTrigger};
+    match name.map(|n| n.trim().to_ascii_uppercase()).as_deref() {
+        Some("RT") => RightTrigger,
+        Some("LT") => LeftTrigger,
+        Some("RB") => Button(RIGHT_SHOULDER),
+        Some("LB") => Button(LEFT_SHOULDER),
+        Some("RS") => Button(RIGHT_STICK),
+        Some("LS") => Button(LEFT_STICK),
+        Some("A") => Button(A),
+        Some("B") => Button(B),
+        Some("X") => Button(X),
+        Some("Y") => Button(Y),
+        Some("NONE") => Nothing,
+        _ => unset,
+    }
 }
 
 static LOOK: LazyLock<LookConfig> = LazyLock::new(|| {
@@ -487,8 +520,161 @@ static LOOK: LazyLock<LookConfig> = LazyLock::new(|| {
         sens: num("VICTORY_MOUSE_SENS", 0.06).max(0.0),
         floor: num("VICTORY_MOUSE_FLOOR", 0.25).clamp(0.0, 0.95),
         invert_y: std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"),
+        curve: num("VICTORY_MOUSE_CURVE", 1.0).clamp(0.25, 4.0),
+        buttons: {
+            use MouseButtonAs::{Button, LeftTrigger, RightTrigger};
+            let named = |name: &str, unset| mouse_button_as(std::env::var(name).ok().as_deref(), unset);
+            [
+                named("VICTORY_MOUSE_LEFT", RightTrigger),
+                named("VICTORY_MOUSE_RIGHT", LeftTrigger),
+                named("VICTORY_MOUSE_MIDDLE", Button(RIGHT_STICK)),
+            ]
+        },
     }
 });
+
+/// `VICTORY_MOUSE_AS_STICK=1`: the mouse is the pad's right stick
+/// ([`MouseStick`]), beside any pad and the keyboard: its raw motion, which
+/// no screen edge stops. The title is shown no mouse and gets no mouse
+/// message. Not with MOUSE AND KEYBOARD (`VICTORY_MNK=1`), which has a mouse
+/// of its own.
+pub(crate) fn mouse_as_stick() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_MOUSE_AS_STICK").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_MNK").is_none_or(|v| v != "1");
+        if on {
+            tracing::info!(
+                left = ?LOOK.buttons[0],
+                right = ?LOOK.buttons[1],
+                middle = ?LOOK.buttons[2],
+                sensitivity = LOOK.sens,
+                floor = LOOK.floor,
+                curve = LOOK.curve,
+                "the mouse is the pad's right stick (VICTORY_MOUSE_AS_STICK)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// What `[` and `]` have made of `VICTORY_MOUSE_SENS` in this run (an `f32`'s
+/// bits; 0 until pressed), for [`MouseStick`].
+static STICK_SENS_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn stick_sens_scale() -> f32 {
+    match STICK_SENS_SCALE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// `[` or `]` with the mouse as the stick: faster or slower at once.
+pub(crate) fn adjust_stick_sensitivity(factor: f32) {
+    let scale = (stick_sens_scale() * factor).clamp(0.1, 10.0);
+    STICK_SENS_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        sensitivity = format_args!("{:.4}", LOOK.sens * scale),
+        "the mouse as the right stick: sensitivity now (VICTORY_MOUSE_SENS keeps it)"
+    );
+}
+
+/// How far back [`MouseStick`] keeps the mouse's motion, microseconds.
+const STICK_HISTORY_US: u64 = 250_000;
+
+/// The mouse as the right stick, alike at any frame rate: the stick shows the
+/// mouse's mean speed over as long as a frame of the title takes, so what the
+/// title reads once a frame holds the motion since the frame before, at 12
+/// frames a second as at 60. (A stick turns the camera at a rate: the mean
+/// speed over a frame, held for a frame, turns it by what the hand moved.)
+struct MouseStick {
+    /// The mouse's position at the sample before.
+    last: Option<(i64, i64)>,
+    /// When each sample was taken (microseconds) and its motion since the one
+    /// before, oldest first.
+    samples: std::collections::VecDeque<(u64, i64, i64)>,
+    /// The title's frame number at its last change, and when that was seen.
+    frame: Option<(u64, u64)>,
+    /// How long a frame of the title takes, microseconds, eased.
+    frame_us: u64,
+}
+
+impl Default for MouseStick {
+    fn default() -> Self {
+        Self { last: None, samples: Default::default(), frame: None, frame_us: 33_000 }
+    }
+}
+
+impl MouseStick {
+    /// Takes the title's frame number at `now_us`.
+    fn frames(&mut self, number: u64, now_us: u64) {
+        match self.frame {
+            Some((before, _)) if before == number => return,
+            Some((before, at)) if number > before => {
+                let each = now_us.saturating_sub(at) / (number - before);
+                // (A pause, loading, is not a frame.)
+                if each <= STICK_HISTORY_US {
+                    self.frame_us = (3 * self.frame_us + each) / 4;
+                }
+            }
+            _ => {}
+        }
+        self.frame = Some((number, now_us));
+    }
+
+    fn pad(&mut self, mouse: Option<MouseState>, now_us: u64, frame: u64, scale: f32, config: &LookConfig) -> PadState {
+        self.frames(frame, now_us);
+        let Some(m) = mouse.filter(|_| config.on) else {
+            self.last = None;
+            self.samples.clear();
+            return PadState::default();
+        };
+        let (dx, dy) = self.last.map_or((0, 0), |(x, y)| (m.position_x - x, m.position_y - y));
+        self.last = Some((m.position_x, m.position_y));
+        self.samples.push_back((now_us, dx, dy));
+        while self.samples.front().is_some_and(|s| s.0 + STICK_HISTORY_US < now_us) {
+            self.samples.pop_front();
+        }
+        let window = self.frame_us.clamp(16_000, 120_000);
+        let (mut x, mut y, mut since) = (0i64, 0i64, None);
+        for &(at, dx, dy) in self.samples.iter().rev() {
+            if at + window <= now_us {
+                since = Some(at);
+                break;
+            }
+            x += dx;
+            y += dy;
+        }
+        // The samples summed cover the time since the newest one left out.
+        let covered = since.map_or(window, |at| now_us - at).max(8_000);
+        // `sens` is the push per count of the mouse in 8 ms.
+        let per_count = config.sens * scale * 8_000.0 / covered as f32;
+        let up = if config.invert_y { 1.0 } else { -1.0 };
+        let (x, y) = (x as f32 * per_count, y as f32 * per_count * up);
+        let length = x.hypot(y);
+        let (right_x, right_y) = if length < 0.01 {
+            (0.0, 0.0)
+        } else {
+            // Past the title's dead zone as soon as the mouse moves; the
+            // direction kept.
+            let push = config.floor + (1.0 - config.floor) * length.min(1.0).powf(config.curve.recip());
+            (x / length * push, y / length * push)
+        };
+        let mut pad = PadState { right_x, right_y, ..Default::default() };
+        for (i, is) in config.buttons.iter().enumerate() {
+            if m.buttons & (1 << i) == 0 {
+                continue;
+            }
+            match *is {
+                MouseButtonAs::Nothing => {}
+                MouseButtonAs::LeftTrigger => pad.left_trigger = 1.0,
+                MouseButtonAs::RightTrigger => pad.right_trigger = 1.0,
+                MouseButtonAs::Button(bit) => pad.buttons |= bit,
+            }
+        }
+        pad
+    }
+}
 
 #[derive(Default)]
 struct MouseLook {
@@ -794,6 +980,9 @@ struct State {
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
     look: MouseLook,
+    /// The mouse as the right stick ([`mouse_as_stick`]), and whether it is.
+    stick: MouseStick,
+    stick_mouse: bool,
     /// Host pads that have shown input. Some wireless receivers answer for a
     /// pad that is switched off with a success and an all-zero state: that is
     /// not a device the title can use, and counting it as one would take the
@@ -847,6 +1036,8 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 look: MouseLook::default(),
+                stick: MouseStick::default(),
+                stick_mouse: !cfg!(test) && mouse_as_stick(),
                 shown_input: [false; PADS],
             }),
             returned: Condvar::new(),
@@ -945,9 +1136,15 @@ impl State {
         // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
         // shows its controller prompts (a keyboard with no keys down still turned them to keys).
         let pads_only = pads_only();
-        let mouse = mouse.filter(|_| !pads_only);
-        let look = self.look.pad(mouse, &LOOK);
-        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        // (The mouse as the right stick is part of the pad: kept in GAMEPAD
+        // too, and never shown as a mouse.)
+        let mouse = mouse.filter(|_| self.stick_mouse || !pads_only);
+        let look = if self.stick_mouse {
+            self.stick.pad(mouse, now, victory_gpu::frames_begun(), stick_sens_scale(), &LOOK)
+        } else {
+            self.look.pad(mouse, &LOOK)
+        };
+        self.update(devices, MOUSE, mouse.filter(|_| !self.stick_mouse).map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
         if one_pad {
@@ -2247,7 +2444,7 @@ fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_enabled() || hwnd.is_null() {
+    if !(native_mouse_enabled() || mouse_as_stick()) || hwnd.is_null() {
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
@@ -2421,6 +2618,14 @@ pub fn on_lbutton_up() {
 
 #[cfg(windows)]
 pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
+    if mouse_captured() {
+        read_raw_motion(hwnd, lparam);
+    }
+}
+
+/// The motion a `WM_INPUT` message tells, added to [`RAW_DX`] and [`RAW_DY`].
+#[cfg(windows)]
+pub(crate) fn read_raw_motion(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::Input::{
@@ -2428,9 +2633,6 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
         RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, SetCursorPos};
-    if !mouse_captured() {
-        return;
-    }
     let mut buf = [0u64; 8];
     let mut size = size_of_val(&buf) as u32;
     let handle = lparam as HRAWINPUT;
@@ -2703,7 +2905,18 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
+            let delta = if super::mouse_as_stick() {
+                // The raw motion since the sample before, while the mouse is
+                // the window's; let go of otherwise.
+                let take = |raw: &std::sync::atomic::AtomicI32| i64::from(raw.swap(0, Ordering::AcqRel));
+                let moved = (take(&super::RAW_DX), take(&super::RAW_DY));
+                if !crate::modules::lifecycle::capture_active() {
+                    return None;
+                }
+                moved
+            } else {
+                crate::modules::lifecycle::captured_mouse_delta()?
+            };
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {
                 0
@@ -3497,9 +3710,95 @@ mod tests {
         }
     }
 
+    fn stick_config() -> LookConfig {
+        use MouseButtonAs::{Button, LeftTrigger, RightTrigger};
+        LookConfig {
+            on: true,
+            sens: 0.05,
+            floor: 0.25,
+            invert_y: false,
+            curve: 1.0,
+            buttons: [RightTrigger, LeftTrigger, Button(RIGHT_STICK)],
+        }
+    }
+
+    fn mouse_at(x: i64, y: i64, buttons: u32) -> Option<MouseState> {
+        Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() })
+    }
+
+    /// A steady hand gives the same push whether the title draws a frame in
+    /// 17 ms or in 80.
+    #[test]
+    fn the_mouse_stick_is_the_same_at_any_frame_rate() {
+        let config = stick_config();
+        let push = |frame_us: u64| {
+            let mut stick = MouseStick { frame_us, ..Default::default() };
+            let mut last = PadState::default();
+            for i in 0..40u64 {
+                last = stick.pad(mouse_at(10 * i as i64, 0, 0), 1_000_000 + 8_000 * i, 0, 1.0, &config);
+            }
+            last.right_x
+        };
+        // 10 counts in 8 ms at 0.05 a count: 0.5, past the floor of 0.25.
+        for frame_us in [17_000, 33_000, 80_000] {
+            assert!((push(frame_us) - 0.625).abs() < 0.04, "{frame_us}: {}", push(frame_us));
+        }
+    }
+
+    /// A flick shorter than a frame is still there when the title reads at the
+    /// frame's end, spread over the frame.
+    #[test]
+    fn a_flick_between_two_frames_is_not_lost() {
+        let config = stick_config();
+        let mut stick = MouseStick { frame_us: 80_000, ..Default::default() };
+        let mut x = 0;
+        let mut seen = Vec::new();
+        for i in 0..40u64 {
+            if i == 20 {
+                x = 100;
+            }
+            seen.push(stick.pad(mouse_at(x, 0, 0), 1_000_000 + 8_000 * i, 0, 1.0, &config).right_x);
+        }
+        // 100 counts over 80 ms at 0.05 a count in 8 ms: 0.5.
+        assert!((20..30).all(|i| (seen[i] - 0.625).abs() < 0.04), "{seen:?}");
+        assert!(seen[..20].iter().chain(&seen[31..]).all(|&v| v == 0.0), "{seen:?}");
+    }
+
+    #[test]
+    fn the_mouse_stick_keeps_the_direction_and_has_its_buttons() {
+        let config = stick_config();
+        let mut stick = MouseStick::default();
+        assert_eq!(stick.pad(mouse_at(0, 0, 0), 1_000_000, 0, 1.0, &config), PadState::default());
+        // Far up and to the right: full push, in that direction.
+        let p = stick.pad(mouse_at(3000, -3000, 0), 1_008_000, 0, 1.0, &config);
+        assert!((p.right_x.hypot(p.right_y) - 1.0).abs() < 0.001 && (p.right_x - p.right_y).abs() < 0.001 && p.right_x > 0.0, "{p:?}");
+        // Left: right trigger. Right: left trigger. Middle: the stick's click.
+        let one = |b| MouseStick::default().pad(mouse_at(0, 0, b), 1, 0, 1.0, &config);
+        assert_eq!((one(1).right_trigger, one(1).left_trigger, one(1).buttons), (1.0, 0.0, 0));
+        assert_eq!((one(2).right_trigger, one(2).left_trigger), (0.0, 1.0));
+        assert_eq!(one(4).buttons, RIGHT_STICK);
+        // No mouse (window not in front): nothing, and no jump when it comes back.
+        assert_eq!(stick.pad(None, 1_016_000, 0, 1.0, &config), PadState::default());
+        assert_eq!(stick.pad(mouse_at(9000, 9000, 0), 1_024_000, 0, 1.0, &config), PadState::default());
+        assert_eq!(mouse_button_as(Some(" rb "), MouseButtonAs::Nothing), MouseButtonAs::Button(RIGHT_SHOULDER));
+        assert_eq!(mouse_button_as(Some("rl"), MouseButtonAs::LeftTrigger), MouseButtonAs::LeftTrigger);
+    }
+
+    #[test]
+    fn the_mouse_stick_follows_the_titles_frame_time() {
+        let mut stick = MouseStick::default();
+        for i in 0..40u64 {
+            stick.frames(i, 80_000 * i);
+        }
+        assert!((79_000..=80_000).contains(&stick.frame_us), "{}", stick.frame_us);
+        // A pause is not a frame.
+        stick.frames(40, 80_000 * 40 + 5_000_000);
+        assert!((79_000..=80_000).contains(&stick.frame_us), "{}", stick.frame_us);
+    }
+
     #[test]
     fn mouse_motion_turns_the_right_stick() {
-        let config = LookConfig { on: true, sens: 0.1, floor: 0.25, invert_y: false };
+        let config = LookConfig { on: true, sens: 0.1, floor: 0.25, invert_y: false, curve: 1.0, buttons: [MouseButtonAs::Nothing; 3] };
         let mut look = MouseLook::default();
         let at = |x, y, buttons| Some(MouseState { position_x: x, position_y: y, buttons, ..Default::default() });
         // The first sample only sets the reference.

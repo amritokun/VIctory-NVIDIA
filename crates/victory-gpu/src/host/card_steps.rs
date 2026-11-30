@@ -813,6 +813,15 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Whether a Shadow can supply bytes to the list that runs after the
+/// flights. Ordinary host copies can. Generic in-place memory cannot: its
+/// original contract does not declare writes under late submission. A live
+/// renderer-port placement can, because its buffer is the declared memory
+/// itself and the list is queued after every flight that may write it.
+fn can_hold_after_flights(in_place: bool, ported: bool, port_valid: bool) -> bool {
+    !in_place || ported && port_valid
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
@@ -830,7 +839,10 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if !can_hold_after_flights(shadow.in_place(), shadow.ported(), shadow.port_valid())
+        || (from as u64) < start
+        || to as u64 > start + len
+    {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
@@ -839,10 +851,14 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
+    // Made at their size at once (tens of thousands of steps a submission:
+    // grown by doubling they were some 0.7 ms a frame of the submitting
+    // thread, profile of 2026-11-28). The count is only a size asked for.
+    let count: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(count);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(count);
     // Fills that take a copy's bytes are not stopped by flights.
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
@@ -2405,6 +2421,14 @@ mod tests {
         assert!(!elsewhere(&does, 7, 100, 200));
         assert!(elsewhere(&does, 8, 199, 300));
         assert!(!elsewhere(&does, 8, 200, 300));
+    }
+
+    #[test]
+    fn only_a_live_renderer_port_may_stand_in_for_a_host_copy() {
+        assert!(can_hold_after_flights(false, false, true));
+        assert!(!can_hold_after_flights(true, false, true));
+        assert!(can_hold_after_flights(true, true, true));
+        assert!(!can_hold_after_flights(true, true, false));
     }
 
     /// A value written behind a flight, or a read-back, is in no host copy

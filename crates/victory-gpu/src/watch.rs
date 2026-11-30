@@ -1094,7 +1094,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// asked there.
 pub(crate) fn first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+    // (On and off while the title runs when `VICTORY_AB` names it.)
+    *ON.get_or_init(once) && crate::asked_for!("VICTORY_ASK_FIRST")
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
@@ -1798,7 +1799,140 @@ impl Bits {
 /// So too for the blocks of placeholders that were copied as zeros
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
-static PUBLISHED: Bits = Bits::new();
+static PUBLISHED: Noted = Noted(Bits::new(), false);
+
+/// [`Bits`] whose changes that may let title memory differ from what a copy
+/// took are noted in [`REOPENED`]: [`PUBLISHED`]'s clears (a block that can
+/// be written again, or was remapped) and [`BESIDE`]'s sets (bytes put in
+/// through another view). The bit changes first, then the note.
+struct Noted(Bits, bool);
+
+impl Noted {
+    fn set(&self, block: usize) {
+        self.0.set(block);
+        if self.1 {
+            reopened(block);
+        }
+    }
+    fn clear(&self, block: usize) {
+        self.0.clear(block);
+        if !self.1 {
+            reopened(block);
+        }
+    }
+    fn all(&self, first: usize, last: usize) -> bool {
+        self.0.all(first, last)
+    }
+    fn any(&self, first: usize, last: usize) -> bool {
+        self.0.any(first, last)
+    }
+    fn clear_all(&self, first: usize, last: usize) {
+        self.0.clear_all(first, last)
+    }
+    fn take(&self, block: usize) -> bool {
+        self.0.take(block)
+    }
+    fn word(&self, word: usize) -> u64 {
+        self.0.word(word)
+    }
+}
+
+/// Blocks reopened ([`Noted`]), the last [`REOPENED_LEN`] of them, by their
+/// number in [`REOPENED_SEQ`]: each slot holds `(number << 31) | block`.
+/// A list found up to date when it closed, all its ranges in published
+/// blocks, is up to date at its submission if none of its blocks is in here
+/// since ([`reopened_since`]; `crate::host::HostList::certify`).
+const REOPENED_LEN: usize = 1 << 16;
+static REOPENED: [std::sync::atomic::AtomicU64; REOPENED_LEN] = [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; REOPENED_LEN];
+static REOPENED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const BLOCK_BITS: u32 = 31;
+
+fn reopened(block: usize) {
+    use std::sync::atomic::Ordering::{Release, SeqCst};
+    let n = REOPENED_SEQ.fetch_add(1, SeqCst);
+    REOPENED[n as usize % REOPENED_LEN].store((n << BLOCK_BITS) | (block as u64 & ((1 << BLOCK_BITS) - 1)), Release);
+}
+
+/// The number the next reopened block will get: taken before a look that
+/// finds ranges published, every block reopened after the look has one at
+/// least as high.
+pub(crate) fn reopened_seq() -> u64 {
+    let n = REOPENED_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    n
+}
+
+/// The blocks reopened from number `since` on, as `(block, number)` sorted by
+/// block; `None` if some are no longer known (past [`REOPENED_LEN`]) or not
+/// written down yet.
+pub(crate) fn reopened_since(since: u64) -> Option<Vec<(usize, u64)>> {
+    use std::sync::atomic::Ordering::Acquire;
+    let now = REOPENED_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+    if now.saturating_sub(since) > REOPENED_LEN as u64 / 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((now - since.min(now)) as usize);
+    for n in since..now {
+        let v = REOPENED[n as usize % REOPENED_LEN].load(Acquire);
+        if v >> BLOCK_BITS != n & (u64::MAX >> BLOCK_BITS) {
+            return None;
+        }
+        out.push(((v & ((1 << BLOCK_BITS) - 1)) as usize, n));
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Whether all of `[start, end)` lies in published blocks (no write can have
+/// come there since the journal last heard of them): for
+/// `crate::host::HostList::certify`.
+pub(crate) fn published_now(start: usize, end: usize) -> bool {
+    published(start, end)
+}
+
+/// The guards' `clean` and `held` sets, mirrored bit for bit (`Blocks::mirrored`),
+/// for the looks that take no lock ([`guards_lockfree`]).
+static CLEAN_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
+/// Whether the two looks at the guards that need no change of them take no
+/// lock (`VICTORY_GUARDS_LOCKFREE=1`; off by default: under the guards' lock,
+/// as before): [`guard`] of a range whose blocks are all clean (nothing
+/// written, mapped or new since it was last taken), and [`publish`].
+///
+/// In a trace of the port (2026-11-29, a heavy scene) the submitting thread
+/// waited 85 ms a second for the guards' lock, and each of the eight threads
+/// that share the refreshes 81 ms a second, against about 95 ms of their own
+/// work: the refreshes spread over threads went one after the other behind
+/// that lock, held through the protections' system calls.
+///
+/// Why it holds. A look at clean blocks answers as one under the lock would:
+/// what a fault opens after the look is written after it either way (the
+/// lock is let go before the caller copies), and a fault that took no lock is
+/// seen by [`unsettled`] as before. [`publish`] sets the bit, then looks at
+/// the mirror again: whoever takes a block out of `clean` or `held` clears
+/// the mirror first and [`PUBLISHED`] after, so either the second look sees
+/// it gone and clears the bit, or the taker's clear comes after the set.
+pub(crate) fn guards_lockfree() -> bool {
+    // (`VICTORY_AB` naming it: on and off while the title runs.)
+    static ON: std::sync::OnceLock<(bool, Option<u32>)> = std::sync::OnceLock::new();
+    let &(on, _bit) = ON.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        let bit = crate::ab::bit("VICTORY_GUARDS_LOCKFREE");
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        let bit: Option<u32> = None;
+        (std::env::var_os("VICTORY_GUARDS_LOCKFREE").is_some_and(|v| v == "1"), bit)
+    });
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(bit) = _bit {
+        return crate::ab::on(bit);
+    }
+    on
+}
+
+/// Since the start, with [`guards_lockfree`]: ranges found all clean without
+/// the lock, and blocks published without it.
+pub(crate) static LOCKFREE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -1824,7 +1958,7 @@ static PROTECTED: Bits = Bits::new();
 /// guards' notes of them still say. A change of what the address shows
 /// ([`title_memory_remapped`], [`title_memory_unmapping`]) forgets the bit:
 /// the block is told as written then anyway.
-static BESIDE: Bits = Bits::new();
+static BESIDE: Noted = Noted(Bits::new(), true);
 
 /// The blocks a write fault is opening, or has opened, without the guards'
 /// lock ([`open_unlocked`]), until the next holder of the lock has brought
@@ -2251,6 +2385,24 @@ pub(crate) fn opened_for_writing(at: usize) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    if guards_lockfree() {
+        let kept = |page: usize| CLEAN_BITS.any(page, page + 1) || HELD_BITS.any(page, page + 1);
+        for &page in pages {
+            // (Settled faults first, as in `guard`.)
+            if !unsettled(page, page + 1) && kept(page) {
+                PUBLISHED.set(page);
+                // Taken out of the sets meanwhile (the taker clears the
+                // mirror before `PUBLISHED`), put in beside the guard, or
+                // opened by a fault since.
+                if unsettled(page, page + 1) || !kept(page) || BESIDE.any(page, page + 1) {
+                    PUBLISHED.clear(page);
+                } else {
+                    LOCKFREE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        return;
+    }
     let g = guards();
     for &page in pages {
         if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
@@ -2493,7 +2645,9 @@ fn guards_timed() -> std::sync::MutexGuard<'static, Guards> {
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
 /// block there is.
-struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>);
+/// With a lock-free mirror of its bits, kept by `insert` and `remove` under
+/// the guards' lock ([`guards_lockfree`]).
+struct Blocks(BTreeMap<usize, Box<[u64; Blocks::WORDS]>>, Option<&'static Bits>);
 
 impl Blocks {
     /// The words of 4 GiB.
@@ -2501,7 +2655,13 @@ impl Blocks {
     const IN_PIECE: usize = Blocks::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(BTreeMap::new())
+        Blocks(BTreeMap::new(), None)
+    }
+
+    /// A set whose bits `bits` mirrors: set after a block goes in, cleared
+    /// as it goes out (before whoever takes it out clears [`PUBLISHED`]).
+    const fn mirrored(bits: &'static Bits) -> Blocks {
+        Blocks(BTreeMap::new(), Some(bits))
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -2518,7 +2678,11 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word |= 1 << (block % 64);
-        was != *word
+        let new = was != *word;
+        if new && let Some(bits) = self.1 {
+            bits.set(block);
+        }
+        new
     }
 
     /// Whether it was there.
@@ -2529,7 +2693,11 @@ impl Blocks {
         let word = &mut piece[block % Blocks::IN_PIECE / 64];
         let was = *word;
         *word &= !(1 << (block % 64));
-        was != *word
+        let there = was != *word;
+        if there && let Some(bits) = self.1 {
+            bits.clear(block);
+        }
+        there
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
@@ -2780,9 +2948,9 @@ impl Guards {
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: Blocks::new(),
-    clean: Blocks::new(),
+    clean: Blocks::mirrored(&CLEAN_BITS),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: Blocks::mirrored(&HELD_BITS),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -2887,6 +3055,22 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
+/// How long a block that a landing opened stays open (`VICTORY_LAND_REST_MS`,
+/// 50 by default; 0: guarded again at the next asking, as before). The
+/// relay lands into the same blocks frame after frame (209 pieces a frame
+/// through the title's address, 30/11 02:30): each landing opened the guard
+/// (a change of protection, which every core running the title pays for,
+/// under the guards' lock) and the next refresh closed it again, and that
+/// was 41.8 of the 49.7 ms a frame the landing threads spent (point 5). A
+/// block that rests counts as written at every asking ([`Guards::rests`]):
+/// nothing is missed, it is copied as a written block is.
+fn land_rest() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("VICTORY_LAND_REST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50)
+    }))
+}
+
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     {
@@ -2901,7 +3085,23 @@ pub(crate) fn landing(at: usize, len: usize) {
             }
         }
     }
-    writing(at, len);
+    let rest = land_rest();
+    if rest.is_zero() {
+        writing(at, len);
+        return;
+    }
+    // As `writing`, and the blocks opened rest ([`land_rest`]).
+    let last = at.saturating_add(len).div_ceil(BLOCK);
+    if !light() || PROTECTED.any(at / BLOCK, last) {
+        let mut g = guards_timed();
+        open(&mut g, at, at.saturating_add(len));
+        let now = std::time::Instant::now();
+        for block in at / BLOCK..last {
+            let kept = g.opened.get(&block).map_or(std::time::Duration::ZERO, |&(_, hot)| hot);
+            g.opened.insert(block, (now, kept.max(rest)));
+        }
+    }
+    crate::descriptor::host::remapped(at, len);
 }
 
 
@@ -2997,6 +3197,21 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// `VICTORY_GUARD_BATCH=1` (off by default): [`guard`] holds the guards'
+/// lock through where it can instead of taking it again: from its first look
+/// to its guarding when there is no hole to ask Windows about (as
+/// `VICTORY_KEEP_GUARD_LOCK`), and, with write faults that take no lock
+/// ([`unlocked`]), over [`GUARD_RUNS_HELD`] of the runs it protects.
+fn guard_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// Most runs [`guard`] protects under one hold of the lock ([`guard_batch`]):
+/// a protection takes some microseconds, so who else takes the lock waits
+/// about a tenth of a millisecond at most.
+const GUARD_RUNS_HELD: usize = 8;
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -3021,6 +3236,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    // All clean, looked at without the lock ([`guards_lockfree`]): as below.
+    // (In this order: a fault that took no lock is settled by taking the
+    // block out of `clean`, its mirror first, and only then clearing
+    // `OPENING`; seen settled here, its block is seen out of the mirror.)
+    if guards_lockfree() && !unsettled(first, last) && CLEAN_BITS.all(first, last) && !BESIDE.any(first, last) {
+        LOCKFREE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(Vec::new());
+    }
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
@@ -3034,7 +3257,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     let unsure: Vec<_> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
     let mut came: Vec<(usize, bool)> = Vec::new();
-    if !unsure.is_empty() || !crate::asked_for!("VICTORY_KEEP_GUARD_LOCK") {
+    if !unsure.is_empty() || !(guard_batch() || crate::asked_for!("VICTORY_KEEP_GUARD_LOCK")) {
         drop(g);
         let mut uncommitted_until = first;
         for block in unsure {
@@ -3072,6 +3295,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
+    // Runs protected under this hold of the lock.
+    let mut under_hold = 0usize;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
@@ -3080,8 +3305,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
+            // Faults of the title's wait for the lock. With faults that
+            // take no lock, and `guard_batch`, it is let go less often: for
+            // the other threads that guard, and for the runtime's changes.
+            under_hold += 1;
+            if !(guard_batch() && unlocked()) || under_hold >= GUARD_RUNS_HELD {
+                drop(g);
+                g = guards_timed();
+                under_hold = 0;
+            }
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
@@ -3219,6 +3451,9 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         if !covered {
             all = false;
             g.clean.remove(block);
+            // As every other taker out of `clean` ([`guards_lockfree`]'s
+            // argument): its notes are no longer known.
+            PUBLISHED.clear(block);
         }
     }
     all

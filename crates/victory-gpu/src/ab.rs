@@ -65,6 +65,40 @@ fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
     (mean, frames[frames.len() / 2], frames[frames.len() * 9 / 10])
 }
 
+/// An experiment, `VICTORY_AB` naming `VICTORY_BURN`: while it is on,
+/// `VICTORY_BURN_THREADS` threads of ours (4) spin at normal priority, doing
+/// nothing; off, they sleep. Whether the frame is held by how much the
+/// processors can do: if it is, the frames of the phases with it are
+/// longer, and work of ours taken off them would be worth as much.
+fn burn() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Some(bit) = bit("VICTORY_BURN") else {
+            return;
+        };
+        let threads = std::env::var("VICTORY_BURN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize).min(16);
+        for i in 0..threads {
+            let _ = std::thread::Builder::new().name(format!("victory-burn-{i}")).spawn(move || {
+                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ i as u64;
+                loop {
+                    if on(bit) {
+                        let until = std::time::Instant::now() + std::time::Duration::from_millis(2);
+                        while std::time::Instant::now() < until {
+                            for _ in 0..256 {
+                                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            }
+                            std::hint::black_box(x);
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            });
+        }
+        tracing::info!(threads, "threads that spin while VICTORY_BURN is on (VICTORY_AB)");
+    });
+}
+
 /// The title's present ends on this thread. `change`: called when another
 /// phase begins, before any switch changes, with what `switch` is and what it
 /// will be.
@@ -72,6 +106,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let Some(asked) = asked() else {
         return;
     };
+    burn();
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();

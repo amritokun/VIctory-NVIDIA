@@ -1,4 +1,6 @@
-//! Descriptor heap hooks (`VICTORY_HEAP_HOOKS=1`; off unless asked for): the
+//! Descriptor heap hooks (on by default since 2026-11-30, point 4: the scan
+//! of unchanged 64 KiB blocks is the cost they take away; `VICTORY_HEAP_HOOKS=0`
+//! leaves the title's code and the heap's sync as before): the
 //! title's view heap is not looked at page by page for what changed; what
 //! writes it says which slots it wrote.
 //!
@@ -59,11 +61,12 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
-/// Whether the hooks are asked for.
+/// Whether the hooks are on (`VICTORY_HEAP_HOOKS=0`: off). An executable
+/// whose bytes differ at a site is left as it is, hooks off ([`refused`]).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of the heap hooks.
-    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_HOOKS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_HOOKS").is_ok_and(|v| v.trim() != "0") || std::env::var_os("VICTORY_HEAP_HOOKS").is_none())
 }
 
 /// What the journal says of a slot: a record written (or bytes that may be

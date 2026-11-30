@@ -421,6 +421,24 @@ impl Recording {
         }
         if closed {
             inner.closed = true;
+            // (`VICTORY_EARLY_REFRESH`: its refreshes made now, beside; read
+            // before it is told done, after which the line may take the list.)
+            #[cfg(not(test))]
+            let early = (inner.back != 0 && crate::host::early_refresh_on())
+                .then(|| crate::list::host_list_of(inner.back as This).map(|host| host.early_spans()))
+                .flatten()
+                .filter(|spans| !spans.is_empty());
+            // Whether what it reads is up to date now (`VICTORY_LIST_CERTAIN`):
+            // here, before it is told done. After that the line may take the
+            // list and move its host list away, lock and all: a look then held
+            // the lock of the host list's old place, and the moved one stayed
+            // locked (the hang of 2026-11-30 03:09).
+            #[cfg(not(test))]
+            if inner.back != 0
+                && let Some(host) = crate::list::host_list_of(inner.back as This)
+            {
+                host.certify();
+            }
             let kept = std::mem::take(&mut inner.kept);
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
             #[cfg(feature = "diagnostics")]
@@ -434,6 +452,10 @@ impl Recording {
             }
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
+            #[cfg(not(test))]
+            if let Some(spans) = early {
+                crate::host::early_refresh(spans);
+            }
             // (Not in the tests, which have no line.)
             #[cfg(test)]
             let _ = crate::queue::line_moved;
@@ -504,6 +526,8 @@ fn start() {
                     }
                 };
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
+                // (`VICTORY_TITLE_FIRST`: below the title's threads.)
+                crate::cores::list_worker_keep();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }

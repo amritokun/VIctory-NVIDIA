@@ -96,6 +96,7 @@ mod mesh_rest;
 mod inplace;
 #[cfg(windows)]
 mod port;
+mod gpuva;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -150,6 +151,7 @@ pub mod streamline;
 pub mod upscale_fallback;
 mod switch;
 mod hot;
+mod many_readers;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;

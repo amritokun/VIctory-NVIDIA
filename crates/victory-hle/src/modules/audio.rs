@@ -16,7 +16,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::Layout;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
@@ -146,7 +146,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
     // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let ptr = unsafe { System.alloc_zeroed(layout) };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
@@ -173,7 +173,7 @@ fn heap_free(ptr: *mut u8) {
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
     // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    unsafe { System.dealloc(ptr, block.layout) };
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console

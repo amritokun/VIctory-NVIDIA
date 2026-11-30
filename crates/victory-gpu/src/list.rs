@@ -280,6 +280,13 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// [`host_list_held`], for a list whose translation was just closed
+/// (`crate::host::early_refresh`).
+#[cfg(windows)]
+pub(crate) fn host_list_of<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    host_list_held(this)
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
