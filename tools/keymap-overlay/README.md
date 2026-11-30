@@ -9,7 +9,7 @@ prompt still names the old button, and the only way to remember is to keep the i
 a second monitor. This puts that table on top of the game instead.
 
 Nothing about the game is involved: one WinForms window, drawn with `TextRenderer`, reading
-nothing but its own `.ini`.
+nothing but its own two files.
 
 ## Build
 
@@ -24,8 +24,8 @@ nothing but its own `.ini`.
 
 `csc.exe` ships with the .NET Framework 4.x that every Windows 10/11 install already has, so
 there is nothing to download, no NuGet, no Rust toolchain, no elevation. The `/codepage:65001`
-matters: without it `csc` reads the source as the ANSI code page and the labels come out as
-mojibake.
+matters: without it `csc` reads the source as the ANSI code page and any non-ASCII default
+labels come out as mojibake.
 
 ## Run
 
@@ -60,16 +60,34 @@ never starts at all.
   never takes focus from the game and never appears in Alt-Tab. It is not click-through:
   a click on the card is a click on the card, so park it where you do not aim.
 
-## Editing the table
+## The table
 
-`Rows` and `Notes` at the top of `overlay.cs` are two `string[]` arrays; add, remove or
-reorder freely and rebuild. Widths, row heights and the card size are measured from the
-strings with `TextRenderer.MeasureText`, so longer labels only make the card wider.
+With nothing beside the `.exe` the card shows a built-in English table (18 rows) for the
+GTA V-shaped layout this tool was written against.
 
-The labels shipped here are Chinese, because the `.ini` they mirror is the one we run
-against the Chinese-packaged Series X image; the keys, which are the part that matters,
-are plain ASCII (`W / S / A / D`, `Space`, `Q`, `E`, `C`, `G`...). Replace the second
-column with your own prompts and the card follows.
+Put `keymap-overlay.labels.txt` next to the `.exe` to replace it without rebuilding. The
+file is read as UTF-8, one row per line:
+
+```
+<what you press> | <what it does>
+```
+
+Lines starting with `#` and blank lines are ignored, and spaces around `|` are trimmed.
+Five keys are special and do not become rows:
+
+| line | what it sets |
+|---|---|
+| `note` | the green footer notes under the table, one line each, any number |
+| `title` | the yellow title |
+| `footer` | the grey footer; `{0}` is replaced by the opacity percentage |
+| `menu-opacity` | the prefix of the right-click opacity items |
+| `menu-close` | the right-click close item |
+
+Widths, row heights and the card size are measured from the strings with
+`TextRenderer.MeasureText`, so a translation that is longer only makes the card wider, and
+a labels file with four rows makes a four-row card. Where `Rows` and `Notes` used to be
+hard-coded at the top of `overlay.cs` there are now `DefaultRows` / `DefaultNotes`; edit
+those if you would rather ship a different built-in table.
 
 ## Scope and licence
 
