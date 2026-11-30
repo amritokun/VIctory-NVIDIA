@@ -1392,6 +1392,8 @@ struct Hosted {
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
+    /// Last descriptor handoff that named this placed texture.
+    held: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
@@ -2770,6 +2772,30 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
+/// Time to keep a placed texture after its descriptor moves between slots.
+#[cfg(windows)]
+pub(crate) fn held_grace_ms() -> u64 {
+    static GRACE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_HELD_GRACE_S")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(10, |seconds| seconds.min(120)) * 1000
+    })
+}
+
+/// Refresh the grace stamp without creating a resource or waiting on its map.
+#[cfg(windows)]
+pub(crate) fn note_placed_slot_handoff(address: u64, desc: &[u32; 14]) {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let Ok(map) = PLACED_TEXTURES.try_lock() else { return };
+    if let Some(&entry) = map.get(&(address, key)).or_else(|| map.get(&(address, *desc))) {
+        resource(entry as This).host.held.store(crate::host::moment().max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// For the card accounting line: whether title texture `this` has a host
 /// copy now (2), had one that was let go and not made again (1), or never
 /// had one (0); the bytes (its host copy's on the card, or without one
@@ -3267,7 +3293,10 @@ pub(crate) fn let_go_idle() {
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
-            if idle {
+            let held = r.host.held.load(Relaxed);
+            let grace = held_grace_ms();
+            let recently_held = flush == 0 && grace != 0 && held != 0 && !crate::host::long_ago(held, grace, IDLE_FRAMES);
+            if idle && !recently_held {
                 let pressure_gone = if host_idle.is_some() {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
@@ -4568,6 +4597,7 @@ fn hand_out_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
+            held: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),

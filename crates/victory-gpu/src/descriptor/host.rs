@@ -5512,6 +5512,22 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            if !self.sampler && crate::resource::held_grace_ms() != 0 {
+                let note = |view: &View| {
+                    if let View::Placed(false, resource, desc) = view
+                        && resource[0] != 1
+                    {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        crate::resource::note_placed_slot_handoff(address, resource);
+                    }
+                };
+                note(&view);
+                if shown != 0
+                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                {
+                    note(&old);
+                }
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
