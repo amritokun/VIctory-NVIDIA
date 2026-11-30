@@ -235,6 +235,16 @@ pub(crate) struct Play {
     /// F1 menu's "PRELOAD SHADERS" does): a while, maybe long.
     #[arg(long)]
     pub(crate) preload: bool,
+    /// With the preload: every pipeline the title ever created (`preload
+    /// --all`, some 84,000 once a run has written them down), not only those
+    /// earlier runs drew with. Longer, and nothing is compiled while playing
+    /// that a run has seen before. Implies `--preload`.
+    #[arg(long)]
+    pub(crate) preload_all: bool,
+    /// Preload with this start's settings, then stop without starting the
+    /// game (a launcher's "make the pipelines" step). Implies `--preload`.
+    #[arg(long)]
+    pub(crate) preload_only: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -299,22 +309,34 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+/// `all`: every known pipeline (`--all`). `then`: what follows, for the lines said
+/// at the end ("Starting the game." or nothing). Whether the preload ended well.
+pub(crate) fn preload(exe: &Path, all: bool, then: &str) -> bool {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("VICTORY_LOG_FILE")
-            .status()
+        let mut command = std::process::Command::new(program);
+        command.arg("preload").arg(&folder);
+        if all {
+            command.arg("--all");
+        }
+        // Its own lines in this window; the start's log is the title's.
+        command.env_remove("VICTORY_LOG_FILE").status()
     });
     let minutes = began.elapsed().as_secs_f64() / 60.0;
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
-        Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
-        Err(e) => println!("The preload did not start ({e}). Starting the game."),
+        Ok(s) if s.success() => {
+            println!("Shaders preloaded in {minutes:.1} min.{then}");
+            true
+        }
+        Ok(s) => {
+            println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept.{then}");
+            false
+        }
+        Err(e) => {
+            println!("The preload did not start ({e}).{then}");
+            false
+        }
     }
 }
 
@@ -1164,6 +1186,13 @@ fn set_restart(
     settings.insert("VICTORY_MENU_ARGS".to_owned(), restart_args(options));
 }
 
+/// Whether a start with no title named finds one (`prepare`): beside this program, else in
+/// the current folder.
+pub(crate) fn title_beside() -> bool {
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    [here.join(GAME), PathBuf::from(GAME)].iter().any(|p| p.is_file())
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -1448,6 +1477,8 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            preload_all: false,
+            preload_only: false,
         }
     }
 

@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -271,6 +273,7 @@ unsafe extern "system" fn delay_load_hook(notify: u32, info: *const DelayLoadInf
     if dll.is_null() {
         return std::ptr::null_mut();
     }
+    // SAFETY: not null (above), and the delay-load helper's DLL names are NUL-terminated.
     let name = unsafe { std::ffi::CStr::from_ptr(dll) }.to_bytes();
     let beside = WINDOWS_COPY_BESIDE.load(std::sync::atomic::Ordering::Relaxed);
     if !loads_system32s(notify, name, beside) {
@@ -463,6 +466,12 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// A window: make every pipeline earlier runs wrote down (`play
+    /// --preload-only --preload-all` with the game's own options), then start
+    /// the game. Also what a double click opens where no title is beside
+    /// this program.
+    #[cfg(windows)]
+    Launcher,
     /// Delete the shaders and pipelines made so far from the cache (the F1
     /// menu's "CLEAR SHADER CACHE" has the launcher do this before the title
     /// starts again). The translated title, settings, saves and logs stay;
@@ -609,15 +618,23 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play.
+    // Started with nothing after its name (a double click): play, or, with no title beside
+    // this program to play (a build in target\release), the launcher's window.
     let bare = std::env::args_os().len() == 1;
+    #[cfg(windows)]
+    if bare && !play::title_beside() {
+        return launcher::run();
+    }
     let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let preload = options.preload
+            || options.preload_all
+            || options.preload_only
+            || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
             // Not clearing is said and the start goes on: the game makes what it finds missing.
@@ -628,8 +645,17 @@ fn main() -> Result<()> {
             // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
             // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
             // it there would not work: it is read above, before `prepare` runs.
+            // `--preload-only` (a launcher's "make the pipelines" step): the preload with this
+            // start's settings, and no game after it; a preload that stopped is an error.
+            if options.preload_only {
+                anyhow::ensure!(
+                    play::preload(&ready.exe, options.preload_all, ""),
+                    "the preload stopped before the end; what it made is kept, and the next one goes on from there"
+                );
+                return Ok(());
+            }
             if preload || ready.preload {
-                play::preload(&ready.exe);
+                play::preload(&ready.exe, options.preload_all, " Starting the game.");
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -718,6 +744,8 @@ fn main() -> Result<()> {
             warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)
         }
+        #[cfg(windows)]
+        Command::Launcher => launcher::run(),
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
         #[cfg(windows)]
@@ -1065,6 +1093,16 @@ mod tests {
         assert!(super::preload_used(true, false, false));
         assert!(!super::preload_used(false, true, true));
         assert!(!super::preload_used(true, true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn play_takes_preload_all_and_preload_only() {
+        use clap::Parser;
+
+        let cli = super::Cli::try_parse_from(["victory", "play", "--preload-all", "--preload-only"]).unwrap();
+        let super::Command::Play(o) = cli.command else { panic!("not play") };
+        assert!(o.preload_all && o.preload_only && !o.preload);
     }
 
     #[cfg(windows)]
