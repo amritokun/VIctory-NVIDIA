@@ -49,10 +49,17 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($SampleAll -and $SampleTargets) { throw 'Either -SampleAll or -SampleTargets, not both.' }
 if ($MonitorRegisters -and -not $SampleTargets) { throw '-MonitorRegisters needs -SampleTargets.' }
+# A relative path counts from the folder this was started in. [IO.Path]::GetFullPath alone counts from the
+# process's folder, which a cd in this window does not change: the save data was looked for in one folder and
+# copied from another, and the run folder went where the check for the repository had not looked.
+function Get-Full([string]$Path) { if ($Path) { [IO.Path]::GetFullPath([IO.Path]::Combine($PWD.ProviderPath, $Path)) } else { $Path } }
+$GameExe = Get-Full $GameExe; $SaveData = Get-Full $SaveData; $RunsDir = Get-Full $RunsDir; $CacheDir = Get-Full $CacheDir
 $repo = $PSScriptRoot
 $exe = Join-Path $repo 'target\diag\victory.exe'
 $play = Join-Path $repo 'scripts\play-foxhound.ps1'
 $runtime = if ($FeederDir) { $FeederDir } elseif ($env:VICTORY_FEEDER_DIR) { $env:VICTORY_FEEDER_DIR } else { Join-Path $repo 'experiment-feeder\runtime' }
+# (No backslash at its end: robocopy reads one before a closing quote as part of the name.)
+$runtime = (Get-Full $runtime).TrimEnd('\')
 $ready = $true
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { $ready = $false; Write-Host "Missing: $exe (the diagnostics build)" }
 if (-not $SaveData -or -not (Test-Path -LiteralPath $SaveData -PathType Container)) { $ready = $false; Write-Host "Missing: the save data (-SaveData or VICTORY_DATA_DIR): '$SaveData'" }
@@ -121,6 +128,9 @@ if ($SampleTargets) {
 }
 $cache = if ($CacheDir) { $CacheDir } else { Join-Path $run 'cache' }
 $frameGen = -not $NoFrameGen
+# The launcher runs as it does started by itself: it inherits this script's 'Stop', under which Windows
+# PowerShell 5.1 ends it at the first line a program it starts writes to its error output (victory.exe's log).
+$ErrorActionPreference = 'Continue'
 & $play -Exe $GameExe -Build diag -SettingsFile $menu -Dlss quality -FrameGen:$frameGen -FrameGenX 4 -FgType dlss `
     -FeederDir $feeder -DataDir $data -CacheDir $cache -LogDir (Join-Path $run 'logs') -More $more
 exit $LASTEXITCODE
