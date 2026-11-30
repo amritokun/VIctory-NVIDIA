@@ -177,6 +177,15 @@ pub(super) fn enabled(name: &str) -> bool {
 /// Opts the process into Per-Monitor V2 DPI awareness (`VICTORY_DPI_AWARE=0`
 /// leaves Windows virtualization on) so high-DPI 4K and ultrawide displays
 /// report physical pixels instead of DWM-scaled coordinates.
+///
+/// Windows fixes a process's DPI awareness when it makes its first window, so this has to run
+/// before the title creates one (`apps/victory/src/run.rs` does); a later call is refused and
+/// the process keeps the virtualized pixels, which put a window or its backdrop on the wrong
+/// monitor when a second screen has another scaling.
+pub fn dpi_aware() {
+    ensure_dpi_aware();
+}
+
 fn ensure_dpi_aware() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -289,6 +298,96 @@ fn maximised_for(site: RECT, frame: RECT) -> (i32, i32, i32, i32) {
     )
 }
 
+/// Whether the bars beside `site` are to be painted: asked for, a picture big enough to matter,
+/// and not already the whole area. The size is the window's, never the aspect's numbers.
+fn bars_needed(bars: bool, site: RECT, filled: bool) -> bool {
+    bars && site.right - site.left >= 320 && site.bottom - site.top >= 200 && !filled
+}
+
+/// The shell's taskbars (`Shell_TrayWnd` on the primary, `Shell_SecondaryTrayWnd` on each other
+/// monitor) are topmost windows: a borderless window narrower than the screen — an aspect-fitted
+/// one — cannot cover them, so full screen hides the one on **its own** monitor while it is up
+/// (`VICTORY_FULLSCREEN_TRAY=0` leaves them alone). Hiding the others would clear the taskbars of
+/// a screen the game is not on.
+fn taskbars(monitor: isize, show: bool) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW};
+    let command = if show { SW_SHOW } else { SW_HIDE };
+    let on_our_monitor = |window: HWND| -> bool {
+        // SAFETY: plain queries; a window that is already gone answers null.
+        unsafe { gdi::MonitorFromWindow(window, gdi::MONITOR_DEFAULTTONEAREST) as isize == monitor }
+    };
+    // SAFETY: plain queries and the shell's own windows; nothing of the title's is touched.
+    unsafe {
+        let primary = wm::FindWindowW(w!("Shell_TrayWnd"), std::ptr::null());
+        if !primary.is_null() && on_our_monitor(primary) {
+            wm::ShowWindow(primary, command);
+        }
+        let mut secondary = std::ptr::null_mut();
+        loop {
+            secondary = wm::FindWindowExW(
+                std::ptr::null_mut(),
+                secondary,
+                w!("Shell_SecondaryTrayWnd"),
+                std::ptr::null(),
+            );
+            if secondary.is_null() {
+                break;
+            }
+            if on_our_monitor(secondary) {
+                wm::ShowWindow(secondary, command);
+            }
+        }
+    }
+    tracing::info!(show, "full screen: the taskbar on this monitor");
+}
+
+/// The window whose full screen hid the taskbar (0: it is the shell's again) and the monitor it
+/// was hidden on. Only that window leaving full screen brings it back: the title makes and
+/// destroys other top-level windows while it loads, and their `WM_NCDESTROY` must not show the
+/// tray mid-game.
+static TRAY_HOST: AtomicUsize = AtomicUsize::new(0);
+static TRAY_MONITOR: AtomicUsize = AtomicUsize::new(0);
+static TRAY_WATCHDOG: std::sync::Once = std::sync::Once::new();
+
+/// Hides the taskbars for `hwnd`'s full screen, or shows them again when it leaves it. A taskbar
+/// left hidden by a window that goes away (a crash) is brought back by a thread of ours.
+fn show_tray(hwnd: HWND, show: bool) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    if std::env::var_os("VICTORY_FULLSCREEN_TRAY").is_some_and(|v| v == "0") {
+        return;
+    }
+    if show {
+        if TRAY_HOST.load(Ordering::Relaxed) != hwnd as usize {
+            return;
+        }
+        TRAY_HOST.store(0, Ordering::Relaxed);
+        taskbars(TRAY_MONITOR.load(Ordering::Relaxed) as isize, true);
+        return;
+    }
+    // SAFETY: a plain query on a window of this thread; the nearest monitor is the one it is on.
+    let monitor = unsafe { gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST) } as isize;
+    TRAY_HOST.store(hwnd as usize, Ordering::Relaxed);
+    TRAY_MONITOR.store(monitor as usize, Ordering::Relaxed);
+    taskbars(monitor, false);
+    TRAY_WATCHDOG.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-tray".into()).spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let host = TRAY_HOST.load(Ordering::Relaxed);
+                if host == 0 {
+                    continue;
+                }
+                // SAFETY: a plain query of a window handle; a stale one answers 0.
+                if unsafe { wm::IsWindow(host as HWND) } == 0 {
+                    TRAY_HOST.store(0, Ordering::Relaxed);
+                    taskbars(TRAY_MONITOR.load(Ordering::Relaxed) as isize, true);
+                }
+            }
+        });
+    });
+}
+
 /// A black backdrop behind `hwnd`, covering `area` (the whole monitor), so that the bars beside
 /// an aspect-fitted window are black rather than the desktop.
 fn spawn_backdrop(hwnd: HWND, area: RECT) {
@@ -344,6 +443,7 @@ fn spawn_backdrop(hwnd: HWND, area: RECT) {
                 wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
             );
         }
+        tracing::info!(rect = ?(x, y, width, height), created = !backdrop.is_null(), "black backdrop for the bars");
     }
 }
 
@@ -382,14 +482,16 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             .map_or(monitor, |(width, height)| centered_rect(monitor, width, height));
         let site = fit_rect(area, cw, ch, matches!(fit, Fit::Stretch));
         enter_borderless(hwnd, site);
+        victory_gpu::WINDOW_FULLSCREEN.store(true, Ordering::Relaxed);
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         let filled = site.left == monitor.left
             && site.top == monitor.top
             && site.right == monitor.right
             && site.bottom == monitor.bottom;
-        if bars && cw >= 320 && ch >= 200 && !filled {
+        if bars_needed(bars, site, filled) {
             spawn_backdrop(hwnd, monitor);
         }
+        show_tray(hwnd, false);
         tracing::info!(
             monitor = ?(monitor.right - monitor.left, monitor.bottom - monitor.top),
             content = ?(cw, ch),
@@ -461,6 +563,8 @@ fn toggle_fullscreen(hwnd: HWND) {
             let r = saved.rect;
             wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
                 wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            victory_gpu::WINDOW_FULLSCREEN.store(false, Ordering::Relaxed);
+            show_tray(hwnd, true);
             return;
         }
         ensure_dpi_aware();
@@ -481,14 +585,16 @@ fn toggle_fullscreen(hwnd: HWND) {
         let (cw, ch) = fit_ratio(fit, picture).unwrap_or(picture);
         let site = fit_rect(area, cw, ch, matches!(fit, Fit::Stretch));
         enter_borderless(hwnd, site);
+        victory_gpu::WINDOW_FULLSCREEN.store(true, Ordering::Relaxed);
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
         let filled = site.left == area.left
             && site.top == area.top
             && site.right == area.right
             && site.bottom == area.bottom;
-        if bars && cw >= 320 && ch >= 200 && !filled {
+        if bars_needed(bars, site, filled) {
             spawn_backdrop(hwnd, area);
         }
+        show_tray(hwnd, false);
         tracing::info!(
             content = ?(cw, ch),
             placed = ?(site.left, site.top, site.right - site.left, site.bottom - site.top),
@@ -921,6 +1027,7 @@ extern "system" fn window_proc(
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             capture_mouse(hwnd, false);
             super::gameinput::on_window_unfocused(hwnd);
+            show_tray(hwnd, true);
         }
         wm::WM_ENTERSIZEMOVE | wm::WM_NCLBUTTONDOWN => {
             MOUSE_DRAGGING.store(true, Ordering::Relaxed);
@@ -1407,6 +1514,17 @@ mod tests {
     }
 
     #[test]
+    fn the_bars_are_judged_by_the_windows_size_not_the_ratios() {
+        // ASPECT RATIO's numbers are (16, 9): read as pixels, a wall of bars never appeared. What
+        // the bars look at is the fitted window's size.
+        assert!(bars_needed(true, fit_rect(area(0, 0, 5120, 2160), 16, 9, false), false));
+        assert!(!bars_needed(false, fit_rect(area(0, 0, 5120, 2160), 16, 9, false), false));
+        assert!(!bars_needed(true, area(0, 0, 3840, 2160), true));
+        assert!(!bars_needed(true, area(0, 0, 64, 36), false));
+        assert!(!bars_needed(true, area(0, 0, 319, 1080), false));
+    }
+
+    #[test]
     fn the_aspect_row_names_the_box_the_picture_is_fitted_into() {
         // Left unset, the picture's own proportions.
         assert_eq!(asked_fit("", None), Fit::Picture);
@@ -1581,3 +1699,8 @@ mod tests {
 fn keys_or_mouse(message: u32) -> bool {
     message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
 }
+
+
+
+
+

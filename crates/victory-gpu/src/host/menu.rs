@@ -349,8 +349,8 @@ fn about_item(var: &str) -> [&'static str; 3] {
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
+            "ALT+ENTER SWITCHES IT WHILE YOU PLAY, AND THIS ROW FOLLOWS.",
             "OFF: A NORMAL WINDOW YOU CAN MOVE AND RESIZE.",
-            "",
         ],
         "VICTORY_CONTROLS" => [
             "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
@@ -956,6 +956,10 @@ impl Menu {
                 }
             })
             .collect();
+        let mut values = values;
+        if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_FULLSCREEN") {
+            values[i] = Self::fullscreen_state();
+        }
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
@@ -963,6 +967,11 @@ impl Menu {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
+/// The FULLSCREEN row as the window is, not as the run started: Alt+Enter moves it without an
+/// environment variable, and `VICTORY_FULLSCREEN=stretch` names the same state.
+fn fullscreen_state() -> String {
+    if crate::WINDOW_FULLSCREEN.load(Ordering::Relaxed) { "1".to_owned() } else { String::new() }
+}
     /// The value of the setting `var` as the menu holds it now.
     fn value(&self, var: &str) -> &str {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
@@ -1473,6 +1482,10 @@ impl Menu {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                    }
+                    // Alt+Enter moves this without an environment variable: show the window as it is.
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_FULLSCREEN") {
+                        self.values[i] = Self::fullscreen_state();
                     }
                 }
                 self.changed = true;
@@ -2127,6 +2140,13 @@ mod tests {
     }
 
     #[test]
+    fn the_fullscreen_row_says_what_the_window_is() {
+        crate::WINDOW_FULLSCREEN.store(true, Ordering::Relaxed);
+        assert_eq!(Menu::fullscreen_state(), "1");
+        crate::WINDOW_FULLSCREEN.store(false, Ordering::Relaxed);
+        assert!(Menu::fullscreen_state().is_empty());
+    }
+    #[test]
     fn the_picture_line_is_the_consoles() {
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
@@ -2292,4 +2312,8 @@ mod tests {
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
     }
 }
+
+
+
+
 

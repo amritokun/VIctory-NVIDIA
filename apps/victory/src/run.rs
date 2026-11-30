@@ -348,6 +348,10 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    // Before the title makes any window: Windows fixes a process's DPI awareness at its first
+    // one, so asking later is refused, and a scaled second monitor then reports virtualized
+    // pixels — a full screen window and its bars land on the wrong screen.
+    victory_hle::modules::lifecycle::dpi_aware();
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
