@@ -5838,9 +5838,14 @@ impl State {
                     }
                     self.shared.push((heap_key.0, host.id(), first));
                     self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    // Each entry's own write flag, as the snapshot's loop
+                    // above sets it: left as the last binding set it, a
+                    // writable UAV here could take an unwritten one's and
+                    // lose its write-back.
+                    for (u, &writes) in entries.iter().zip(&group.written).filter(|(u, _)| u.kind != ResourceType::Cbv) {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
                         if let Some(view) = crate::descriptor::view(handle) {
+                            BINDING_WRITES.set(writes);
                             readable(list, u.kind, &view);
                         }
                     }
@@ -5852,6 +5857,7 @@ impl State {
                         if let Some(view) = crate::descriptor::view(handle)
                             && let Some(kind) = view_kind(&view)
                         {
+                            BINDING_WRITES.set(STORES.get());
                             readable(list, kind, &view);
                         }
                     }
