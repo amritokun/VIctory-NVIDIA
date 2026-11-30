@@ -14091,7 +14091,8 @@ impl Meter {
                 tracing::info!(
                     "the card's memory by kind: {} MB in use of a budget of {} MB; textures the title fills {} alive {} MB \
                      (in blocks {} MB, {} MB of the blocks free), their levels given on demand {} MB; textures the host renders \
-                     to or writes {} alive {} MB; card copies of title buffers {} MB and their before twins {} MB; since the \
+                     to or writes {} alive {} MB; card copies of title buffers {} MB (in the PC's shared memory too, where the card had \
+                     no room for one) and their before twins {} MB; since the \
                      start {} textures the title fills let go as idle ({} MB)",
                     mb(card[1]),
                     mb(card[0]),
