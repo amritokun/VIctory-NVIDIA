@@ -20,6 +20,10 @@ CGROUP_FILES = {
     "memory_psi": "memory.pressure",
     "tasks": "pids.current",
     "pids_events": "pids.events",
+    # Keep the kernel's units, memory classes and per-device I/O counters.
+    # A rise in major faults alone cannot identify what was reclaimed.
+    "memory_stat": "memory.stat",
+    "io_stat": "io.stat",
 }
 FIELDS = ("utc", "monotonic_ns", "phase", "host_available_bytes", "host_psi", *CGROUP_FILES, "errors")
 
@@ -56,7 +60,11 @@ class HostRecorder:
                     with os.fdopen(os.open(name, os.O_RDONLY, dir_fd=group_fd)) as item:
                         row[key] = "|".join(item.read().splitlines())
                 except OSError as exc:
-                    errors.append(f"{name}: {exc.strerror}")
+                    if name == "io.stat" and isinstance(exc, FileNotFoundError):
+                        # The I/O controller may be absent on a memory-only unit.
+                        row[key] = "unavailable"
+                    else:
+                        errors.append(f"{name}: {exc.strerror}")
         row["errors"] = "|".join(errors)
         self.writer.writerow(row)
         self.stream.flush()

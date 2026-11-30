@@ -15,6 +15,7 @@ class HostRecorderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             group = Path(tmp)
             (group / "memory.events").write_text("high 42\noom 0\n")
+            (group / "memory.stat").write_text("shmem 4096\nworkingset_refault_file 17\n")
             fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 stream = io.StringIO()
@@ -27,6 +28,9 @@ class HostRecorderTests(unittest.TestCase):
         self.assertEqual(rows[0]["errors"], "awaiting cgroup")
         self.assertGreater(int(rows[1]["host_available_bytes"]), 0)
         self.assertEqual(rows[1]["memory_events"], "high 42|oom 0")
+        self.assertEqual(rows[1]["memory_stat"], "shmem 4096|workingset_refault_file 17")
+        self.assertEqual(rows[1]["io_stat"], "unavailable")
+        self.assertNotIn("io.stat:", rows[1]["errors"])
         self.assertEqual(rows[1]["service_bytes"], "")
         self.assertIn("memory.current:", rows[1]["errors"])
 
@@ -40,6 +44,7 @@ class HostRecorderTests(unittest.TestCase):
                 recorder = HostRecorder(stream)
                 for name in CGROUP_FILES.values():
                     (group / name).write_text("0\n")
+                (group / "io.stat").write_text("8:0 rbytes=4096 wbytes=8192\n8:16 rbytes=0 wbytes=512\n")
                 recorder.record(fd)
                 for item in group.iterdir():
                     item.unlink()
@@ -52,6 +57,7 @@ class HostRecorderTests(unittest.TestCase):
                 os.close(fd)
         self.assertEqual(before["errors"], "")
         self.assertEqual(before["service_bytes"], "0")
+        self.assertEqual(before["io_stat"], "8:0 rbytes=4096 wbytes=8192|8:16 rbytes=0 wbytes=512")
         self.assertEqual(after["phase"], "final")
         self.assertEqual(after["service_bytes"], "")
         self.assertEqual(after["errors"], "cgroup removed")
