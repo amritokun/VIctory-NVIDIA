@@ -768,6 +768,11 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
+        // A look at the textures that ran out of its time goes on now, a
+        // slice a submission (`VICTORY_SWEEP_SLICE_US`).
+        if crate::resource::sweep_left() {
+            crate::resource::let_go_idle_more();
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -12146,6 +12151,32 @@ fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>)
     left
 }
 
+/// The refreshes of copies handed out longest first: the threads take them
+/// in order ([`crate::shadow::wide_each_scoped`]), and the submitting thread
+/// waits for the last to finish. In the order the lists named them, a long
+/// one taken last kept it waiting alone: 81 of the 163 samples the thread
+/// spent waiting were there, against 77 busy in the refreshes themselves
+/// (a sampled release run on an i5-14600KF, 2026-11-29). Longest first is
+/// the classic rule for spreading independent pieces over a few workers:
+/// the short ones fill in at the end. The pieces are independent: each is
+/// one span of one copy, read from title memory into its own host memory,
+/// and they already ran at once in any order. The length is the measure at
+/// hand (pages nobody wrote cost a bit each), not the bytes to copy.
+/// `VICTORY_REFRESH_IN_ORDER=1`: as the lists named them, as before.
+fn longest_first<S>(spans: &mut [(S, usize, usize)]) {
+    spans.sort_unstable_by_key(|(_, from, to)| std::cmp::Reverse(to - from));
+}
+
+#[test]
+fn refreshes_go_longest_first_and_none_is_lost() {
+    let mut spans: [(u32, usize, usize); 5] = [(0, 0, 10), (1, 100, 400), (2, 50, 51), (3, 1000, 1200), (4, 7, 7)];
+    longest_first(&mut spans);
+    assert_eq!(spans.map(|(_, from, to)| to - from), [300, 200, 10, 1, 0]);
+    let mut names = spans.map(|s| s.0);
+    names.sort_unstable();
+    assert_eq!(names, [0, 1, 2, 3, 4]);
+}
+
 /// Start the largest texture first in this CPU worker batch, leaving every
 /// other job in its original order. The byte count is an estimate: even a
 /// large texture may already be current. No GPU command list is reordered.
@@ -12643,6 +12674,9 @@ impl Batch {
         }
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        if spans.len() > 2 && !crate::asked_for!("VICTORY_REFRESH_IN_ORDER") {
+            longest_first(&mut spans);
+        }
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
             for i in lo..hi {

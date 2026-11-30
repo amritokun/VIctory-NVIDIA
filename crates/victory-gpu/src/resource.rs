@@ -2936,13 +2936,33 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    look_for_idle(true);
+}
+
+/// [`let_go_idle`] going on with the parts of the table the last look left
+/// when its time ran out ([`sweep_left`]), and nothing else: no part begins
+/// anew before the next second. (A part that went on started the other one
+/// again at every submission: the looks took 15 % of the submitting thread,
+/// against 4 % once a second, 2026-11-30.)
+#[cfg(windows)]
+pub(crate) fn let_go_idle_more() {
+    look_for_idle(false);
+}
+
+/// [`let_go_idle`] when `fresh` (once a second), [`let_go_idle_more`] if not.
+#[cfg(windows)]
+fn look_for_idle(fresh: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let flush = FLUSH_ASKED.swap(0, Relaxed);
+    // A flush is for the look of the second: it takes the whole table.
+    let flush = if fresh { FLUSH_ASKED.swap(0, Relaxed) } else { 0 };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // The two parts of the table looked at in turn stop at this time and go
+    // on at the next submission ([`sweep_slice`]).
+    let deadline = sweep_slice().map(|slice| std::time::Instant::now() + slice);
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3003,11 +3023,20 @@ pub(crate) fn let_go_idle() {
     // 4.4 GB at most, three quarters held by nothing and idle 30 s and more,
     // while the sweep let go older copies still mapped and 9,224 of those were
     // made and uploaded again). A part of the table at each look.
-    if sweep_unmapped_on() {
+    if sweep_unmapped_on() && (fresh || STREAMED_LEFT.load(Relaxed) != 0) {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (mut looked, mut next) = (0, 0);
-        for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+        let left = match STREAMED_LEFT.swap(0, Relaxed) {
+            0 => PART,
+            n => n,
+        };
+        let (mut looked, mut next, mut cut) = (0, 0, false);
+        for &at in all.range(FROM.load(Relaxed)..).take(left) {
+            if out_of_time(looked, deadline) {
+                STREAMED_LEFT.store(left - looked, Relaxed);
+                (next, cut) = (at, true);
+                break;
+            }
             looked += 1;
             next = at + 1;
             // SAFETY: as below.
@@ -3052,11 +3081,11 @@ pub(crate) fn let_go_idle() {
                 crate::host::retire(host);
             }
         }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+        FROM.store(if cut || looked == left { next } else { 0 }, Relaxed);
     }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    if most != u64::MAX && fresh {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -3081,16 +3110,35 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    // A part cut short by its time goes on where it stopped, with what was
+    // left of it; a look by any other rule ends one left. Going on, nothing
+    // else is looked at.
+    let sliced = part == PART;
+    let part = if sliced {
+        match IDLE_LEFT.swap(0, Relaxed) {
+            0 if !fresh => 0,
+            0 => PART,
+            n => n,
+        }
+    } else {
+        IDLE_LEFT.store(0, Relaxed);
+        if fresh { part } else { 0 }
+    };
+    let from = if sliced { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
+        if sliced && out_of_time(looked, deadline) {
+            IDLE_LEFT.store(part - looked, Relaxed);
+            FROM.store(at, Relaxed);
+            break;
+        }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if sliced {
+            FROM.store(if looked == part { at + 1 } else { 0 }, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -3185,7 +3233,8 @@ pub(crate) fn let_go_idle() {
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
-    if now_ms >= next_rt
+    if fresh
+        && now_ms >= next_rt
         && NEXT_DEAD_RT_SWEEP.compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed).is_ok()
     {
         let mut dead_rts = 0u64;
@@ -3235,7 +3284,7 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
-    if most != u64::MAX {
+    if most != u64::MAX && fresh {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
@@ -3247,7 +3296,7 @@ pub(crate) fn let_go_idle() {
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
-    let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    let (slot_went, slot_bytes) = if fresh { slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush) } else { (0, 0) };
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
@@ -3667,6 +3716,53 @@ const STREAMED_OUT_IDLE_MS: u64 = 6_000;
 fn sweep_unmapped_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_UNMAPPED").is_none_or(|v| v != "0"))
+}
+
+/// How long one call of [`let_go_idle`] may look at the table of textures
+/// before it stops (`VICTORY_SWEEP_SLICE_US`, 1,000 µs; `0`: no limit, as
+/// before). The look ran once a second on the submitting thread, holding
+/// the table's lock: 26-27 ms each, the longest 59.6 ms, with the host
+/// under pressure (an i5-14600KF with 32 GB, 2026-11-29: most of it in
+/// `VirtualQuery` for the textures whose memory is asked about, which stay
+/// mapped and are asked about again at the next look). That is one late
+/// frame a second, and the title's threads that make or let go a texture
+/// waited behind the lock all that time. Cut in slices, the look goes on at
+/// each submission until its part of the table is done; letting go later
+/// keeps a copy longer, never loses one.
+#[cfg(windows)]
+fn sweep_slice() -> Option<std::time::Duration> {
+    static SLICE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *SLICE.get_or_init(|| {
+        let us = std::env::var("VICTORY_SWEEP_SLICE_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1_000);
+        (us != 0).then(|| std::time::Duration::from_micros(us))
+    })
+}
+
+/// What is left of [`let_go_idle`]'s two parts of the table (streamed-out
+/// copies first, then idle ones) after a call ran out of its time; `0`:
+/// none, the next part begins at the next look.
+#[cfg(windows)]
+static STREAMED_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static IDLE_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the last [`let_go_idle`] stopped at its time with a part of the
+/// table still to look at: the next submission goes on with it, without
+/// waiting for the next second.
+#[cfg(windows)]
+pub(crate) fn sweep_left() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    STREAMED_LEFT.load(Relaxed) != 0 || IDLE_LEFT.load(Relaxed) != 0
+}
+
+/// Whether a part of the table that has looked at `looked` textures stops
+/// here. The clock is read every 8 textures, and never before the first 8
+/// of a call, so each call moves on, however long what came before took.
+/// (Every 32 a call still ran 53 ms on average: a texture whose memory is
+/// asked about can cost dozens of `VirtualQuery` walks, 2026-11-30.)
+#[cfg(windows)]
+fn out_of_time(looked: usize, deadline: Option<std::time::Instant>) -> bool {
+    looked != 0 && looked.is_multiple_of(8) && deadline.is_some_and(|at| std::time::Instant::now() >= at)
 }
 
 /// Whether a host copy is one to look at for [`let_go_idle`]'s first part,
