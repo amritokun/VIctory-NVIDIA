@@ -3396,6 +3396,7 @@ impl HostHeap {
 
     /// Makes the changes left for the queue's lock's holder, in the order
     /// they were left ([`HostHeap::post`]); `textures` is the locked queue.
+    // (Test hook below: `race_hook`.)
     fn make_posted(&self, textures: &mut TextureQueue) {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         if self.posted_len.load(Acquire) == 0 {
@@ -3406,6 +3407,8 @@ impl HostHeap {
         // lock, and between the take and the apply it would read the marks
         // without these changes and pass over a slot for a frame.
         let ops = std::mem::take(&mut *self.posted_ops.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(test)]
+        race_hook::window();
         QueueBatch::apply_ops(&ops, textures, &self.slot_state);
         {
             let posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
@@ -11060,4 +11063,67 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only pause between taking the posted changes and making them
+/// ([`HostHeap::make_posted`]), so a test can read in that window.
+#[cfg(test)]
+pub(super) mod race_hook {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    /// 0 off, 1 armed, 2 paused in the window, 3 go on.
+    pub(super) static STATE: AtomicU8 = AtomicU8::new(0);
+    pub(super) fn window() {
+        if STATE.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+            while STATE.load(SeqCst) != 3 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            STATE.store(0, SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod posted_race_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    /// A reader of `texture_news` while posted changes are being made must
+    /// see them (it waits for the lock), never the marks from before them:
+    /// otherwise the texture pass sees no news and passes over a slot for a frame.
+    #[test]
+    fn news_read_while_posted_changes_are_made_includes_them() {
+        if !queue_post() || !queue_marks() {
+            return;
+        }
+        let Some(a) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        // Post a change: the lock is held, so the note is left for the holder.
+        let before = {
+            let held = a.textures.lock().unwrap();
+            let before = a.marks.writes();
+            a.queue_texture_inner(5, true, false, 50, None);
+            assert!(a.slot_posted(5), "the note was not posted");
+            drop(held);
+            before
+        };
+        let a = &a;
+        race_hook::STATE.store(1, SeqCst);
+        std::thread::scope(|s| {
+            // The next taker of the lock makes the posted changes, and pauses in the window.
+            let maker = s.spawn(move || drop(a.queue(super::super::queue_site::OTHER)));
+            while race_hook::STATE.load(SeqCst) != 2 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = s.spawn(move || tx.send(a.texture_news().0).unwrap());
+            // With the window closed the reader waits for the lock; let it try for a while.
+            let early = rx.recv_timeout(std::time::Duration::from_millis(200)).ok();
+            race_hook::STATE.store(3, SeqCst);
+            maker.join().unwrap();
+            let news = early.unwrap_or_else(|| rx.recv().unwrap());
+            reader.join().unwrap();
+            assert!(news > before, "texture_news read in the window missed the posted change (writes {news}, before {before})");
+        });
+    }
 }
