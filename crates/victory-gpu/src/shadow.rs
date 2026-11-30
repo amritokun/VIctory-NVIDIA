@@ -4129,6 +4129,62 @@ fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
 }
 
+/// Whether [`Shadow::merge_under_writes`] puts the title's bytes into the
+/// CPU's side of a copy in the card's memory as it compares, a block of 32
+/// bytes where one of its words differs (`VICTORY_UNDER_FUSED=0`: the runs
+/// are found first and copied one by one afterwards, as before). The same
+/// bytes end up there: the words of a block that do not differ are equal.
+///
+/// (From Slaktarn700/SlaktarnVI, where a frame of session play-1125-1724 had
+/// 190,000 runs in 400 pages, each a copy of a few bytes of its own. Its
+/// pass of its own is [`word_runs_and_update`] here, which the refresh uses
+/// already.)
+fn under_fused() -> bool {
+    crate::toggled!("VICTORY_UNDER_FUSED")
+}
+
+/// A page of [`Shadow::merge_under_writes`] for a copy with a card's side,
+/// compared and put in in one pass ([`under_fused`]): `title` is title
+/// memory from `lo` on, `held` the reference there, at offset `at` of the
+/// copy. The runs that changed and their bytes; `held` is `title` afterwards.
+/// None, and nothing touched, where it cannot be done so: the page is not
+/// whole words at word offsets, or fewer copies of their own are `left` than
+/// the page can have.
+///
+/// A pass that puts in as it goes cannot stop when the copies run out, so
+/// the most the page can have are taken first and what is not used is given
+/// back. A copy of its own is a run of more than 256 bytes
+/// ([`crate::host::goes_as_words`]: whole words at word offsets, which all
+/// runs are here), and a word that did not change lies between two runs:
+/// `n / 260 + 1` at most. (SlaktarnVI's count; with pairs off, where every
+/// run is a copy of its own and the count does not hold, this is not asked:
+/// [`crate::host::words_under`].)
+#[cfg(test)]
+static FUSED_PAGES: AtomicU64 = AtomicU64::new(0);
+
+fn merge_page_fused(lo: usize, at: usize, title: &[u8], held: &mut [u8], left: &std::sync::atomic::AtomicI64) -> Option<(Vec<(usize, usize)>, u64)> {
+    let n = title.len();
+    if !(at.is_multiple_of(4) && lo.is_multiple_of(4) && n.is_multiple_of(4) && n == held.len()) {
+        return None;
+    }
+    let most = (n / 260 + 1) as i64;
+    if left.fetch_sub(most, Ordering::Relaxed) < most {
+        left.fetch_add(most, Ordering::Relaxed);
+        return None;
+    }
+    let runs = word_runs_and_update(lo, title, held);
+    #[cfg(test)]
+    FUSED_PAGES.fetch_add(1, Ordering::Relaxed);
+    let (mut copies, mut bytes) = (0i64, 0u64);
+    for &(r, m) in &runs {
+        copies += i64::from(!crate::host::goes_as_words(at + r, m));
+        bytes += m as u64;
+    }
+    debug_assert!(copies <= most);
+    left.fetch_add(most - copies, Ordering::Relaxed);
+    Some((runs, bytes))
+}
+
 /// What shaders wrote goes into title memory from `at` on: `title` is what
 /// was read there, `merged` the same with their bytes put in. Only the
 /// dwords that differ are written. The whole stretch from the first changed
@@ -4453,6 +4509,160 @@ mod merge_tests {
             check(0x1000, &all_diff, &was, &format!("all-differ n={n}"));
             check(0x1000, &was, &was, &format!("none-differ n={n}"));
         }
+    }
+
+    /// The copies of their own among `runs` of a page at offset `at` of a copy.
+    fn own_copies(at: usize, runs: &[(usize, usize)]) -> i64 {
+        runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m)).count() as i64
+    }
+
+    /// A page compared and put in in one pass is the page of the two passes:
+    /// the same runs, the same bytes held, and as many copies of their own
+    /// taken from what is left. With fewer left than the page can have, and
+    /// for a page that is not whole words, nothing is touched.
+    #[test]
+    fn a_page_merged_in_one_pass_is_the_page_merged_in_two() {
+        use super::merge_page_fused;
+        use std::sync::atomic::{AtomicI64, Ordering};
+        if !crate::host::words_under() {
+            // (Pairs switched off in this process: the one pass is not asked.)
+            return;
+        }
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let mut most_seen = 0;
+        for round in 0..400 {
+            let n = 4 * (1 + random() as usize % 1024);
+            let at = 4 * (random() as usize % 64);
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut title = was.clone();
+            // Short changes (pairs) and long ones (copies of their own).
+            for _ in 0..random() % 40 {
+                let from = random() as usize % n;
+                let len = if random() % 4 == 0 { 260 + random() as usize % 400 } else { 1 + random() as usize % 24 };
+                for b in &mut title[from..(from + len).min(n)] {
+                    *b = random() as u8;
+                }
+            }
+            let two = word_runs(0x1000, &title, &was);
+            let copies = own_copies(at, &two);
+            let most = (n / 260 + 1) as i64;
+            assert!(copies <= most, "round {round}: {copies} copies of their own in {n} bytes");
+            most_seen = most_seen.max(copies);
+
+            let left = AtomicI64::new(1000);
+            let mut held = was.clone();
+            let (one, bytes) = merge_page_fused(0x1000, at, &title, &mut held, &left).expect("there is room");
+            assert_eq!(one, two, "round {round}");
+            assert_eq!(held, title, "round {round}");
+            assert_eq!(bytes, two.iter().map(|&(_, m)| m as u64).sum::<u64>(), "round {round}");
+            assert_eq!(left.load(Ordering::Relaxed), 1000 - copies, "round {round}");
+
+            // One fewer left than the page can have.
+            let left = AtomicI64::new(most - 1);
+            let mut held = was.clone();
+            assert!(merge_page_fused(0x1000, at, &title, &mut held, &left).is_none(), "round {round}");
+            assert_eq!(held, was, "round {round}");
+            assert_eq!(left.load(Ordering::Relaxed), most - 1, "round {round}");
+        }
+        assert!(most_seen >= 3, "no page had copies of their own: {most_seen}");
+
+        // The most copies of their own a page can have: 260 bytes changed,
+        // a word not, and so on (15, and the 136 bytes after them go as
+        // pairs). What the page can have is enough, and the rest comes back.
+        let was = vec![0u8; 4096];
+        let title: Vec<u8> = (0..4096).map(|i| u8::from(i % 264 < 260)).collect();
+        let two = word_runs(0x1000, &title, &was);
+        assert_eq!(own_copies(0, &two), 15);
+        assert_eq!(4096 / 260 + 1, 16);
+        let left = AtomicI64::new(16);
+        let mut held = was.clone();
+        assert_eq!(merge_page_fused(0x1000, 0, &title, &mut held, &left).map(|(runs, _)| runs), Some(two));
+        assert_eq!(left.load(Ordering::Relaxed), 1);
+
+        // Not whole words at word offsets: left to the two passes.
+        for (lo, at, n) in [(0x1001, 0, 64), (0x1000, 2, 64), (0x1000, 0, 66)] {
+            let was = vec![1u8; n];
+            let title = vec![2u8; n];
+            let left = AtomicI64::new(1000);
+            let mut held = was.clone();
+            assert!(merge_page_fused(lo, at, &title, &mut held, &left).is_none(), "{lo:#x} {at} {n}");
+            assert_eq!(held, was);
+            assert_eq!(left.load(Ordering::Relaxed), 1000);
+        }
+    }
+
+    /// What SlaktarnVI's session had in a frame (400 pages with 190,000 runs
+    /// between them, a few bytes each), merged in two passes and in one: the
+    /// median of 31 frames.
+    #[test]
+    #[ignore = "a measurement: run it by name with --ignored --nocapture"]
+    fn how_long_a_frame_of_small_runs_takes_in_two_passes_and_in_one() {
+        use super::{merge_page_fused, word_runs_and_update};
+        use std::sync::atomic::AtomicI64;
+        const PAGES: usize = 400;
+        // 475 runs a page: a word in two changes, and a few more.
+        let was: Vec<u8> = (0..PAGES * 4096).map(|i| (i * 31 + i / 4096) as u8).collect();
+        let mut title = was.clone();
+        let mut runs_made = 0;
+        for page in 0..PAGES {
+            for word in (0..1024).step_by(2).take(475) {
+                title[page * 4096 + word * 4] ^= 0x80;
+                runs_made += 1;
+            }
+        }
+        let median = |mut times: Vec<std::time::Duration>| {
+            times.sort();
+            times[times.len() / 2].as_secs_f64() * 1e6
+        };
+        let (mut two, mut one, mut pass) = (Vec::new(), Vec::new(), Vec::new());
+        let mut found = [0usize; 3];
+        for _ in 0..31 {
+            let mut held = was.clone();
+            let began = std::time::Instant::now();
+            found[0] = 0;
+            for page in 0..PAGES {
+                let (t, h) = (&title[page * 4096..][..4096], &mut held[page * 4096..][..4096]);
+                let runs = word_runs(0x10_0000 + page * 4096, t, h);
+                let _copies = own_copies(page * 4096, &runs);
+                for &(r, m) in &runs {
+                    h[r..r + m].copy_from_slice(&t[r..r + m]);
+                }
+                found[0] += runs.len();
+            }
+            two.push(began.elapsed());
+            assert_eq!(held, title);
+
+            let mut held = was.clone();
+            let left = AtomicI64::new(1 << 40);
+            let began = std::time::Instant::now();
+            found[1] = 0;
+            for page in 0..PAGES {
+                let (t, h) = (&title[page * 4096..][..4096], &mut held[page * 4096..][..4096]);
+                found[1] += merge_page_fused(0x10_0000 + page * 4096, page * 4096, t, h, &left).expect("room").0.len();
+            }
+            one.push(began.elapsed());
+            assert_eq!(held, title);
+
+            let mut held = was.clone();
+            let began = std::time::Instant::now();
+            found[2] = 0;
+            for page in 0..PAGES {
+                let (t, h) = (&title[page * 4096..][..4096], &mut held[page * 4096..][..4096]);
+                found[2] += word_runs_and_update(0x10_0000 + page * 4096, t, h).len();
+            }
+            pass.push(began.elapsed());
+        }
+        assert_eq!(found, [runs_made; 3]);
+        eprintln!(
+            "  {PAGES} pages, {runs_made} runs: two passes {:.0} us; one pass {:.0} us (the pass alone, without the count of copies, {:.0} us)",
+            median(two),
+            median(one),
+            median(pass)
+        );
     }
 
     #[test]
@@ -6196,6 +6406,13 @@ impl Shadow {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
                 let words_under = crate::host::words_under();
+                if words_under
+                    && under_fused()
+                    && !crate::host::upcheck::on()
+                    && let Some(merged) = merge_page_fused(lo, at, title, held, left)
+                {
+                    return Ok(Some(merged));
+                }
                 let runs = if words_under { word_runs(lo, title, held) } else { changed_runs(title, held) };
                 let copies = if words_under {
                     runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m)).count() as i64
@@ -7533,6 +7750,67 @@ mod land_tests {
                 assert!(bytes(one.data as usize) == bytes(many.data as usize), "the CPU's side, round {round}");
             }
         }
+    }
+
+    /// The title's bytes put in under shader writes in one pass
+    /// ([`super::under_fused`]) and in two leave the same behind: the CPU's
+    /// side is title memory, the same runs are told to go up, and as many
+    /// copies of their own are taken from what is left. (Two copies of title
+    /// memory with the same bytes; with fewer left than a page can have, the
+    /// second is merged in two passes.)
+    #[test]
+    fn title_bytes_go_in_under_writes_the_same_in_one_pass_and_in_two() {
+        use super::{FUSED_PAGES, PAGE};
+        const PAGES: usize = 8;
+        const LEN: usize = PAGES * PAGE;
+        if !(crate::host::words_under() && super::under_fused()) || crate::host::upcheck::on() {
+            return; // switched off in this process
+        }
+        let merged = |left: usize| {
+            let title = memory(LEN, true);
+            let shadow = copy_of(title, LEN)?;
+            // SAFETY: the test's own memory.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+            // Short runs on every page (pairs), and two long ones (copies of
+            // their own).
+            for page in 0..PAGES {
+                for word in (page..1024).step_by(7) {
+                    bytes[page * PAGE + word * 4 + 1] = (word + page) as u8 | 1;
+                }
+            }
+            bytes[PAGE + 400..PAGE + 1000].fill(0x5a);
+            bytes[5 * PAGE + 2000..5 * PAGE + 2300].fill(0xa5);
+            shadow.pending.lock().unwrap().push((title, title + LEN));
+            shadow.has_pending.store(true, Ordering::Release);
+            let passes = FUSED_PAGES.load(Ordering::Relaxed);
+            let mut runs = left;
+            assert!(!shadow.merge_under_writes(title, LEN, &mut runs));
+            let passes = FUSED_PAGES.load(Ordering::Relaxed) - passes;
+            // SAFETY: the mapping of the CPU's side.
+            let held = unsafe { std::slice::from_raw_parts(shadow.data, LEN) }.to_vec();
+            let dirty = shadow.card.as_ref().expect("made with one").dirty.lock().unwrap().clone();
+            Some((bytes.to_vec(), held, dirty, left - runs, passes))
+        };
+        let Some((title, held, dirty, taken, passes)) = merged(4096) else {
+            return; // no host GPU
+        };
+        assert!(held == title, "the CPU's side, in one pass");
+        assert!(passes >= PAGES as u64, "{passes} pages went in in one pass");
+        assert_eq!(taken, 2, "the two long runs are copies of their own");
+        // Every word that is not zero is told, and no other.
+        let mut told = vec![false; LEN / 4];
+        for &(from, to) in &dirty {
+            assert!(from % 4 == 0 && to % 4 == 0 && from < to && to <= LEN, "{from:#x}-{to:#x}");
+            told[from / 4..to / 4].fill(true);
+        }
+        for (word, &told) in told.iter().enumerate() {
+            assert_eq!(told, title[word * 4..word * 4 + 4] != [0; 4], "word {word}");
+        }
+        // 15 left: a page can have 16, so none goes in in one pass.
+        let (title_two, held_two, dirty_two, taken_two, _) = merged(15).expect("as before");
+        assert!(title_two == title && held_two == held, "the CPU's side, in two passes");
+        assert_eq!(dirty_two, dirty);
+        assert_eq!(taken_two, taken);
     }
 
     /// Landings of one copy on several threads, the title writing dwords of
