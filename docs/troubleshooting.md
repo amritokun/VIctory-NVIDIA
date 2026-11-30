@@ -101,6 +101,37 @@ certutil -hashfile victory.exe SHA256
 
 You can also build it yourself from the source (see the [README](../README.md)).
 
+### "An Application Control policy has blocked this file" (error 4551)
+
+Windows 11's **Smart App Control** refuses to start programs that aren't
+signed and that it doesn't know yet. `victory.exe` isn't signed, and neither
+is a build of your own. When you build from source, Cargo's build scripts and
+test programs are new files every time, so a build can stop with:
+
+```
+error: failed to run custom build command for `victory-shader v0.1.0`
+Caused by:
+  could not execute process `...\build-script-build` (never executed)
+Caused by:
+  An Application Control policy has blocked this file. (os error 4551)
+```
+
+It's a setting of your PC, not a fault in the program. Its verdicts change
+over time, so the same commit may build one hour and be refused the next
+(#2972). To see whether it is on, in PowerShell:
+
+```
+Get-MpComputerStatus | Select-Object SmartAppControlState
+```
+
+`On` means it blocks. Smart App Control has no exceptions for single files.
+The only way past it is to turn it off, in Windows Security > App & browser
+control > Smart App Control settings. That removes a protection from your PC,
+so it's your call. Read what Windows says before you switch it off: on many
+Windows 11 builds it can't be turned back on without reinstalling Windows.
+Either way, only run a `victory.exe` whose SHA-256 matches the release page
+(see above).
+
 ## Controls
 
 ### The game doesn't react to the mouse
