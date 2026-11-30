@@ -851,6 +851,44 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         .push_back((started, Retired::Resource(object)));
 }
 
+/// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the
+/// queue as one ExecuteCommandLists per N of its runs (each run with its
+/// prelude) instead of one call for all, still followed by one signal (and,
+/// in order, one wait). Sent ahead (late wait), the cuts add to those of
+/// `VICTORY_JOIN_PARTS`.
+///
+/// (From readmet3xt-lab/foxhound, its pull request 30 by Ingenioeren after
+/// Belobug: on a 12 GB RDNA2 card near its memory budget the timing run
+/// (`VICTORY_GPU_TIMING`), which sends each list on its own, took 209 ms of
+/// card time a frame against 800-1250 ms for the same frames in one call:
+/// every call's memory has to be resident together, and a call that names
+/// more than fits is paged. Not measured here; for a card of 8 GB to try.)
+fn split_submit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SPLIT_SUBMIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            tracing::info!(runs_per_call = n, "submissions split into one ExecuteCommandLists per {n} runs (VICTORY_SPLIT_SUBMIT)");
+        }
+        n
+    })
+}
+
+/// Where a submission's `lists` lists are cut into calls: at `cuts` (those of
+/// `VICTORY_JOIN_PARTS`) and, with [`split_submit`] `n`, at the first list of
+/// every `n`th run (`firsts`: each run's first list), in order and each
+/// once, none at either end. `n` 0: `cuts` as they are.
+fn split_cuts(mut cuts: Vec<usize>, firsts: &[usize], n: usize, lists: usize) -> Vec<usize> {
+    if n == 0 {
+        return cuts;
+    }
+    cuts.extend(firsts.iter().copied().skip(n).step_by(n));
+    cuts.retain(|&c| c > 0 && c < lists);
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -1583,6 +1621,38 @@ mod tests {
         let recovered = start + Duration::from_secs(2);
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(42)), Some(Ok(42)));
         assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
+    }
+
+    /// A submission's lists are cut at the first list of every Nth run,
+    /// beside the cuts there were: in order, each once, none at an end; and
+    /// not at all with the switch off.
+    #[test]
+    fn a_submission_is_cut_at_every_nth_runs_first_list() {
+        use super::split_cuts;
+        // Five runs of 3, 1, 4, 2 and 2 lists.
+        let firsts = [0, 3, 4, 8, 10];
+        assert_eq!(split_cuts(Vec::new(), &firsts, 0, 12), Vec::<usize>::new());
+        assert_eq!(split_cuts(vec![4, 0, 12], &firsts, 0, 12), vec![4, 0, 12], "off: as they were");
+        assert_eq!(split_cuts(Vec::new(), &firsts, 1, 12), vec![3, 4, 8, 10]);
+        assert_eq!(split_cuts(Vec::new(), &firsts, 2, 12), vec![4, 10]);
+        assert_eq!(split_cuts(Vec::new(), &firsts, 3, 12), vec![8]);
+        assert_eq!(split_cuts(Vec::new(), &firsts, 5, 12), Vec::<usize>::new());
+        // Beside the cuts of joined parts: one that is also a run's, one
+        // that is not, and those at the ends go.
+        assert_eq!(split_cuts(vec![8, 4, 0, 12], &firsts, 2, 12), vec![4, 8, 10]);
+        // Every call holds whole runs, and all lists go once.
+        for n in 1..7 {
+            let cuts = split_cuts(Vec::new(), &firsts, n, 12);
+            let mut from = 0;
+            let mut sent = 0;
+            for to in cuts.iter().copied().chain([12]) {
+                assert!(from < to && firsts.contains(&from), "{n}: {from}..{to}");
+                assert!(firsts.iter().filter(|&&first| (from..to).contains(&first)).count() <= n, "{n}: {from}..{to}");
+                sent += to - from;
+                from = to;
+            }
+            assert_eq!(sent, 12, "{n}");
+        }
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -9170,6 +9240,10 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // `VICTORY_SPLIT_SUBMIT`: the same cut at every Nth run's first
+            // list as in order, so one call does not name a whole
+            // submission's memory at once.
+            let cuts = split_cuts(cuts, &firsts, split_submit(), lists.len());
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -9237,13 +9311,20 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // `VICTORY_SPLIT_SUBMIT`: where the one call for all is cut (only
+        // when the lists go as one group, not in a timing run).
+        let cuts = if groups.len() == 1 { split_cuts(Vec::new(), &firsts, split_submit(), lists.len()) } else { Vec::new() };
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(group);
+                let mut from = 0;
+                for to in cuts.iter().copied().chain([group.len()]) {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&group[from..to]);
+                    from = to;
+                }
                 self.card_sent();
                 let waited = self
                     .queue
