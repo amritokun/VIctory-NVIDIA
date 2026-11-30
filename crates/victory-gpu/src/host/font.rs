@@ -66,10 +66,23 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
-/// The bytes of a black and a white pixel of a swap chain's format.
+/// The bytes of a black and a white pixel of a swap chain's format. With HDR
+/// the white is the paper white in HDR10.
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+    static HDR_WHITE: std::sync::OnceLock<[u8; 4]> = std::sync::OnceLock::new();
     Some(match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
+        DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::on() => [
+            &[0, 0, 0, 0xC0],
+            HDR_WHITE.get_or_init(|| {
+                const M1: f32 = 0.159_301_76;
+                const M2: f32 = 78.843_75;
+                let y = (crate::hdr::paper_white() / 10_000.0).powf(M1);
+                let pq = ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.687_5 * y)).powf(M2);
+                let v = (pq * 1023.0).round() as u32;
+                (v | v << 10 | v << 20 | 3 << 30).to_le_bytes()
+            }),
+        ],
         DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
         // Halves of 0 and 1.
         DXGI_FORMAT_R16G16B16A16_FLOAT => [

@@ -73,7 +73,37 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
+    #[cfg(windows)]
+    victory_gpu::hdr::on_ask_again(suspend_and_resume);
     register(routines(), routine, context, registration)
+}
+
+/// Suspends the title as the console does and resumes it at once: the title
+/// asks for HDR again when it resumes. One at a time.
+#[cfg(windows)]
+fn suspend_and_resume() {
+    static BUSY: Mutex<()> = Mutex::new(());
+    let Ok(_busy) = BUSY.try_lock() else {
+        return;
+    };
+    let (constrain, suspend) = (constrained().clone(), routines().clone());
+    tracing::info!(
+        constrained = constrain.len(),
+        routines = suspend.len(),
+        "suspending and resuming the title, so it asks for HDR again"
+    );
+    let (done, waited) = std::sync::mpsc::channel();
+    let (c, s) = (constrain.clone(), suspend.clone());
+    std::thread::spawn(move || {
+        constrain_then_suspend(&c, &s);
+        let _ = done.send(());
+    });
+    // Its suspend routines wait for its threads; the console gives them a second.
+    let suspended = waited.recv_timeout(SUSPEND_DEADLINE * 5).is_ok();
+    for &(_, routine, context) in suspend.iter().chain(&constrain) {
+        routine(0, context as *mut c_void);
+    }
+    tracing::info!(suspended, "title resumed");
 }
 
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {

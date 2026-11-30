@@ -58,25 +58,41 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
+/// 1: enabled, with the host display's minimum, peak and full-frame
+/// luminance in `info`; 2: disabled, the title renders SDR.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    #[cfg(windows)]
+    let display = victory_gpu::hdr::enable();
+    #[cfg(not(windows))]
+    let display: Option<[f32; 3]> = None;
+    // Without HDR, an SDR display's range, chosen rather than measured: 0 to
+    // 100 nits (zeros would leave a title's tone mapping dividing by zero).
+    let [min, max, full_frame] = display.unwrap_or([0.0, 100.0, 100.0]);
     if !info.is_null() {
-        // An SDR display's range, chosen rather than measured: 0 to 100 nits
-        // (zeros would leave a title's tone mapping dividing by zero).
         // SAFETY: the title passes room for the structure or null.
         unsafe {
             info.write(HdrModeInfo {
-                min_tone_map_luminance: 0.0,
-                max_tone_map_luminance: 100.0,
-                max_full_frame_tone_map_luminance: 100.0,
+                min_tone_map_luminance: min,
+                max_tone_map_luminance: max,
+                max_full_frame_tone_map_luminance: full_frame,
             });
         }
     }
-    2
+    if display.is_none() {
+        tracing::info!(
+            preference,
+            "HDR mode: disabled (SDR presentation; HDR on in Windows and not VICTORY_HDR=0: HDR10)"
+        );
+        return 2;
+    }
+    tracing::info!(
+        preference,
+        min,
+        max,
+        full_frame,
+        "HDR mode: enabled (HDR10 presentation)"
+    );
+    1
 }
 
 /// `XDisplayHdrModeInfo`, in nits.
@@ -281,6 +297,9 @@ mod tests {
 
     #[test]
     fn sdr_and_display_deferrals() {
+        // SDR asked for: the PC that runs the tests can show HDR.
+        // SAFETY: the tests that ask for HDR mode set the same value.
+        unsafe { std::env::set_var("VICTORY_HDR", "0") };
         type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
         assert_eq!(
             method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
@@ -334,6 +353,9 @@ mod hdr {
     /// is SDR and the info is written.
     #[test]
     fn hdr_info_is_written_for_sdr() {
+        // SDR asked for: the PC that runs the tests can show HDR.
+        // SAFETY: the tests that ask for HDR mode set the same value.
+        unsafe { std::env::set_var("VICTORY_HDR", "0") };
         assert_layout!(HdrModeInfo, 12, {
             min_tone_map_luminance: 0,
             max_tone_map_luminance: 4,

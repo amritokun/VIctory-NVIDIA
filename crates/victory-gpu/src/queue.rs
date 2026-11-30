@@ -1274,6 +1274,24 @@ extern "system" fn present(
     if !behind::on() {
         release_at_present(this);
     }
+    #[cfg(windows)]
+    if crate::hdr::output() != crate::hdr::Output::Sdr {
+        for (i, space) in crate::hdr::PLANE_SPACES
+            .iter()
+            .enumerate()
+            .take(planes as usize)
+        {
+            let at = plane_parameters
+                .cast::<RetailPlane>()
+                .wrapping_add(i)
+                .cast::<u8>()
+                .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+            let mut bytes = [0; 4];
+            if crate::host::read_into(at, &mut bytes) {
+                space.store(u32::from_ne_bytes(bytes), Ordering::Relaxed);
+            }
+        }
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);

@@ -2419,6 +2419,9 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
     pub overlay: Option<(&'a ID3D12Resource, u32)>,
+    /// The scene without the interface, in the back buffer's size and
+    /// format: with HDR, the game's HDR10 scene plane.
+    pub hudless: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
 }
 
@@ -2445,7 +2448,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     // Where the interface is no plane of its own (Series X): the copy of
     // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let hudless = if planes.overlay.is_none() && planes.hudless.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
         once!(warn, "DLSS Frame Generation: present_begins: Streamline or its functions not set");
         return None;
@@ -2509,6 +2512,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         if let Some((over, over_state)) = planes.overlay {
             resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
             resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+        } else if let Some((scene, scene_state)) = planes.hudless {
+            resources.push((abi::Resource::texture(scene.as_raw(), scene_state), abi::BUFFER_HUDLESS_COLOR, planes.size));
+            HUD_COUNTS[HUD_TAGGED].fetch_add(1, Relaxed);
         } else if let Some(copy) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
@@ -2535,7 +2541,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             output = ?camera.output,
             back_buffer = ?planes.size,
             interface_plane = planes.overlay.is_some(),
-            interface_free_copy = hudless.is_some(),
+            interface_free_copy = hudless.is_some() || planes.hudless.is_some(),
             depth_state = format_args!("{:#x}", resources[0].0.state),
             motion_state = format_args!("{:#x}", resources[1].0.state),
             near = constants.camera_near,

@@ -59,6 +59,8 @@ mod gpudetile;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
+pub mod hdr;
+#[cfg(windows)]
 pub mod heap_hooks;
 #[cfg(windows)]
 mod host;

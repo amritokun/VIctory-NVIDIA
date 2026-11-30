@@ -13584,6 +13584,25 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// HDR10 on the 10-bit swap chain while the title renders HDR, and SDR again
+/// once it renders SDR.
+fn colour_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    static HDR10: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let hdr10 = crate::hdr::on() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if !hdr10 && !HDR10.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    HDR10.store(hdr10, Ordering::Relaxed);
+    let space = if hdr10 {
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    } else {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    };
+    // SAFETY: a live swap chain.
+    let (support, set) = unsafe { (swap_chain.CheckColorSpaceSupport(space).unwrap_or(0), swap_chain.SetColorSpace1(space)) };
+    tracing::info!(space = space.0, support, ?set, "HDR: the swap chain's colour space (12: HDR10; support 1: presentable)");
+}
+
 /// The number of back buffers in the swap chain.
 ///
 /// 8 buffers prevent buffer starvation in DXGI flip-discard mode when
@@ -14488,6 +14507,7 @@ impl Host {
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        let hdr = crate::hdr::on();
         let base_view = crate::compose::view(&desc);
         let over = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
@@ -14495,10 +14515,11 @@ impl Host {
             Some((over, D3D12_RESOURCE_STATES(over_state as i32), crate::compose::view(&over_desc)?))
         });
         // The composer's work: the base plane's view format, and the overlay
-        // if there is one (both must be views a shader can read).
+        // if there is one (both must be views a shader can read). With HDR it
+        // draws every frame, as HDR10.
         let planes = match (base_view, over) {
             (Some(base_fmt), Some(over)) => Some((base_fmt, Some(over))),
-            (Some(base_fmt), None) if !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
+            (Some(base_fmt), None) if hdr || !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
             _ => None,
         };
         // A single plane the swap chain cannot take as it is (a sampleable
@@ -14511,13 +14532,29 @@ impl Host {
         // 8-bit back buffer under a 10-bit or float scene bands its gradients.
         // A scene the swap chain cannot take as it is (R9G9B9E5) still composes,
         // into half floats.
-        let format = swap_format(desc.Format)
-            .or((planes.is_some() || single.is_some()).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        let format = if hdr && planes.is_some() {
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+        } else {
+            swap_format(desc.Format)
+                .or((planes.is_some() || single.is_some()).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT))
+        };
         let Some(format) = format else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        // The game's HDR planes: the SDR interface first, the HDR10 scene
+        // second. The output takes the scene's size, the picture size that is
+        // set, and the composer scales the interface into it.
+        let hdr_scene = overlay.filter(|_| {
+            let [first, second] = crate::hdr::PLANE_SPACES
+                .each_ref()
+                .map(|s| s.load(Ordering::Relaxed));
+            let pq = |s| s == 12 || s == 14;
+            crate::hdr::output() != crate::hdr::Output::Sdr && pq(second) && !pq(first)
+        });
+        // SAFETY: a live overlay resource.
+        let size = hdr_scene.map_or(desc, |(scene, _)| unsafe { scene.GetDesc() });
+        let (width, height) = (size.Width as u32, size.Height);
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() {
@@ -14531,11 +14568,13 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.as_ref().is_none_or(|c| c.format() != format) {
+        if planes.is_some()
+            && p.composer.as_ref().is_none_or(|c| c.format() != format || c.output() != crate::hdr::output())
+        {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                 };
                 made
             } else {
@@ -14547,7 +14586,7 @@ impl Host {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                 }
             }
         }
@@ -14569,6 +14608,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    colour_space(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
@@ -14591,7 +14631,7 @@ impl Host {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                 }
             }
         }
@@ -14674,7 +14714,7 @@ impl Host {
                         // The mutex goes back first: the fallback present locks it again.
                         drop(presentation);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame, video);
+                        return overlay.and_then(|_| self.present_planes(texture, state_u32, None, frame, video));
                     }
                     // Once for two planes, once for one plane placed.
                     static ONCE: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
@@ -14838,6 +14878,10 @@ impl Host {
             }
             // Sampled-slot bitmask readback + GPU clear (once every SWEEP_EVERY frames).
             let sampled_copied = crate::sampled::on_present(self, list, frame);
+            // With HDR10 output, the game's HDR10 scene plane is the scene without
+            // the interface, in the back buffer's size and format.
+            let hudless =
+                hdr_scene.filter(|_| composed && crate::hdr::output() == crate::hdr::Output::Hdr10);
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps). `video`
             // is the class decided at this title present, not one sampled
@@ -14848,8 +14892,9 @@ impl Host {
                 list,
                 [width, height],
                 format,
-                (texture, state_u32),
-                composed && overlay.is_some(),
+                hudless.unwrap_or((texture, state_u32)),
+                (composed && overlay.is_some() && crate::hdr::output() == crate::hdr::Output::Sdr)
+                    || hudless.is_some(),
                 video,
             );
             copy.close();
@@ -14893,7 +14938,8 @@ impl Host {
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state_u32),
-                    overlay: overlay.filter(|_| composed),
+                    overlay: overlay.filter(|_| composed && crate::hdr::output() == crate::hdr::Output::Sdr),
+                    hudless,
                     size: [width, height],
                 },
                 video,
@@ -15056,6 +15102,7 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            colour_space(&swap_chain, format);
             no_alt_enter(&swap_chain, hwnd);
             let copy = self.new_list()?;
             copy.close();
