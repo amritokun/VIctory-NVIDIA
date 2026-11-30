@@ -37,6 +37,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
+use crate::preload_options;
+
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
@@ -174,10 +176,25 @@ struct Item {
 }
 
 impl Item {
-    /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
+    /// The PC's cards and CPU thread counts are found at the first look.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
-        if self.var == ADAPTER { adapters() } else { self.values }
+        match self.var {
+            ADAPTER => adapters(),
+            preload_options::JOBS => preload_job_values(),
+            _ => self.values,
+        }
     }
+}
+
+fn preload_job_values() -> &'static [(&'static str, &'static str)] {
+    static NUMBERS: OnceLock<Vec<String>> = OnceLock::new();
+    static VALUES: OnceLock<Vec<(&str, &str)>> = OnceLock::new();
+    VALUES.get_or_init(|| {
+        let numbers = NUMBERS.get_or_init(|| {
+            (1..=preload_options::worker_limit()).map(|jobs| jobs.to_string()).collect()
+        });
+        numbers.iter().map(|number| (number.as_str(), number.as_str())).collect()
+    })
 }
 
 /// The card the game runs on (`VICTORY_ADAPTER`, a part of its name; empty: the one the monitor
@@ -293,12 +310,25 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // Beside the PRELOAD SHADERS action that uses them.
+    Item { var: preload_options::JOBS, label: "PRECOMPILE CPU THREADS", values: &[], live: false },
+    Item { var: preload_options::PIPELINES, label: "PIPELINES TO PRECOMPILE", values: &[("used", "PREVIOUSLY USED"), ("all", "ALL KNOWN")], live: false },
 ];
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        preload_options::JOBS => [
+            "PARALLEL WORKERS FOR SHADER AND PIPELINE PRECOMPILATION.",
+            "DEFAULTS TO 16, LIMITED TO AVAILABLE LOGICAL CPUS.",
+            "TAKES EFFECT THE NEXT TIME YOU PRECOMPILE.",
+        ],
+        preload_options::PIPELINES => [
+            "PREVIOUSLY USED (DEFAULT): SKIPS WITHOUT USAGE RECORDS.",
+            "ALL KNOWN: PRECOMPILES EVERY KNOWN PIPELINE.",
+            "TAKES EFFECT THE NEXT TIME YOU PRECOMPILE.",
+        ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -941,10 +971,11 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
-                    String::new()
-                } else {
-                    v
+                match i.var {
+                    preload_options::JOBS => preload_options::worker_count(v.trim().parse().ok()).to_string(),
+                    preload_options::PIPELINES => preload_options::launcher_scope(Some(&v)).to_owned(),
+                    "VICTORY_VEHICLE_AUTO_CENTER" if v != "1" => String::new(),
+                    _ => v,
                 }
             })
             .collect();
@@ -1416,8 +1447,12 @@ impl Menu {
     /// menu without the save lines, and lost them. The save lines stay (and restart, preload).
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
-        if self.save() && live(&ITEMS[i]) {
-            self.note = "SAVED. ON NOW".to_owned();
+        if self.save() {
+            if live(&ITEMS[i]) {
+                self.note = "SAVED. ON NOW".to_owned();
+            } else if matches!(ITEMS[i].var, preload_options::JOBS | preload_options::PIPELINES) {
+                self.note = "SAVED. APPLIES THE NEXT TIME YOU PRECOMPILE".to_owned();
+            }
         }
     }
 
@@ -1993,6 +2028,22 @@ mod tests {
         assert!(text.lines().any(|line| line == "VICTORY_MENU_DLSS=quality"));
         assert!(text.lines().any(|line| line == "VICTORY_MENU_FPS=60"));
 
+        let jobs = ITEMS.iter().position(|i| i.var == preload_options::JOBS).expect("in the menu");
+        let pipelines = ITEMS.iter().position(|i| i.var == preload_options::PIPELINES).expect("in the menu");
+        menu.values[jobs] = "1".to_owned();
+        menu.values[pipelines] = "used".to_owned();
+        menu.started = menu.values.clone();
+        menu.change_and_save(jobs, -1);
+        menu.change_and_save(pipelines, 1);
+        assert_eq!(menu.note, "SAVED. APPLIES THE NEXT TIME YOU PRECOMPILE");
+        let text = std::fs::read_to_string(home.join("victory-settings.txt")).unwrap();
+        let limit = preload_options::worker_limit();
+        assert_eq!(menu.values[jobs], limit.to_string());
+        if limit > 1 {
+            assert!(text.lines().any(|line| line == format!("{}={limit}", preload_options::JOBS)));
+        }
+        assert!(text.lines().any(|line| line == "VICTORY_PRELOAD_PIPELINES=all"));
+
         // Every note fits the box and has its letters.
         for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
@@ -2206,7 +2257,8 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let values = ITEMS.iter().map(|item| item.values.first().map_or("", |value| value.0).to_owned()).collect();
+        let mut menu = Menu { values, started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {

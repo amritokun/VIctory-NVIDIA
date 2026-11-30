@@ -450,13 +450,13 @@ enum Command {
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
-        /// Threads and processes for each of its steps, to leave the rest of
-        /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
-        /// own: every core to translate, two thirds of them to make).
+        /// Threads and processes for each step, capped at the available logical CPUs
+        /// (default: `VICTORY_PRELOAD_JOBS`, otherwise 16).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Only the pipelines earlier runs drew with. This is also the
-        /// default when an earlier run has written a used-pipeline list.
+        /// Only the pipelines earlier runs drew with. The F1 menu defaults to
+        /// this scope. With no scope set, direct calls use the recorded list
+        /// when it contains enough pipelines.
         #[arg(long, conflicts_with = "all")]
         used: bool,
         /// Warm every known pipeline, even when a used-pipeline list exists.
@@ -694,29 +694,31 @@ fn main() -> Result<()> {
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
-            // The launcher and the F1 menu's restart pass it as a switch.
-            let jobs = jobs
-                .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
-                .filter(|&n| n > 0);
-            if let Some(n) = jobs {
-                println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
-            }
+            use victory_hle::preload_options;
+            let jobs = jobs.or_else(|| std::env::var(preload_options::JOBS).ok()?.trim().parse().ok());
+            let jobs = preload_options::worker_count(jobs);
+            println!("Preloading on {jobs} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
-            let recorded = warm::used_pipelines_recorded()?;
-            let used = preload_used(used, all, recorded);
+            translate::precompile(paths, Some(jobs))?;
+            let (any_recorded, enough_recorded) = warm::used_pipelines_recorded()?;
+            let saved = std::env::var(preload_options::PIPELINES).ok();
+            let used = preload_used(used, all, enough_recorded, saved.as_deref());
+            if used && !any_recorded {
+                println!("Pipeline warm-up skipped: no pipelines used by earlier runs have been recorded.");
+                return Ok(());
+            }
             println!(
                 "Pipeline warm-up: {}",
                 if used {
                     "only pipelines used by earlier runs (--all warms every known pipeline)"
-                } else if recorded {
-                    "every known pipeline (--all)"
+                } else if all || saved.as_deref() == Some("all") {
+                    "every known pipeline"
                 } else {
-                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
+                    "every known pipeline (too few previously used pipelines; use --used to limit the warm-up)"
                 }
             );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            warm::run(Some(jobs), None, false, used, None)?;
+            warm::into_library(Some(jobs), used)
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
@@ -856,8 +858,13 @@ fn report_policy_violations<P: AsRef<Path>>(
 }
 
 #[cfg(windows)]
-fn preload_used(requested: bool, all: bool, recorded: bool) -> bool {
-    !all && (requested || recorded)
+fn preload_used(used: bool, all: bool, recorded: bool, saved: Option<&str>) -> bool {
+    match (used, all, saved) {
+        (_, true, _) => false,
+        (true, _, _) | (_, _, Some("used")) => true,
+        (_, _, Some("all")) => false,
+        _ => recorded,
+    }
 }
 
 /// Paths given on the command line, or the configured game + test titles.
@@ -1060,11 +1067,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn preload_prefers_used_pipelines_once_a_list_exists() {
-        assert!(!super::preload_used(false, false, false));
-        assert!(super::preload_used(false, false, true));
-        assert!(super::preload_used(true, false, false));
-        assert!(!super::preload_used(false, true, true));
-        assert!(!super::preload_used(true, true, true));
+        assert!(!super::preload_used(false, false, false, None));
+        assert!(super::preload_used(false, false, true, None));
+        assert!(super::preload_used(true, false, false, Some("all")));
+        assert!(!super::preload_used(false, true, true, Some("used")));
+        assert!(super::preload_used(false, false, false, Some("used")));
+        assert!(!super::preload_used(false, false, true, Some("all")));
+        assert!(!super::preload_used(true, true, true, None));
     }
 
     #[cfg(windows)]

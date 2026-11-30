@@ -268,6 +268,13 @@ foreach ($k in $moreSettings.Keys) {
     if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
     if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
 }
+foreach ($key in 'VICTORY_PRELOAD_JOBS', 'VICTORY_PRELOAD_PIPELINES') {
+    if (-not $settings.Contains($key)) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if ($value) { $settings[$key] = $value }
+    }
+}
+if ($settings.VICTORY_PRELOAD_PIPELINES -cne 'all') { $settings.VICTORY_PRELOAD_PIPELINES = 'used' }
 # A held mouse that is not put back in the middle stops at the window's edge, and with it the turning.
 if ($settings.VICTORY_MOUSE_CAPTURE -eq '1' -and -not $settings.Contains('VICTORY_MOUSE_WARP')) { $settings.VICTORY_MOUSE_WARP = '1' }
 # Mouse and keyboard (F1, MOUSE AND KEYBOARD), as victory.exe play does it (play.rs): the keys and
