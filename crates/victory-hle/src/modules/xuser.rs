@@ -57,7 +57,23 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Player";
+
+/// Sanitizes a requested gamertag to Xbox rules: ASCII alphanumeric and spaces,
+/// at most 15 characters, trimmed, defaulting to `"Player"` when empty.
+fn sanitize_gamertag(raw: &str) -> String {
+    let kept: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').collect();
+    let asked: String = kept.trim().chars().take(15).collect();
+    let asked = asked.trim_end();
+    if asked.is_empty() { "Player".to_owned() } else { asked.to_owned() }
+}
+
+/// The user's name (`VICTORY_GAMERTAG`, `"Player"` when unset): letters,
+/// digits and spaces, at most 15 characters, as a console's gamertag.
+/// Ported from `readmet3xt-lab/foxhound`.
+fn gamertag() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| sanitize_gamertag(&std::env::var("VICTORY_GAMERTAG").unwrap_or_default()))
+}
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -169,7 +185,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => gamertag(),
     };
     put_string(text, size, buffer, used)
 }
@@ -633,6 +649,15 @@ mod tests {
             xasync::XAsyncGetStatus(&mut block, true),
             FAILED_TO_GET_TOKEN
         );
+    }
+
+    #[test]
+    fn gamertag_sanitizes_to_xbox_rules() {
+        assert_eq!(sanitize_gamertag(""), "Player");
+        assert_eq!(sanitize_gamertag("   !!!   "), "Player");
+        assert_eq!(sanitize_gamertag("  Night Runner 01!  "), "Night Runner 01");
+        assert_eq!(sanitize_gamertag("A very long name past fifteen"), "A very long nam");
+        assert_eq!(sanitize_gamertag("Runner99"), "Runner99");
     }
 
     /// The user owns every input device `gameinput` hands out, and no other.

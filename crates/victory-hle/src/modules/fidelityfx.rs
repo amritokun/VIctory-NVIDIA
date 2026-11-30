@@ -145,9 +145,19 @@ macro_rules! once {
 
 mod pc;
 
+/// Whether the title's FidelityFX goes through the functions here: DLSS or
+/// frame generation (Streamline serving), the PC upscaler, or
+/// `VICTORY_FSR_RESET=1` (our dispatch resets the history, on the contexts
+/// our creation noted). One answer for an import ([`Interpose`]) and a
+/// `GetProcAddress` lookup ([`wrap`]) alike: a title that imports some of
+/// the API and looks the rest up must not have half of it bypass ours.
+fn interposing() -> bool {
+    streamline::serving() || pc::active() || fsr_reset()
+}
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
-/// DLSS or frame generation is on, keeping what `inner` binds them to (the
-/// title's own DLL) for them to call; otherwise binds as `inner` does.
+/// [`interposing`], keeping what `inner` binds them to (the title's own
+/// DLL) for them to call; otherwise binds as `inner` does.
 pub struct Interpose<'a> {
     pub inner: &'a dyn ImportResolver,
 }
@@ -155,7 +165,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::active()) {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !interposing() {
             return found;
         }
         match (&found, symbol) {
@@ -173,7 +183,7 @@ impl ImportResolver for Interpose<'_> {
 /// `GetProcAddress` (`modules::kernel`), so that a title that looks the
 /// API up rather than importing it is served the same.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+    if address == 0 || !dll.eq_ignore_ascii_case(LOADER_DLL) || !interposing() {
         return address;
     }
     interpose(name, address).unwrap_or(address)
@@ -372,6 +382,24 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let d = unsafe { asked.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
+    // `VICTORY_FSR_RESET=1`: the title's own upscaling runs with its history
+    // reset on every dispatch (no temporal accumulation), so stale history
+    // cannot stay on screen as trails; frame generation still reads the
+    // dispatch as the title made it.
+    // Ported from `readmet3xt-lab/foxhound@6c67166` (PR #32, Ingenioeren).
+    let own = || {
+        if !fsr_reset() {
+            return own();
+        }
+        // SAFETY: the title's description, read above as an upscaling; the
+        // flag is put back after the title's own dispatch has read it.
+        let at = unsafe { &raw mut (*asked.cast::<DispatchUpscale>()).reset };
+        let was = unsafe { at.read() };
+        unsafe { at.write(1) };
+        let r = own();
+        unsafe { at.write(was) };
+        r
+    };
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
         Taken::Noted => own(),
@@ -395,6 +423,18 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             own()
         }
     }
+}
+
+/// `VICTORY_FSR_RESET=1` (read once, off by default).
+fn fsr_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_RESET").as_deref() == Ok("1");
+        if on {
+            tracing::info!("FidelityFX: the title's own upscaling runs with its history reset every frame (VICTORY_FSR_RESET=1)");
+        }
+        on
+    })
 }
 
 /// Each reason the title's own upscaling ran instead, once.
@@ -555,15 +595,55 @@ mod tests {
         }
     }
 
-    /// A lookup by name is left alone where an import would be: without
-    /// Streamline serving, for other DLLs and for a missing export.
+    /// A lookup by name is left alone where an import would be: with nothing
+    /// putting the API through ours, for other DLLs and for a missing export.
     #[test]
     fn lookups_by_name_bind_as_imports_do() {
-        if streamline::serving() {
+        if interposing() {
             return;
         }
         assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0x1234), 0x1234);
         assert_eq!(wrap("other.dll", "ffxDispatch", 0x1234), 0x1234);
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0), 0);
+    }
+
+    /// `VICTORY_FSR_RESET=1` alone puts the API looked up by name through
+    /// ours as it does an import: a `GetProcAddress`ed `ffxDispatch` gave the
+    /// title's own, which never reset the history, and a looked-up
+    /// `ffxCreateContext` left the context unnoted, so even an imported
+    /// dispatch on it ran unreset. Run in a child process: the switch is
+    /// read once.
+    #[test]
+    fn reset_alone_serves_lookups_as_imports() {
+        const CHILD: &str = "VICTORY_FSR_RESET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::fidelityfx::tests::reset_alone_serves_lookups_as_imports"])
+                .env(CHILD, "1")
+                .env("VICTORY_FSR_RESET", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            // (A name that matched nothing would pass with no test run.)
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            return;
+        }
+        assert!(interposing());
+        let name = |n: &str| ImportSymbol::Name { hint: 0, name: n.into() };
+        let imported = Interpose { inner: &Fixed };
+        for n in NAMES {
+            let looked_up = wrap(LOADER_DLL, n, 0x1234);
+            assert_ne!(looked_up, 0x1234, "{n}");
+            assert_eq!(
+                imported.resolve(LOADER_DLL, &name(n)),
+                Resolution::Found { address: looked_up, provenance: Provenance::Hle },
+                "{n}"
+            );
+        }
+        assert_eq!(wrap(LOADER_DLL, "ffxCreateContext", 0x1234), ffxCreateContext as *const () as usize);
+        assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0x1234), ffxDispatch as *const () as usize);
+        assert_eq!(wrap("other.dll", "ffxDispatch", 0x1234), 0x1234);
+        assert_eq!(wrap(LOADER_DLL, "ffxGetVersion", 0x1234), 0x1234);
         assert_eq!(wrap(LOADER_DLL, "ffxDispatch", 0), 0);
     }
 
