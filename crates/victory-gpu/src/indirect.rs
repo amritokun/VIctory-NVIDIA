@@ -982,11 +982,15 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                // (Every parameter bound, as the host does: a card may drop a
+                // dispatch with a view it names unset.)
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, 0];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(5, differs_gpu);
                 warp.list.Dispatch(PIECES, 1, 1);
             }
             warp.submit_and_wait();
@@ -1067,8 +1071,13 @@ void main() {
                 warp.list.SetComputeRootUnorderedAccessView(2, h_single_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, d_single_gpu);
                 for &(piece, out_slot) in pairs {
-                    let constants = [piece, SKEW, size as u32, 1u32, out_slot * 4, mode];
-                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    // (Every constant and parameter the root signature has
+                    // is set: a card may drop a dispatch that leaves one out.
+                    // No marks: modes 8, 16 and 32 are not asked for.)
+                    let constants = [piece, SKEW, size as u32, 1u32, out_slot * 4, mode, 0];
+                    warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                    warp.list.SetComputeRootUnorderedAccessView(4, d_single_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(5, d_single_gpu);
                     warp.list.Dispatch(1, 1, 1);
                 }
                 for (i, &(piece, out_slot)) in pairs.iter().enumerate() {
@@ -1111,6 +1120,84 @@ void main() {
         run_both(&mut warp, scattered, 2);
     }
 
+    /// The pages shaders mark (`host::written_compare`): told 8, the compare
+    /// leaves a piece whose page is unmarked unhashed and unflagged (counted
+    /// as skipped); told 16 it hashes all and counts a changed piece whose
+    /// page is unmarked (a miss); told 32 it clears the pages' marks and does
+    /// nothing else. Pages are numbered from the constant of piece 0.
+    #[test]
+    fn warp_card_compare_follows_the_pages_shaders_mark() {
+        let Some(gpu) = WarpHarness::new() else { return };
+        check_card_written(gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn hardware_card_compare_follows_the_pages_shaders_mark() {
+        let gpu = WarpHarness::on(false).expect("a hardware D3D12 adapter");
+        check_card_written(gpu);
+    }
+
+    fn check_card_written(mut warp: WarpHarness) {
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        const PAGE0: u32 = 5;
+        let size = PIECE * PIECES as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        // `SKIPPED_AT` and `MISSED_AT` in the shader.
+        let (_counters, counters_ptr, counters_gpu) = warp.shared_buffer(crate::host::WRITTEN_COUNTERS_BYTES);
+        let (_written, written_ptr, written_gpu) = warp.shared_buffer(4 * u64::from(PAGE0 + PIECES + 1));
+        let content: Vec<u8> = (0..size).map(|i| (i * 13 + i / 509) as u8).collect();
+        // SAFETY (each): inside the mappings.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let mark = |page: u32, value: u32| unsafe { written_ptr.cast::<u32>().add(page as usize).write_volatile(value) };
+        let marked = |page: u32| unsafe { written_ptr.cast::<u32>().add(page as usize).read_volatile() };
+        let counter = |k: usize| unsafe { counters_ptr.add(4 * k).cast::<u32>().read_volatile() };
+        let set = |at: usize, value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 4] {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                for piece in 0..PIECES as usize {
+                    differs_ptr.cast::<u32>().add(piece).write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, PAGE0];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, counters_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(5, written_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            [0, 1, 2, 3].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() } & 1)
+        };
+        // The hashes first; nothing marked yet.
+        run(&mut warp, 0);
+        // Pieces 1 and 2 changed, only page 1 marked: skipping (8) flags 1 and
+        // leaves 2 (and 0, 3) unhashed.
+        set(PIECE + 100, content[PIECE + 100] ^ 0x5a);
+        set(2 * PIECE + 100, content[2 * PIECE + 100] ^ 0x5a);
+        mark(PAGE0 + 1, 1);
+        assert_eq!(run(&mut warp, 2 | 8), [0, 1, 0, 0]);
+        assert_eq!(counter(0), 3, "three pieces left unhashed");
+        // Checking (16): all hashed; piece 2 changed with its page unmarked is
+        // a miss (piece 1 was hashed anew by the run before: unchanged now).
+        assert_eq!(run(&mut warp, 2 | 16), [0, 0, 1, 0]);
+        assert_eq!(counter(1), 1, "one miss");
+        // Clearing (32): the marks of the span go, and no result is written (the
+        // 7s stay, bit 0 set).
+        assert_eq!(run(&mut warp, 32), [1, 1, 1, 1]);
+        assert_eq!((marked(PAGE0 + 1), marked(PAGE0)), (0, 0));
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another
@@ -1139,11 +1226,19 @@ void main() {
                     gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    // (Ours binds every parameter, as the host does: a card may drop a
+                    // dispatch with a view it names unset. Another source binds its own.)
+                    if !walked_alone && std::ptr::eq(source, crate::host::CARD_COMPARE) {
+                        for p in 4..=6 {
+                            gpu.list.SetComputeRootUnorderedAccessView(p, differs.GetGPUVirtualAddress());
+                        }
+                    }
                     for _ in 0..rounds {
                         for pass in 0..passes {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
-                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1];
-                            gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1, 0, 0, 0, 0];
+                            let n = if std::ptr::eq(source, crate::host::CARD_COMPARE) { 10 } else { 6 };
+                            gpu.list.SetComputeRoot32BitConstants(0, n, constants.as_ptr().cast(), 0);
                             gpu.list.Dispatch(if walked_alone { pieces.div_ceil(64) } else { pieces }, 1, 1);
                         }
                         crate::barstat::rb(&gpu.list, &[D3D12_RESOURCE_BARRIER {

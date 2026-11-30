@@ -155,6 +155,18 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
             bytes.push(0);
         }
+        // So is whether programs mark the pages they write
+        // (`VICTORY_MARK_WRITES=1`, `SLOT_WRITTEN`): only while it is on, as
+        // above. And `VICTORY_MARK_WHY=1`, which says why on stderr as it
+        // translates: only a translation made anew says it.
+        if victory_shader::emit::mark_writes() {
+            bytes.extend_from_slice(b"VICTORY_MARK_WRITES=1");
+            bytes.push(0);
+            if std::env::var_os("VICTORY_MARK_WHY").is_some_and(|v| v == "1") {
+                bytes.extend_from_slice(b"VICTORY_MARK_WHY=1");
+                bytes.push(0);
+            }
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
@@ -466,9 +478,9 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Exact VSH1 serialized size: ten fixed words, byte payloads and records.
+/// Exact VSH1 serialized size: eleven fixed words, byte payloads and records.
 fn encoded_len(s: &HostShader) -> usize {
-    40 + s.dxil.len()
+    44 + s.dxil.len()
         + 16 * s.user_data.len()
         + 16 * s.samplers.len()
         + 40 * s.static_samplers.len()
@@ -536,6 +548,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, u32::from(s.marks_writes));
     out
 }
 
@@ -610,6 +623,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let marks_writes = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -620,6 +638,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        marks_writes,
     })
 }
 
@@ -654,6 +673,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            marks_writes: true,
         }
     }
 
@@ -837,7 +857,7 @@ mod tests {
         empty.root_srvs.clear();
         empty.root_uavs.clear();
         empty.root_indexed_views.clear();
-        assert_eq!(encoded_len(&empty), 40);
+        assert_eq!(encoded_len(&empty), 44);
         assert_eq!(decode(&encode(&empty)), Some(empty));
     }
 
@@ -939,6 +959,9 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            // The pages shaders mark written: keyed only when on (`build`).
+            "VICTORY_MARK_WRITES",
+            "VICTORY_MARK_WHY",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

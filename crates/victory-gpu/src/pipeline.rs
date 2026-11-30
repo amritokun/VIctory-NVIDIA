@@ -171,6 +171,8 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
+                // (Named in what the translator says of its marks, `VICTORY_MARK_WHY`.)
+                victory_shader::emit::set_mark_label(&self.hash);
                 let done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as

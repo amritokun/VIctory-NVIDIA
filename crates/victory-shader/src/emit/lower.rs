@@ -68,6 +68,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::marks_writes`].
+    pub marks_writes: bool,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -376,6 +378,12 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// [`super::shader::SLOT_WRITTEN`]: a store or atomic to title memory
+    /// that is not a buffer access; buffer stores and atomics marked, and
+    /// those that could not be.
+    other_stores: bool,
+    marked: u32,
+    unmarked: u32,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -1225,6 +1233,15 @@ impl<'a> Lower<'a> {
             }
             _ => false,
         });
+        // Stores and atomics to title memory that are not buffer accesses (by
+        // address, scalar): a program with one does not mark all it writes
+        // ([`super::shader::SLOT_WRITTEN`]).
+        let other_stores = insts().any(|i| {
+            let n = i.name();
+            matches!(i.fields, Fields::Flat { .. } | Fields::Smem { .. })
+                && (n.contains("store") || n.contains("atomic"))
+                && !n.contains("scratch")
+        });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -1569,6 +1586,9 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            other_stores,
+            marked: 0,
+            unmarked: 0,
             src0: None,
             console_lanes,
             split_lds,
@@ -2448,6 +2468,17 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        // Every store to title memory marked ([`super::shader::SLOT_WRITTEN`]).
+        let marks_writes = super::shader::mark_writes() && self.marked > 0 && self.unmarked == 0 && !self.other_stores;
+        if super::shader::mark_writes() && (self.marked > 0 || self.unmarked > 0 || self.other_stores) {
+            super::shader::mark_why(format_args!(
+                "{} stores marked, {} not{}: {}",
+                self.marked,
+                self.unmarked,
+                if self.other_stores { ", and stores by address or scalar" } else { "" },
+                if marks_writes { "marks all it writes" } else { "compared whole" },
+            ));
+        }
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet_refuse {
@@ -2465,6 +2496,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            marks_writes,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -13021,6 +13053,7 @@ impl<'a> Lower<'a> {
                 self.end_guarded(second, &[]);
             }
             self.end_guarded(at, &[]);
+            self.mark_written(src, byte, guard)?;
             return Ok(());
         }
         if let Some(op) = atomic {
@@ -13041,6 +13074,16 @@ impl<'a> Lower<'a> {
                     (h, [index, off, iu])
                 }
                 None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+            };
+            // The byte written, for [`Self::mark_written`].
+            let marked_at = match index {
+                Some(_) if used.is_some_and(|u| u.stride == 1) => coords[0],
+                Some(index) => {
+                    let stride = self.s.m.i32(used.map_or(0, |u| u.stride));
+                    let at = self.s.m.bin(c, Bin::Mul, index, stride);
+                    self.s.m.bin(c, Bin::Add, at, off)
+                }
+                None => off,
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -13073,6 +13116,7 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };
             let r = self.end_guarded(at, &[(r, old)])[0];
+            self.mark_written(src, marked_at, guard)?;
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
             }
@@ -13117,6 +13161,9 @@ impl<'a> Lower<'a> {
                 }
                 vals = wide;
             }
+            // The byte written, for [`Self::mark_written`] (none for a typed
+            // store: its element's bytes are the view's format's).
+            let mut marked_at = None;
             let mut args = Vec::new();
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
@@ -13137,6 +13184,7 @@ impl<'a> Lower<'a> {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([byte, iu]);
+                        marked_at = Some(byte);
                     }
                     Some(index) => {
                         let stride = used.map_or(0, |u| u.stride);
@@ -13145,10 +13193,14 @@ impl<'a> Lower<'a> {
                         }
                         args.push(self.handle(site, src, false, (12 | u, stride))?);
                         args.extend([index, off]);
+                        let k = self.s.m.i32(stride);
+                        let at = self.s.m.bin(c, Bin::Mul, index, k);
+                        marked_at = Some(self.s.m.bin(c, Bin::Add, at, off));
                     }
                     None => {
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([off, iu]);
+                        marked_at = Some(off);
                     }
                 }
                 args.extend(&vals);
@@ -13163,6 +13215,14 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
+            match marked_at {
+                Some(byte) => self.mark_written(src, byte, guard)?,
+                None if super::shader::mark_writes() => {
+                    super::shader::mark_why(format_args!("not marked: a typed buffer store"));
+                    self.unmarked += 1;
+                }
+                None => {}
+            }
             return Ok(());
         }
         if let Some(f) = *format {
