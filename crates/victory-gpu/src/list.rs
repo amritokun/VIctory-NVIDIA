@@ -1464,6 +1464,72 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Whether the host takes a copy from subresource `src_sub` of a texture
+/// described by `src` into subresource `dst_sub` of `dst` at `at` (texels):
+/// both subresources are there, an element is as many bytes on both sides,
+/// and `region` (the source box; the whole source subresource without one)
+/// lies in the source and fits the destination level, counted in blocks where
+/// one side is block-compressed. The host takes no other: one such copy makes
+/// its list fail to close (0x80070057), and the run ends. A title's decoration
+/// bake copied the levels 7 and 8 of a 256x256 BC3 texture from a 64x64
+/// texture of 7 levels.
+#[cfg(windows)]
+fn copy_fits(
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_sub: u32,
+    at: [u32; 3],
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_sub: u32,
+    region: Option<&windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
+    // The texels across, down and deep of subresource `sub`'s level; `None`
+    // past the last subresource.
+    let level = |d: &D3D12_RESOURCE_DESC, sub: u32| {
+        let levels = u32::from(d.MipLevels.max(1));
+        let volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let layers = if volume { 1 } else { u32::from(d.DepthOrArraySize.max(1)) };
+        let planes = crate::device::planes(d.Format.0 as u32).unwrap_or(1);
+        (sub < levels * layers * planes).then(|| {
+            let size = |n: u64| (n >> (sub % levels)).max(1);
+            [size(d.Width), size(u64::from(d.Height)), if volume { size(u64::from(d.DepthOrArraySize)) } else { 1 }]
+        })
+    };
+    let (Some(to), Some(from)) = (level(dst, dst_sub), level(src, src_sub)) else {
+        return false;
+    };
+    let (Some((to_bytes, to_block)), Some((from_bytes, from_block))) =
+        (crate::resource::element(dst.Format.0 as u32), crate::resource::element(src.Format.0 as u32))
+    else {
+        return true;
+    };
+    if to_bytes != from_bytes {
+        return false;
+    }
+    let blocks = |texels: u64, block: u64| texels.div_ceil(block);
+    let source = [blocks(from[0], from_block), blocks(from[1], from_block), from[2]];
+    let span = match region {
+        Some(b) => {
+            let end = [u64::from(b.right), u64::from(b.bottom), u64::from(b.back)];
+            let start = [u64::from(b.left), u64::from(b.top), u64::from(b.front)];
+            let inside = (0..2).all(|i| end[i] <= source[i] * from_block) && end[2] <= source[2];
+            if !inside {
+                return false;
+            }
+            let texels = [0, 1, 2].map(|i| end[i].saturating_sub(start[i]));
+            [blocks(texels[0], from_block), blocks(texels[1], from_block), texels[2]]
+        }
+        None => source,
+    };
+    let room = [blocks(to[0], to_block), blocks(to[1], to_block), to[2]];
+    let at = [u64::from(at[0]) / to_block, u64::from(at[1]) / to_block, u64::from(at[2])];
+    (0..3).all(|i| at[i] + span[i] <= room[i])
+}
+
+/// Copies left out because the host would not take them ([`copy_fits`]).
+#[cfg(windows)]
+static REFUSED_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1541,6 +1607,7 @@ extern "system" fn copy_texture_region(
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
+        let mut source_host = None;
         if src.kind == FOOTPRINT {
             let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
                 return;
@@ -1590,6 +1657,8 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            // SAFETY: a live texture.
+            source_host = Some(unsafe { texture.GetDesc() });
         }
         #[cfg(feature = "diagnostics")]
         laps.lap(1);
@@ -1648,6 +1717,27 @@ extern "system" fn copy_texture_region(
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        if let Some(source) = source_host.filter(|_| dst.kind != FOOTPRINT) {
+            // SAFETY: a live texture; the box is the title's or null.
+            let (destination, region) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+            let (to_sub, from_sub) = (dst.footprint.offset as u32, src.footprint.offset as u32);
+            if !copy_fits(&destination, to_sub, [x, y, z], &source, from_sub, region.as_ref()) {
+                let n = REFUSED_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        n,
+                        to = format_args!("{}x{}x{} f{} levels {}", destination.Width, destination.Height, destination.DepthOrArraySize, destination.Format.0, destination.MipLevels),
+                        to_sub,
+                        at = ?[x, y, z],
+                        from = format_args!("{}x{}x{} f{} levels {}", source.Width, source.Height, source.DepthOrArraySize, source.Format.0, source.MipLevels),
+                        from_sub,
+                        ?region,
+                        "a texture copy the host does not take is left out"
+                    );
+                }
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
@@ -3955,6 +4045,42 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn copies_the_host_does_not_take_are_found() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let texture = |size: u64, levels: u16, format: i32| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: size,
+            Height: size as u32,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: DXGI_FORMAT(format),
+            ..Default::default()
+        };
+        let (bc3, uint, rgba) = (78, 3, 28);
+        // A decoration bake: each level of a BC3 texture from a 128-bit texture a
+        // block a texel, the two smallest from a 1x1 one.
+        let atlas = texture(2048, 12, bc3);
+        assert!(copy_fits(&atlas, 0, [0; 3], &texture(512, 10, uint), 0, None));
+        assert!(copy_fits(&atlas, 9, [0; 3], &texture(512, 10, uint), 9, None));
+        assert!(copy_fits(&atlas, 11, [0; 3], &texture(1, 1, uint), 0, None));
+        let small = texture(256, 9, bc3);
+        assert!(copy_fits(&small, 6, [0; 3], &texture(64, 7, uint), 6, None));
+        // A level the source does not have, and a source larger than the level.
+        assert!(!copy_fits(&small, 7, [0; 3], &texture(64, 7, uint), 7, None));
+        assert!(!copy_fits(&small, 0, [0; 3], &texture(512, 10, uint), 0, None));
+        // Elements of other sizes, and a box past the source's end.
+        assert!(!copy_fits(&small, 0, [0; 3], &texture(64, 7, rgba), 0, None));
+        let past = D3D12_BOX { left: 0, top: 0, front: 0, right: 128, bottom: 64, back: 1 };
+        assert!(!copy_fits(&small, 0, [0; 3], &texture(64, 7, uint), 0, Some(&past)));
+        // Like textures: a box into place, and one that runs over the edge.
+        let part = D3D12_BOX { left: 0, top: 0, front: 0, right: 64, bottom: 64, back: 1 };
+        assert!(copy_fits(&texture(256, 1, rgba), 0, [192, 0, 0], &texture(64, 1, rgba), 0, Some(&part)));
+        assert!(!copy_fits(&texture(256, 1, rgba), 0, [200, 0, 0], &texture(64, 1, rgba), 0, Some(&part)));
+    }
 
     /// Every slot a newer list fills sits where
     /// the console's `ID3D12GraphicsCommandList8` puts
