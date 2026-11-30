@@ -2137,7 +2137,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = Scratch::zeroed(request.intermediate_size as usize);
+        let mut packed = Scratch::for_overwrite(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
@@ -2255,7 +2255,7 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::zeroed(size);
+    let mut bytes = Scratch::for_overwrite(size);
     read_into(request, &mut bytes)?;
     Ok(Held::Scratch(bytes))
 }
@@ -2283,7 +2283,8 @@ impl std::ops::Deref for Held {
 /// gives back at the end, so that every request faulted in all its pages
 /// again. A buffer kept is already in the working set. It is zeroed again
 /// before it is used, as `vec![0; size]` was, so what a request sees is the
-/// same. Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
+/// same, unless every byte of it is written before it is read
+/// ([`Scratch::for_overwrite`]). Per thread, at most `SPARE_COUNT` buffers of at most `SPARE_MAX`
 /// bytes; larger reads allocate as before and keep nothing (the budget is below).
 struct Scratch {
     bytes: Vec<u8>,
@@ -2368,6 +2369,25 @@ fn buffers_on() -> bool {
 impl Scratch {
     /// `len` zero bytes.
     fn zeroed(len: usize) -> Scratch {
+        Scratch::taken(len, true)
+    }
+
+    /// `len` bytes for a caller that writes every one of them before it
+    /// reads any, or cuts the buffer to what it wrote: a spare buffer is
+    /// not zeroed first, only the part of it past what it held before.
+    ///
+    /// For a request's source, which the read fills whole (or the request
+    /// fails), and its zlib intermediate, cut to what the stream wrote.
+    /// Zeroing them first wrote every byte twice: a read from the file cache
+    /// of 1 MiB took 112 us with it and 100 us without, of 8 MiB 1,559 and
+    /// 845 us (Ryzen 9 5900X, release build, 2026-11-29). Not for the buffer
+    /// of a write to scattered pages: all of it goes to the pages, whatever
+    /// a short zlib stream left unwritten.
+    fn for_overwrite(len: usize) -> Scratch {
+        Scratch::taken(len, false)
+    }
+
+    fn taken(len: usize, zero: bool) -> Scratch {
         if !buffers_on() || len > SPARE_MAX {
             return Scratch { bytes: vec![0; len], keep: false };
         }
@@ -2380,7 +2400,13 @@ impl Scratch {
             scratch_left(&KEPT, bytes.capacity() as u64);
         }
         let mut bytes = if let Some(mut bytes) = spare {
-            bytes.clear();
+            if zero {
+                bytes.clear();
+            } else {
+                // What it held before stays until the caller writes over it;
+                // only a part past that is zeroed.
+                bytes.truncate(len);
+            }
             bytes
         } else {
             // Room for the next larger request too.
@@ -3843,6 +3869,66 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    /// A buffer to be written over is a spare one, not zeroed first: what it
+    /// held stays, a part past that is zeroed, and it is as long as asked.
+    /// One past the most a worker keeps is made zeroed, as before.
+    #[test]
+    fn a_buffer_to_write_over_is_reused_without_zeroing() {
+        std::thread::spawn(|| {
+            let mut first = Scratch::zeroed(100_000);
+            first.fill(0xAB);
+            let at = first.as_ptr();
+            drop(first);
+            let shorter = Scratch::for_overwrite(90_000);
+            assert_eq!(shorter.as_ptr(), at, "the same memory");
+            assert_eq!(shorter.len(), 90_000);
+            assert!(shorter.iter().all(|&b| b == 0xAB), "not zeroed");
+            drop(shorter);
+            let longer = Scratch::for_overwrite(95_000);
+            assert_eq!(longer.as_ptr(), at);
+            assert!(longer[..90_000].iter().all(|&b| b == 0xAB), "what it held stays");
+            assert!(longer[90_000..].iter().all(|&b| b == 0), "the part past that is zeroed");
+            drop(longer);
+            let zeroed = Scratch::zeroed(95_000);
+            assert!(zeroed.iter().all(|&b| b == 0), "and zeroed() still zeroes");
+            drop(zeroed);
+            let huge = Scratch::for_overwrite(SPARE_MAX + 1);
+            assert!(!huge.keep);
+            assert!(huge.iter().all(|&b| b == 0));
+        })
+        .join()
+        .expect("the worker");
+    }
+
+    /// A request's source is the whole of its file range, whatever the spare
+    /// buffer it reuses held: a read of a file after one of other bytes.
+    #[test]
+    fn a_source_read_into_a_reused_buffer_is_the_file() {
+        let dir = std::env::temp_dir().join(format!("victory-dstorage-overwrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.bin");
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let path_text = path.to_str().unwrap().to_owned();
+        std::thread::spawn(move || {
+            let mut old = Scratch::zeroed(150_000);
+            old.fill(0x5A);
+            drop(old);
+            let files = Files::open_for_test(&path_text, Io::chosen());
+            let mut out = Scratch::for_overwrite(120_000);
+            let mut done = 0;
+            while done < out.len() {
+                let n = files.read_at(&mut out[done..], 7 + done as u64).unwrap();
+                assert!(n > 0);
+                done += n;
+            }
+            assert_eq!(&out[..], &data[7..7 + 120_000]);
+        })
+        .join()
+        .expect("the worker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A worker keeps three spare buffers at most; the rest are let go at the
