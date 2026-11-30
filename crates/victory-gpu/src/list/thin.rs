@@ -362,9 +362,13 @@ impl Recording {
             };
             let closed = self.translate_on(back, &chunk);
             self.translated(chunk, closed, true);
+            // What this chunk retired ([`crate::host::flush_retired`]): kept to
+            // the next listing job, the slots' resources would live longer, and
+            // the submitting thread's `bury` would look in a shard they are not
+            // in yet.
+            crate::host::flush_retired();
         }
     }
-
     /// Waits until all that was handed over of it by now is translated.
     fn caught_up(&self) {
         let mut inner = held(&self.inner);

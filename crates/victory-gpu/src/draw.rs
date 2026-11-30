@@ -5874,12 +5874,18 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                // A constant buffer the plan declares is no view the list keeps
+                // (`make_listed` answers none for `View::Constant`): both decodings
+                // it would cost are skipped, and the entry goes to the constants
+                // path at once (profiled 2026-11-29: 2% of the translating CPU,
+                // and a quarter of `make_listed`'s calls).
+                let is_cbv = group.entry(k).is_some_and(|u| u.kind == ResourceType::Cbv);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
+                    && !is_cbv
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
-                {
+                    && let Some(mut listed) = host.make_listed(recording, words, index)                {
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
