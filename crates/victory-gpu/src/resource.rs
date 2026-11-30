@@ -2892,8 +2892,22 @@ pub(crate) fn soft_budget() -> Option<u64> {
     })
 }
 
-/// Idle time of a copy that may go past the soft budget.
+/// Idle time of a copy that may go past the soft budget (the default).
 const SOFT_IDLE_MS: u64 = 5_000;
+
+/// The idle time of [`SOFT_IDLE_MS`] as the switch sets it
+/// (`VICTORY_TEXTURE_SOFT_IDLE_MS`, 100 to 60,000 ms): a shorter one frees
+/// more memory at the cost of re-uploading textures the title uses again
+/// sooner. Unset: [`SOFT_IDLE_MS`], as before.
+fn soft_idle_ms() -> u64 {
+    static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_SOFT_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SOFT_IDLE_MS, |ms| ms.clamp(100, 60_000))
+    })
+}
 
 /// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
 pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2908,7 +2922,8 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
         return kept;
     }
     let over = filled - soft;
-    if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
+    let idle_limit = soft_idle_ms();
+    if idle_ms > idle_limit { (idle_limit, over) } else { (idle_ms, most.max(over)) }
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
