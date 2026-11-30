@@ -538,12 +538,23 @@ fn windows() -> bool {
 /// anywhere) the batch ends as with 2.
 pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
+    let set = *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         Ok("3") => 3,
         _ => 1,
-    })
+    });
+    // (`VICTORY_AB` naming it: 3 while on, as set while off.)
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_INDIRECT_BATCH"))
+            && crate::ab::on(bit)
+        {
+            return 3;
+        }
+    }
+    set
 }
 
 /// Whether a full wait (a title barrier on buffers, a pipeline sync or
@@ -562,6 +573,14 @@ pub(crate) fn batches() -> u8 {
 /// read them, and the budget, by atomics; the ambient light brings its own
 /// waits. The first wait in each host list is always kept.
 pub(crate) fn quiet_waits() -> bool {
+    // (`VICTORY_AB` naming it: on and off while the title runs; what writes is noted either way.)
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_QUIET_WAITS")) {
+            return crate::ab::on(bit);
+        }
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
@@ -719,6 +738,83 @@ impl Drop for State {
     }
 }
 
+/// `VICTORY_WATCH_PIPELINES=<hash>[,<hash>..]` (the 16 hex digits the card's
+/// times name a pipeline by, or their start): each dispatch recorded with a
+/// pipeline that has such a shader is counted, a direct one with its groups,
+/// an indirect one with the most records it may run; a line every five
+/// seconds per hash. For passes whose card time changes a hundredfold
+/// between minutes of the same still scene (2026-11-29: `2561af9577c47289`
+/// then `cabb87599722e59a`, 0.5 to 74 ms a frame): whether they are given
+/// more work then, or the same work runs slower.
+fn watched_dispatch(p: &HostPipeline, groups: Option<[u32; 3]>, records: u32) {
+    use std::sync::{Mutex, OnceLock};
+    static WATCHED: OnceLock<Vec<String>> = OnceLock::new();
+    let watched = WATCHED.get_or_init(|| {
+        std::env::var("VICTORY_WATCH_PIPELINES")
+            .map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| s.len() >= 4).collect())
+            .unwrap_or_default()
+    });
+    if watched.is_empty() {
+        return;
+    }
+    let Some(hash) = p.stages.iter().map(|s| s.shader.hash.as_str()).find(|h| watched.iter().any(|w| h.starts_with(w.as_str()))) else {
+        return;
+    };
+    // Per hash: direct dispatches, their groups summed, the most groups;
+    // indirect ones, the most records.
+    struct Seen {
+        direct: u64,
+        groups: u64,
+        most: u64,
+        last: [u32; 3],
+        indirect: u64,
+        records: u32,
+    }
+    static SEEN: Mutex<(Option<std::time::Instant>, Vec<(String, Seen)>)> = Mutex::new((None, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match seen.1.iter().position(|(h, _)| h == hash) {
+        Some(at) => at,
+        None => {
+            seen.1.push((hash.to_owned(), Seen { direct: 0, groups: 0, most: 0, last: [0; 3], indirect: 0, records: 0 }));
+            seen.1.len() - 1
+        }
+    };
+    let s = &mut seen.1[at].1;
+    match groups {
+        Some(g) => {
+            let n = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
+            s.direct += 1;
+            s.groups += n;
+            s.most = s.most.max(n);
+            s.last = g;
+        }
+        None => {
+            s.indirect += 1;
+            s.records = s.records.max(records);
+        }
+    }
+    let now = std::time::Instant::now();
+    let since = *seen.0.get_or_insert(now);
+    if now.duration_since(since) < std::time::Duration::from_secs(5) {
+        return;
+    }
+    seen.0 = Some(now);
+    let frame = crate::frame::current();
+    for (hash, s) in seen.1.drain(..) {
+        tracing::info!(
+            hash = %hash,
+            frame,
+            direct = s.direct,
+            groups = s.groups,
+            most_groups = s.most,
+            last = ?s.last,
+            indirect = s.indirect,
+            most_records = s.records,
+            "a watched pipeline's dispatches in the last 5 s (VICTORY_WATCH_PIPELINES)"
+        );
+    }
+}
+
 impl State {
     /// Gives back only dynamic slots once this detached list's host fence
     /// has completed. Leave backing state to the original cleanup point.
@@ -729,6 +825,13 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
+        // (`VICTORY_LAND_BATCH`: the heaps' lock and each heap's slot lock
+        // taken once for the list, not once for each of its tables.)
+        if crate::host::land_batch() {
+            crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+            self.dynamic.clear();
+            return;
+        }
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
@@ -4724,6 +4827,7 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
+        watched_dispatch(p, Some([x, y, z]), 0);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -6554,6 +6658,9 @@ impl State {
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
+        }
+        if kind == DISPATCH {
+            watched_dispatch(p, None, max);
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex

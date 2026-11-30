@@ -555,7 +555,7 @@ fn helpers_raised() -> bool {
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before
 /// each piece of work; it asks the system only when the switch has changed.
 pub(crate) struct Priority {
-    applied: Option<bool>,
+    applied: Option<i32>,
 }
 
 impl Priority {
@@ -569,14 +569,20 @@ impl Priority {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
         };
-        let on = helpers_raised();
-        if self.applied == Some(on) {
+        // (`VICTORY_TITLE_FIRST`: below the title's threads.)
+        let priority = if title_first() {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+        } else if helpers_raised() {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        if self.applied == Some(priority) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-        self.applied = Some(on);
+        self.applied = Some(priority);
     }
 }
 
@@ -806,4 +812,108 @@ mod tests {
         let on = RAN_ON.load(Ordering::Relaxed);
         println!("{threads} busy threads, on logical processors {on:#x}: {rate:.0} passes a second; one more thread: 256 passes in {one:.1} ms");
     }
+}
+
+/// `VICTORY_CCX_HUDDLE=1` (off by default; `VICTORY_AB` can flip it while the
+/// title runs): the submitting thread and the threads it spreads its work
+/// over (`shadow::wide`) on the logical processors of one last-level cache,
+/// every other thread of the process off them.
+///
+/// A Ryzen 9 3900X has four such caches of three cores each (CCX), and what
+/// one writes another reads through the I/O die. The submitting thread hands
+/// copies to its helpers and reads what they wrote, takes the locks they hold
+/// and wakes them some forty times a frame: in a trace of 2026-11-29 it waited
+/// 130 ms a second for them and spent 95 ms a second in the kernel, much of it
+/// waking threads. The last cache is taken (core 0 takes most interrupts).
+/// With it, `VICTORY_WIDE_THREADS` should leave room for the submitting thread
+/// (five helpers for six logical processors). Nothing where there is one
+/// last-level cache, or where the process was placed otherwise.
+pub(crate) fn huddle_keep(submitting: bool) {
+    use std::cell::Cell;
+    thread_local! {
+        static APPLIED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    let on = crate::asked_for!("VICTORY_CCX_HUDDLE");
+    if APPLIED.with(|a| a.get()) == Some(on) {
+        return;
+    }
+    APPLIED.with(|a| a.set(Some(on)));
+    let Some((block, rest)) = huddle_sets() else { return };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+    // SAFETY: our own thread and process, lists of the system's own set ids
+    // (an empty list clears the selection).
+    unsafe {
+        if on {
+            SetThreadSelectedCpuSets(GetCurrentThread(), block.as_ptr(), block.len() as u32);
+        } else {
+            SetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null(), 0);
+        }
+        // The process's default: the submitting thread alone says it.
+        if submitting {
+            if on {
+                SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32);
+            } else {
+                SetProcessDefaultCpuSets(GetCurrentProcess(), std::ptr::null(), 0);
+            }
+            tracing::info!(on, block = block.len(), rest = rest.len(), "the submitting thread and its helpers on one last-level cache, the rest of the process off it (VICTORY_CCX_HUDDLE)");
+        }
+    }
+}
+
+/// The sets under the last of group 0's last-level caches, and the others:
+/// `None` with one cache only, or the process already placed.
+fn huddle_sets() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    static SETS: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
+        if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let caches = last_level_caches();
+        if caches.len() < 2 {
+            return None;
+        }
+        let mask = caches.iter().map(|c| c.0).max_by_key(|m| usize::BITS - m.leading_zeros())?;
+        let sets = cpu_sets();
+        let (block, rest): (Vec<&(u32, u8, u8, u8)>, Vec<&(u32, u8, u8, u8)>) =
+            sets.iter().partition(|s| u32::from(s.2) < usize::BITS && mask >> s.2 & 1 != 0);
+        let (block, rest): (Vec<u32>, Vec<u32>) = (block.iter().map(|s| s.0).collect(), rest.iter().map(|s| s.0).collect());
+        (block.len() >= 4 && !rest.is_empty()).then_some((block, rest))
+    })
+    .as_ref()
+}
+
+/// `VICTORY_TITLE_FIRST=1` (off by default; `VICTORY_AB` can flip it while
+/// the title runs): the threads of ours that share the work of a frame (the
+/// helpers of [`Priority`], the threads that translate lists) run below
+/// normal priority, under the title's threads; the submitting and sending
+/// threads keep theirs.
+///
+/// In a trace of the port (2026-11-29, a heavy scene) the title's job threads
+/// stood ready with no processor 115 ms a second each, against 176 ms
+/// running: some 40 % of the time they wanted to run. The title's main thread
+/// waits for them, and its frame is a wall of its own beside the submitting
+/// thread's: making the submitting thread faster alone did not make the frame
+/// shorter (A/B runs of 2026-11-29).
+pub(crate) fn title_first() -> bool {
+    crate::asked_for!("VICTORY_TITLE_FIRST")
+}
+
+/// A thread that translates lists: its priority as [`title_first`] says now
+/// (below normal), or as it was made ([`keep_list_worker`]). Called before
+/// each list.
+pub(crate) fn list_worker_keep() {
+    use std::cell::Cell;
+    thread_local! {
+        static APPLIED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    let on = title_first();
+    let was = APPLIED.with(|a| a.replace(Some(on)));
+    if was == Some(on) || (was.is_none() && !on) {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    let placed = PLACED.load(std::sync::atomic::Ordering::Acquire);
+    let made = list_priority_for(placed, std::env::var("VICTORY_LIST_PRIORITY").ok().as_deref(), helper_priority()).unwrap_or(THREAD_PRIORITY_NORMAL);
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), if on { THREAD_PRIORITY_BELOW_NORMAL } else { made }) };
 }

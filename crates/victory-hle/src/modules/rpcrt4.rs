@@ -253,7 +253,8 @@ fn allocate(bytes: &[u8]) -> *mut u8 {
     let layout = std::alloc::Layout::from_size_align(len, 8).expect("a small allocation");
     // SAFETY: a fresh allocation of `len` bytes.
     unsafe {
-        let base = std::alloc::alloc(layout);
+        // (The title's memory: Windows' heap by name.)
+        let base = std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout);
         if base.is_null() {
             return std::ptr::null_mut();
         }
@@ -277,7 +278,7 @@ fn free(pointer: *mut *mut c_void) {
         let base = at.cast::<u8>().sub(8);
         let len = base.cast::<u64>().read_unaligned() as usize;
         let layout = std::alloc::Layout::from_size_align(8 + len, 8).expect("a small allocation");
-        std::alloc::dealloc(base, layout);
+        std::alloc::GlobalAlloc::dealloc(&std::alloc::System, base, layout);
         pointer.write(std::ptr::null_mut());
     }
 }

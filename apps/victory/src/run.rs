@@ -348,6 +348,11 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    println!(
+        "memory         {}",
+        if crate::heap::on() { "the layer's own from mimalloc (VICTORY_MIMALLOC)" } else { "Windows' heap" }
+    );
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;

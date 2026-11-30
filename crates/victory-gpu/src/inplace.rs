@@ -111,6 +111,12 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Renderer port #1's validity token. `None` for ordinary in-place
+    /// memory; the port clears it before forgetting a remapped region.
+    pub(crate) port_valid: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What a buffer that shows scattered pages needs open
+    /// (`crate::gpuva::Held`).
+    pub(crate) held: Option<std::sync::Arc<crate::gpuva::Held>>,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +133,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, port_valid: None, held: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -135,6 +141,14 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
+        return None;
+    }
+    // A registered page pool may be remapped into reserved textures at any
+    // time. Opening a buffer heap over it is unsafe (and tile mappings into
+    // such a heap can remove the device), even through the generic in-place
+    // path after renderer port 1 has refused it.
+    if crate::resource::page_pool_touches(start, len) {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -195,11 +209,17 @@ pub(crate) fn holds_any() -> bool {
 /// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
-    crate::port::forget(at, len);
+    let port_regions = crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let mut gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    // One port heap can cover a larger physical run than the remapped pages.
+    // Its validity token was cleared as a whole, so no Shadow backed by any
+    // other part of that heap may remain published.
+    for (start, bytes) in port_regions {
+        gone += crate::shadow::in_place_let_go(start as u64, bytes as u64);
+    }
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
@@ -244,8 +264,85 @@ pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<I
         match from {
             From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
+            From::Section(handle) if section_by_view() => {
+                // A view of the whole section, kept mapped until the section
+                // is let go ([`section_view_gone`]); the heap and the title's
+                // views share its pages.
+                let device3 = device.cast::<ID3D12Device3>()?;
+                let view = mem::MapViewOfFile(handle as _, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0);
+                if view.Value.is_null() {
+                    return Err(windows::core::Error::from_thread());
+                }
+                match device3.OpenExistingHeapFromAddress(view.Value.cast_const()) {
+                    Ok(heap) => {
+                        SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).push((handle, view.Value as usize));
+                        Ok(heap)
+                    }
+                    Err(e) => {
+                        // Not from the section instead: that heap would keep
+                        // the section's commit after the process ends
+                        // ([`section_by_view`]). Refused, the title's memory
+                        // there is copied as any refused stretch is (a view
+                        // above 4 GiB is refused: E_INVALIDARG).
+                        mem::UnmapViewOfFile(view);
+                        tracing::warn!(error = %e, "a section's heap from a view of it was refused: its memory is copied instead (a heap from the section itself would leak its commit)");
+                        Err(e)
+                    }
+                }
+            }
             From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
         }
+    }
+}
+
+/// Whether a heap on a section is opened from a view of the whole section
+/// (`OpenExistingHeapFromAddress`) rather than from the section itself
+/// (`OpenExistingHeapFromFileMapping`); `VICTORY_SECTION_BY_VIEW=0`: from
+/// the section, as before.
+///
+/// A heap opened from the section keeps the section's whole commit charge
+/// after the process is gone, however it ends: a test program (2026-11-29,
+/// RTX 3080, driver 617.42, Windows 26300) left 1,067 MB of a 1 GiB section
+/// committed when killed, 1,227 MB after closing the heap and the section and
+/// returning, 911 MB when it returned with the heap open; from a view of the
+/// same section, none. A run of the title opens three sections of its page
+/// pool so (4.68 GB), and after some fifty runs since the PC started the
+/// system's commit stood at 107 GB of 131 GB with every program closed: the
+/// next runs ran out of commit (`LLVM ERROR: out of memory`, file reads
+/// failing with 1450). Both ways make the section's pages resident while the
+/// heap stands (1 GiB less available, either way).
+fn section_by_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_BY_VIEW").is_none_or(|v| v != "0"))
+}
+
+/// The views [`open`] made of sections for their heaps: section, view.
+static SECTION_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// A view of a section, unmapped when dropped.
+struct SectionView(usize);
+
+impl Drop for SectionView {
+    fn drop(&mut self) {
+        // SAFETY: a view `open` mapped and nothing else unmaps.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut c_void }) };
+    }
+}
+
+/// The title let `section` go (`crate::port::section_gone`, which drops its
+/// heap): the views made of it for heaps are unmapped once the submissions
+/// sent until now have run (`crate::host::retire`), not before; without this
+/// the view would keep the section and its commit charge until the process
+/// ends.
+pub(crate) fn section_view_gone(section: usize) {
+    let gone: Vec<usize> = {
+        let mut views = SECTION_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = views.iter().filter(|(s, _)| *s == section).map(|&(_, v)| v).collect();
+        views.retain(|(s, _)| *s != section);
+        gone
+    };
+    for view in gone {
+        crate::host::retire(SectionView(view));
     }
 }
 
@@ -346,6 +443,12 @@ pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool)
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
+    // The port's heap on the section (`VICTORY_PORT_SECTIONS`) and the
+    // copies placed in it go with it.
+    for (start, bytes) in crate::port::section_gone(section) {
+        let gone = crate::shadow::in_place_let_go(start as u64, bytes as u64);
+        STATS[7].fetch_add(gone, Ordering::Relaxed);
+    }
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -426,6 +529,28 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+}
+
+/// Whether a 64 KiB page of `[start, end)` is shown at another address too,
+/// however many views show it ([`shown_elsewhere`] leaves out the pages of
+/// very many). What is known of a write by its address alone holds only then
+/// for the other copies: `VICTORY_AHEAD_KEEP` and the card's copies from
+/// title memory ask it.
+pub(crate) fn shown_twice(start: usize, end: usize) -> bool {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return false;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() >= 2) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -626,6 +751,40 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
     if one { Cover::Run(first.0, first.1) } else { Cover::Scattered }
 }
 
+/// `[at, at + len)` cut where it stops being one run of one section: each
+/// part's first address and bytes, in order, together all of the range.
+/// `None` if a view is missing somewhere in it. For
+/// `crate::shadow::card_from_title` on scattered pages: the card copies each
+/// part from its own place in its section.
+pub(crate) fn runs(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    runs_in(&views().views, at, len)
+}
+
+fn runs_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    let end = at.checked_add(len.max(1))?;
+    let (&base, &(bytes, section, offset)) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)?;
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    // The run being grown: its first address, and the section and offset
+    // its next byte must have to continue it.
+    let mut first = at;
+    let mut next = (section, offset + bytes as u64);
+    let mut reached = base + bytes;
+    while reached < end {
+        let &(bytes, s, o) = views.get(&reached)?;
+        if s != next.0 || o != next.1 {
+            out.push((first, reached - first));
+            first = reached;
+        }
+        next = (s, o + bytes as u64);
+        reached += bytes;
+    }
+    out.push((first, end.min(reached) - first));
+    if len == 0 {
+        out.clear();
+    }
+    Some(out)
+}
+
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
@@ -660,6 +819,95 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
     Some((start, stop - start, section, (start as i128 - delta) as u64))
 }
 
+/// A run of title memory and what backs it ([`backing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Backed {
+    /// The run's first address and bytes.
+    pub(crate) at: usize,
+    pub(crate) bytes: usize,
+    /// The section's handle, which use of that handle, and the offset in the
+    /// section of the byte at `at`.
+    pub(crate) section: usize,
+    pub(crate) generation: u64,
+    pub(crate) offset: u64,
+}
+
+/// The stretches of `[at, at + len)` that views hold, each one run of a
+/// section (`(address, bytes)`, in order), and nothing for the holes between
+/// them. For `crate::shadow::card_from_title` on buffers with pages the title
+/// has not mapped ([`Cover::Holes`]).
+pub(crate) fn mapped_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    backing(at, len).into_iter().map(|b| (b.at, b.bytes)).collect()
+}
+
+/// What backs title memory `[at, at + len)` now: its runs in order, cut to
+/// the range; where no view is, none. For what was placed over those pages
+/// (`crate::port`): a placement's token covers a whole region, and this says
+/// which pages the title shows otherwise since.
+pub(crate) fn backing(at: usize, len: usize) -> Vec<Backed> {
+    backing_in(&views(), at, len)
+}
+
+fn backing_in(v: &Views, at: usize, len: usize) -> Vec<Backed> {
+    let end = at.saturating_add(len);
+    let first = v.views.range(..=at).next_back().map_or(at, |(&base, _)| base);
+    let mut out: Vec<Backed> = Vec::new();
+    for (&base, &(bytes, section, offset)) in v.views.range(first..end.max(first)) {
+        let (from, to) = (base.max(at), (base + bytes).min(end));
+        if from >= to {
+            continue;
+        }
+        let generation = v.identities.get(&base).map_or(0, |i| i.generation);
+        let offset = offset + (from - base) as u64;
+        match out.last_mut() {
+            Some(r)
+                if r.at + r.bytes == from
+                    && r.section == section
+                    && r.generation == generation
+                    && r.offset + r.bytes as u64 == offset =>
+            {
+                r.bytes += to - from;
+            }
+            _ => out.push(Backed { at: from, bytes: to - from, section, generation, offset }),
+        }
+    }
+    out
+}
+
+/// The parts of `[at, at + len)` that `now` backs otherwise than `was` did
+/// (both as [`backing`] gives them): other bytes of a section, another
+/// section, or nothing on one side or both. As `(from, to)`, in order.
+pub(crate) fn backed_otherwise(was: &[Backed], now: &[Backed], at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let mut cuts: Vec<usize> = was
+        .iter()
+        .chain(now)
+        .flat_map(|r| [r.at, r.at + r.bytes])
+        .filter(|&x| x > at && x < end)
+        .chain([at, end])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    // What the byte at `x` is, by `runs`.
+    let byte = |runs: &[Backed], x: usize| {
+        let i = runs.partition_point(|r| r.at + r.bytes <= x);
+        runs.get(i).filter(|r| r.at <= x).map(|r| (r.section, r.generation, r.offset + (x - r.at) as u64))
+    };
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let before = byte(was, from);
+        if before.is_some() && before == byte(now, from) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
 /// A duplicated handle to one exact, native-import-eligible section
 /// generation. Keeping the duplicate through the mapping call prevents
 /// handle reuse between checking eligibility and importing the backing.
@@ -667,6 +915,10 @@ pub(crate) struct NativeStretch {
     pub(crate) first: usize,
     pub(crate) bytes: usize,
     pub(crate) section: windows_sys::Win32::Foundation::HANDLE,
+    /// The handle the section is registered under, which `section` is a
+    /// duplicate of: what [`cover`] and `title_memory_section_gone` name it
+    /// by, so what is kept of the stretch is compared with this one.
+    pub(crate) registered: usize,
     pub(crate) offset: u64,
 }
 
@@ -696,6 +948,13 @@ fn importable_stretch_in(v: &Views, at: usize, len: usize) -> Option<(usize, usi
         return None;
     }
     Some(found)
+}
+
+/// As [`native_stretch`], with the section's registered handle in place of
+/// a duplicate: for `crate::port`, which keeps one heap for each section and
+/// lets go of it when the section goes (`crate::port::section_gone`).
+pub(crate) fn section_stretch(at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
+    importable_stretch_in(&views(), at, len)
 }
 
 /// A whole stretch of views, only when every contributing view belongs to
@@ -728,6 +987,7 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
         first,
         bytes,
         section: duplicate,
+        registered: section,
         offset,
     })
 }
@@ -1481,6 +1741,29 @@ pub(crate) fn tick() {
 pub(crate) mod tests {
     use super::*;
 
+    /// Only the pages shown otherwise count: not those shown as before,
+    /// however the runs are cut now.
+    #[test]
+    fn only_pages_shown_otherwise_count_as_changed() {
+        const K64: usize = 64 << 10;
+        let run = |at, bytes, section, offset| Backed { at, bytes, section, generation: 1, offset };
+        let at = 16 * K64;
+        let was = [run(at, 4 * K64, 7, 0)];
+        // The same pages, told as two runs.
+        let cut = [run(at, K64, 7, 0), run(at + K64, 3 * K64, 7, K64 as u64)];
+        assert_eq!(backed_otherwise(&was, &cut, at, 4 * K64), []);
+        // One page from elsewhere in the section.
+        let moved = [run(at, K64, 7, 0), run(at + K64, K64, 7, 9 * K64 as u64), run(at + 2 * K64, 2 * K64, 7, 2 * K64 as u64)];
+        assert_eq!(backed_otherwise(&was, &moved, at, 4 * K64), [(at + K64, at + 2 * K64)]);
+        // The same offsets of another section's use of the handle.
+        let reused = [Backed { generation: 2, ..was[0] }];
+        assert_eq!(backed_otherwise(&was, &reused, at, 4 * K64), [(at, at + 4 * K64)]);
+        // A part of the range, with a hole at its end.
+        let holed = [run(at, 3 * K64, 7, 0)];
+        assert_eq!(backed_otherwise(&was, &holed, at + 100, 4 * K64 - 100), [(at + 3 * K64, at + 4 * K64)]);
+        assert_eq!(backed_otherwise(&was, &was, at, 0), []);
+    }
+
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.
@@ -1529,6 +1812,25 @@ pub(crate) mod tests {
         assert_eq!(cover_in(&views, at + 6 * K64, 3 * K64), Cover::Holes);
         assert_eq!(cover_in(&views, at + 7 * K64, K64), Cover::None);
         assert_eq!(cover_in(&views, at - K64, 2 * K64), Cover::None);
+    }
+
+    /// Scattered pages cut into the runs the card copies one by one.
+    #[test]
+    fn scattered_pages_are_cut_where_the_section_run_breaks() {
+        let mut views = BTreeMap::new();
+        let at = 0x7_1000_0000usize;
+        views.insert(at, (4 * K64, 9, 16 * K64 as u64));
+        views.insert(at + 4 * K64, (2 * K64, 9, 20 * K64 as u64));
+        views.insert(at + 6 * K64, (K64, 9, 3 * K64 as u64));
+        views.insert(at + 7 * K64, (K64, 5, 3 * K64 as u64));
+        views.insert(at + 9 * K64, (K64, 9, 4 * K64 as u64));
+        assert_eq!(runs_in(&views, at + 100, 2 * K64), Some(vec![(at + 100, 2 * K64)]));
+        assert_eq!(
+            runs_in(&views, at + K64, 7 * K64 - 8),
+            Some(vec![(at + K64, 5 * K64), (at + 6 * K64, K64), (at + 7 * K64, K64 - 8)])
+        );
+        assert_eq!(runs_in(&views, at + 7 * K64, 3 * K64), None);
+        assert_eq!(runs_in(&views, at - K64, K64), None);
     }
 
     /// The stretch around a run: views on both sides that follow in memory

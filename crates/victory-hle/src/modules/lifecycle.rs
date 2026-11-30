@@ -362,9 +362,27 @@ struct MouseCapture {
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
+/// F9 with the mouse as the right stick: the mouse is let go, until F9 again.
+static STICK_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the mouse is the window's now ([`capture_mouse`]) and the window is
+/// in front: the mouse's motion counts (`gameinput::mouse_as_stick`).
+pub(super) fn capture_active() -> bool {
+    if MOUSE_DRAGGING.load(Ordering::Relaxed) {
+        return false;
+    }
+    let window = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).window;
+    // SAFETY: a plain query.
+    window != 0 && unsafe { wm::GetForegroundWindow() } as usize == window
+}
+
 fn mouse_capture_enabled() -> bool {
     use super::gameinput::{Controls, controls};
 
+    // (Asked for by name: whatever CONTROLS says, the title sees a pad.)
+    if super::gameinput::mouse_as_stick() {
+        return true;
+    }
     match controls() {
         Controls::Auto | Controls::Keyboard => enabled("VICTORY_MOUSE_CAPTURE"),
         Controls::Gamepad | Controls::DualSense => false,
@@ -384,6 +402,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
         let active = active
+            && !STICK_RELEASED.load(Ordering::Relaxed)
             && !MOUSE_DRAGGING.load(Ordering::Relaxed)
             && wm::GetForegroundWindow() == hwnd
             && wm::IsIconic(hwnd) == 0;
@@ -710,6 +729,14 @@ extern "system" fn window_proc(
                 super::gameinput::on_raw_input(hwnd, lparam);
                 return 0;
             }
+            if super::gameinput::mouse_as_stick() {
+                if capture_active() {
+                    super::gameinput::read_raw_motion(hwnd, lparam);
+                }
+                // SAFETY: the system's handling of this message, which frees
+                // what it carries.
+                return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
         }
         wm::WM_KILLFOCUS => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
@@ -755,7 +782,21 @@ extern "system" fn window_proc(
             }
             0x78 => {
                 // VK_F9 toggles manual capture override
-                super::gameinput::toggle_user_mouse_capture(hwnd);
+                if super::gameinput::mouse_as_stick() {
+                    let released = !STICK_RELEASED.fetch_xor(true, Ordering::Relaxed);
+                    capture_mouse(hwnd, !released);
+                    tracing::info!(released, "the mouse as the right stick: F9");
+                } else {
+                    super::gameinput::toggle_user_mouse_capture(hwnd);
+                }
+                return 0;
+            }
+            0xDB if super::gameinput::mouse_as_stick() => {
+                super::gameinput::adjust_stick_sensitivity(1.0 / 1.15);
+                return 0;
+            }
+            0xDD if super::gameinput::mouse_as_stick() => {
+                super::gameinput::adjust_stick_sensitivity(1.15);
                 return 0;
             }
             0xDB if super::gameinput::native_mouse_enabled() => {
@@ -834,7 +875,11 @@ extern "system" fn window_proc(
     // CONTROLS GAMEPAD (or AUTO without MOUSE AND KEYBOARD): the title gets no key, character
     // or mouse message either. It took those as "a keyboard is in use" and showed its key
     // prompts, although it was given no keyboard device (`gameinput::pads_only`).
-    if super::gameinput::pads_only() && keys_or_mouse(message) {
+    // (With the mouse as the right stick, no mouse message in any mode: the
+    // title is to see a pad.)
+    if super::gameinput::pads_only() && keys_or_mouse(message)
+        || super::gameinput::mouse_as_stick() && (0x0200..=0x020E).contains(&message)
+    {
         // SAFETY: the system's default handling of a message of this window.
         return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
     }

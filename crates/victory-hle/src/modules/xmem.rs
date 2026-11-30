@@ -7,7 +7,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::fs::File;
@@ -42,6 +42,19 @@ use windows_sys::core::BOOL;
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
+
+/// `VICTORY_SECTION_COMMIT=1` (off by default): the title's sections are
+/// committed whole when made (`SEC_COMMIT`). Only such a section can be
+/// opened as a host heap (`OpenExistingHeapFromFileMapping`, which locks
+/// nothing and outlives the views), so that the card reads title memory
+/// where the title has it. Costs commit charge for a whole pool at once
+/// (6.1 GiB in one call); refused at the commit limit (error 1450), that
+/// pool is reserved as before.
+fn commit_whole() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_SECTION_COMMIT").is_some_and(|v| v == "1"));
+    *ON
+}
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
@@ -701,8 +714,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         std::ptr::null_mut()
     };
     let block = if reservation.is_null() {
+        // (The title's memory: Windows' heap by name, whatever allocator the
+        // program has chosen for its own.)
         // SAFETY: the layout has a non-zero size.
-        unsafe { alloc(layout) }
+        unsafe { System.alloc(layout) }
     } else {
         victory_gpu::title_memory_allocated(reservation as usize, layout.size());
         reservation.cast()
@@ -742,7 +757,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
         let header = user.sub(HEADER).cast::<AllocHeader>().read();
         victory_gpu::procmem::heap_block(header.layout.size(), false);
         if header.reservation.is_null() {
-            dealloc(user.sub(header.layout.align()), header.layout);
+            System.dealloc(user.sub(header.layout.align()), header.layout);
         } else {
             victory_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
             VirtualFree(header.reservation, 0, MEM_RELEASE);
@@ -852,16 +867,18 @@ impl Section {
         // Wine already implements a committed pagefile section as a sparse
         // file. On Windows, reserve pagefile-backed sections until mapped.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
+        // `VICTORY_SECTION_COMMIT=1` commits them whole here too
+        // ([`commit_whole`]), and falls back to a reserved one when refused.
+        let mut flags = if backing.is_some() {
             0
-        } else if on_wine() {
+        } else if on_wine() || commit_whole() {
             SEC_COMMIT
         } else {
             SEC_RESERVE
         };
         // SAFETY: an unnamed section of our file, or the system pagefile as
         // before. The File remains owned by this Section on success.
-        let handle = unsafe {
+        let create = |flags| unsafe {
             CreateFileMappingW(
                 backing
                     .as_ref()
@@ -873,6 +890,17 @@ impl Section {
                 std::ptr::null(),
             )
         };
+        let mut handle = create(flags);
+        if handle.is_null() && backing.is_none() && flags == SEC_COMMIT && !on_wine() {
+            let error = io::Error::last_os_error();
+            tracing::warn!(
+                pages,
+                %error,
+                "XMemAllocatePhysicalPages: a section committed whole was refused (VICTORY_SECTION_COMMIT=1); reserved instead"
+            );
+            flags = SEC_RESERVE;
+            handle = create(flags);
+        }
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -892,7 +920,9 @@ impl Section {
     /// heap imports: a successful host API call is not proof that this
     /// backing preserves GPU-visible bytes under Wine.
     fn native_gpu_importable(&self) -> bool {
-        self.backing.is_none()
+        // With `VICTORY_SECTION_COMMIT=1` the host opens whole sections
+        // ([`commit_whole`]): not one that was refused that and is reserved.
+        self.backing.is_none() && !(commit_whole() && self.reserved)
     }
 
     fn commit_view(&self, base: usize, len: usize) -> bool {

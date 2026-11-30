@@ -1410,6 +1410,10 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// When the sweep last found the texture's memory still mapped
+    /// (`crate::host::now_ms`, plus one; 0: never): not asked again for
+    /// [`MAPPED_RECHECK_MS`] ([`mapped_lately`]).
+    mapped_seen: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2936,9 +2940,57 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    let_go_idle_part(true);
+}
+
+/// Whether a flush was asked for (F7 / F8) and not done yet: the sweep then
+/// does the whole look on the submitting thread ([`sweep_beside`]).
+#[cfg(windows)]
+pub(crate) fn flush_asked() -> bool {
+    FLUSH_ASKED.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// The slots' part of [`let_go_idle`] ([`slot_evict`]), on the submitting
+/// thread before a submission starts, when the look over the table runs on a
+/// thread of its own ([`sweep_beside`]): putting slots back to waiting must
+/// come before that submission's `make_waiting`, or it could go to the card
+/// with null descriptors. Not evicting (the usual case), it returns before
+/// taking the table of textures.
+#[cfg(windows)]
+pub(crate) fn let_go_slots() {
+    const IDLE_FRAMES: u64 = 4;
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let _ = slot_evict(memory, card_rule_of(memory, 0).0, IDLE_FRAMES, 0);
+}
+
+/// The card's rule of [`let_go_idle`]: how long a copy must have been idle
+/// to go, and how many bytes at most (`u64::MAX`: no limit).
+#[cfg(windows)]
+fn card_rule_of(memory: Option<[u64; 4]>, flush: u8) -> (u64, u64) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP
+        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    match memory {
+        // A flush takes every copy idle that long, whatever the line says.
+        _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept(memory);
+            let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            crate::host::vram_keep_below(budget, used, line)
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    }
+}
+
+/// [`let_go_idle`]; without `slots`, the look over the table alone (no flush
+/// taken, no slot let go: [`let_go_slots`] does that part).
+#[cfg(windows)]
+fn let_go_idle_part(slots: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let flush = FLUSH_ASKED.swap(0, Relaxed);
+    let flush = if slots { FLUSH_ASKED.swap(0, Relaxed) } else { 0 };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2955,9 +3007,6 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *KEEP
-        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     // The card's rule keeps idle copies for ten minutes while the card has
     // room. When the PC's own commit is the limit, only copies for title
     // memory that is no longer mapped are taken, after 5 s (1 s under
@@ -2966,18 +3015,7 @@ pub(crate) fn let_go_idle() {
     // pressure short-circuit it.
     // (A flush also takes copies whose title memory is still mapped.)
     let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
-    let card_rule = match memory {
-        // A flush takes every copy idle that long, whatever the line says.
-        _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept(memory);
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            crate::host::vram_keep_below(budget, used, line)
-        }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-    };
+    let card_rule = card_rule_of(memory, flush);
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
@@ -2995,6 +3033,7 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let began_look = std::time::Instant::now();
     let all = textures();
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
@@ -3007,19 +3046,31 @@ pub(crate) fn let_go_idle() {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let (mut looked, mut next) = (0, 0);
+        let mut cut = false;
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+            // Past the look's budget ([`sweep_budget`]): on from here at the next.
+            if looked % 64 == 63 && over_budget(began_look) {
+                next = at;
+                cut = true;
+                break;
+            }
             looked += 1;
             next = at + 1;
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
+            // (The global lock of `host_wrote` after the free tests, and
+            // the question to Windows last, not again for a while once it
+            // said mapped: `mapped_lately`.)
             if !streamed_out_candidate(
                 r.host.placed.load(Relaxed),
                 fills(&r.desc),
                 used,
                 used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
-                crate::texture::host_wrote(at),
-            ) || crate::texture::committed(r.data().cast_const(), 1)
+                false,
+            ) || crate::texture::host_wrote(at)
+                || mapped_lately(r)
+                || seen_mapped(r, crate::texture::committed(r.data().cast_const(), 1))
             {
                 continue;
             }
@@ -3052,7 +3103,7 @@ pub(crate) fn let_go_idle() {
                 crate::host::retire(host);
             }
         }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+        FROM.store(if looked == PART || cut { next } else { 0 }, Relaxed);
     }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -3081,16 +3132,29 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    // With a budget ([`sweep_budget`]) a whole look goes on where the last
+    // stopped too (not a flush's, nor one by age).
+    let resumed = part == PART || (part == usize::MAX && flush == 0 && sweep_budget().is_some());
+    let from = if resumed { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
+        // (Not by age: on a full card that look is what makes room.)
+        if looked % 64 == 63 && flush == 0 && part != 0 && over_budget(began) {
+            if resumed {
+                FROM.store(at, Relaxed);
+            }
+            break;
+        }
         looked += 1;
         if part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        } else if resumed {
+            // To the end of the table this time: from its start the next.
+            FROM.store(0, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -3107,8 +3171,9 @@ pub(crate) fn let_go_idle() {
             // (`texture::mapped_bytes`); a mapped first page answers at
             // once. Portions mapped between the ends make it skip.
             let unmapped = r.host.placed.load(Relaxed)
+                && !mapped_lately(r)
                 && footprint(&r.desc).is_some_and(|f| {
-                    f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
+                    f.size > 0 && !seen_mapped(r, crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) != 0)
                 });
             if !unmapped {
                 // Mapped, hot: the card's rule still decides when it may go.
@@ -3198,7 +3263,8 @@ pub(crate) fn let_go_idle() {
                 || fills(&r.desc)
                 || !r.host.placed.load(Relaxed)
                 || !crate::host::long_ago(used, 30_000, 60)
-                || crate::texture::committed(r.data().cast_const(), 1)
+                || mapped_lately(r)
+                || seen_mapped(r, crate::texture::committed(r.data().cast_const(), 1))
             {
                 continue;
             }
@@ -3244,6 +3310,19 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if !slots {
+        // The slots' part is the submitting thread's ([`let_go_slots`]).
+        if went > 0 {
+            crate::host::trail(|| {
+                format!(
+                    "sweep, on its own thread: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
+                    bytes >> 10,
+                    first.unwrap_or(0)
+                )
+            });
+        }
+        return;
+    }
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
@@ -3627,10 +3706,147 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     (n, bytes)
 }
 
+/// The time a look of [`let_go_idle`] may take before it stops, to go on
+/// where it stopped at the next look (`VICTORY_SWEEP_BUDGET_MS`; unset or 0:
+/// no limit, as before). A flush (F7, F8) looks at everything.
+///
+/// Looks took 42 ms on average and up to 304 ms in the port's run of
+/// 2026-11-29 16:47, about once a second, on the submitting thread and with
+/// the table of textures locked (the title's threads that make or release
+/// textures wait for it).
+#[cfg(windows)]
+fn sweep_budget() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("VICTORY_SWEEP_BUDGET_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// Whether the look begun at `began` is past [`sweep_budget`].
+#[cfg(windows)]
+fn over_budget(began: std::time::Instant) -> bool {
+    sweep_budget().is_some_and(|budget| began.elapsed() > budget)
+}
+
+/// How long the sweep trusts a texture's memory found mapped before it asks
+/// Windows again (`VICTORY_MAPPED_RECHECK_MS`, 10,000; 0: every look, as
+/// before). In the port's trace of 2026-11-29 three quarters of a look
+/// (`texture::committed`, `texture::mapped_bytes`: the system walking the
+/// process's 85,000 regions) asked again, at every look, about thousands of
+/// idle textures kept because their memory was still there. One unmapped
+/// meanwhile goes that much later.
+#[cfg(windows)]
+fn mapped_recheck_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_MAPPED_RECHECK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000))
+}
+
+/// Whether the sweep found `r`'s memory mapped less than
+/// [`mapped_recheck_ms`] ago.
+#[cfg(windows)]
+fn mapped_lately(r: &Resource) -> bool {
+    let seen = r.host.mapped_seen.load(std::sync::atomic::Ordering::Relaxed);
+    seen != 0 && crate::host::now_ms() + 1 < seen + mapped_recheck_ms()
+}
+
+/// `mapped`, as Windows answered about `r`'s memory; noted when it is.
+#[cfg(windows)]
+fn seen_mapped(r: &Resource, mapped: bool) -> bool {
+    if mapped {
+        r.host.mapped_seen.store(crate::host::now_ms() + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+    mapped
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the sweep's look for textures to let go ([`let_go_idle`]) runs on
+/// a thread of its own, the submitting thread going on at once
+/// (`VICTORY_TEXTURE_SWEEP_BESIDE=1`; off by default: on the submitting
+/// thread, as before).
+///
+/// In the port's runs of 2026-11-29 a look took 59 to 89 ms on average and
+/// up to 229 ms (the line "looks for textures to let go"; 1.2 ms in the
+/// older build), about once a second, on the submitting thread: the frame
+/// that met it was that much longer, and the card stood idle behind it.
+///
+/// Why it holds: the look already runs beside the threads that translate
+/// lists and hand out host copies (`host_resource`) and beside the heaps'
+/// records; it lets go only of a copy its texture alone holds (no list not
+/// yet reset and no slot), idle for a while, under the copy's lock, and drops
+/// it by [`crate::host::retire`], after every submission begun or queued. A
+/// submission being prepared holds the copies it uses as its lists do. One
+/// look at a time: a sweep that finds one running asks for none. The slots'
+/// eviction ([`slot_evict`]) stays on the submitting thread ([`let_go_slots`]):
+/// on another it could null slots after a submission's `make_waiting`
+/// (review of 2026-11-29); and a flush (F7, F8) is done there whole.
+#[cfg(windows)]
+pub(crate) fn sweep_beside() -> bool {
+    // (`VICTORY_AB` naming it: on and off while the title runs.)
+    static ON: std::sync::OnceLock<(bool, Option<u32>)> = std::sync::OnceLock::new();
+    let &(on, _bit) = ON.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        let bit = crate::ab::bit("VICTORY_TEXTURE_SWEEP_BESIDE");
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        let bit: Option<u32> = None;
+        (crate::switch::on("VICTORY_TEXTURE_SWEEP_BESIDE"), bit)
+    });
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(bit) = _bit {
+        return crate::ab::on(bit);
+    }
+    on
+}
+
+/// Looks asked of the thread of [`sweep_beside`], and sweeps that asked for
+/// none as one was still running, since the start.
+#[cfg(windows)]
+pub(crate) static SWEPT_BESIDE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`let_go_idle`]'s look over the table asked of its thread
+/// ([`sweep_beside`]); done here if the thread could not be made. The
+/// slots' part is not its: [`let_go_slots`].
+#[cfg(windows)]
+pub(crate) fn let_go_idle_beside() {
+    use std::sync::atomic::Ordering;
+    // A look asked for or running.
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ASKED: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let made = *THREAD.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory-texture-sweep".into())
+            .spawn(|| {
+                loop {
+                    {
+                        let mut asked = ASKED.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*asked {
+                            asked = ASKED.1.wait(asked).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *asked = false;
+                    }
+                    let _look = crate::timeline::span("the sweep's look for textures to let go");
+                    let _ = std::panic::catch_unwind(|| let_go_idle_part(false));
+                    BUSY.store(false, Ordering::Release);
+                }
+            })
+            .is_ok()
+    });
+    if !made {
+        let_go_idle_part(false);
+        return;
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        SWEPT_BESIDE[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    SWEPT_BESIDE[0].fetch_add(1, Ordering::Relaxed);
+    *ASKED.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    ASKED.1.notify_one();
+}
+
 /// Host copies the sweep let go because the PC's memory was tight, and their
 /// bytes, since the start.
 #[cfg(windows)]
@@ -4394,6 +4610,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            mapped_seen: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4561,6 +4778,17 @@ fn page_pools() -> std::sync::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether title memory overlaps pages registered for tiled resources. A
+/// buffer heap must never be opened over these pages: the title is allowed
+/// to map them into reserved textures.
+pub(crate) fn page_pool_touches(address: u64, bytes: u64) -> bool {
+    let end = address.saturating_add(bytes);
+    page_pools().live.values().any(|&(start, pages)| {
+        let pool_end = start.saturating_add(u64::from(pages) * KIB_64);
+        start < end && pool_end > address
+    })
+}
+
 /// Device method 0x250: `(address, page count, handle out)`.
 pub(crate) extern "system" fn register_page_pool(
     _: This,
@@ -4580,6 +4808,11 @@ pub(crate) extern "system" fn register_page_pool(
     pools.last_handle = handle;
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(handle) };
+    drop(pools);
+    // Publish the pool first, then invalidate both the port's region cache and
+    // every already-published in-place Shadow. A concurrent placement either
+    // sees the pool and refuses it, or finishes first and is retired here.
+    crate::inplace::title_memory_freeing(address as usize, (u64::from(pages) * KIB_64).min(usize::MAX as u64) as usize);
     S_OK
 }
 
@@ -5208,6 +5441,18 @@ mod tests {
         assert_eq!(frame_at(&ring, 2_500), Some(114));
         assert_eq!(frame_at(&ring, 3_000), Some(130));
         assert_eq!(frame_at(&ring, 999), None, "the ring does not reach back that far");
+    }
+
+    #[test]
+    fn registered_tile_page_pools_are_never_buffer_heap_candidates() {
+        let base = 0x3456_0000u64;
+        let mut handle = 0usize;
+        assert_eq!(register_page_pool(std::ptr::null(), base, 3, &mut handle), S_OK);
+        assert!(page_pool_touches(base, KIB_64));
+        assert!(page_pool_touches(base - KIB_64, 2 * KIB_64));
+        assert!(!page_pool_touches(base + 3 * KIB_64, KIB_64));
+        assert_eq!(unregister_page_pool(std::ptr::null(), handle), S_OK);
+        assert!(!page_pool_touches(base, 3 * KIB_64));
     }
 
     /// The oldest copies go first, until their bytes cover the need; the

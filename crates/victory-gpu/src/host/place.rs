@@ -111,10 +111,19 @@ fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
 /// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS`.
 pub(crate) fn narrow_mask() -> u8 {
     static MASK: OnceLock<u8> = OnceLock::new();
-    *MASK.get_or_init(|| {
+    let set = *MASK.get_or_init(|| {
         let raw = std::env::var("VICTORY_NARROW_BARRIERS").ok();
         parse_narrow_barriers(raw.as_deref())
-    })
+    });
+    // (`VICTORY_AB` naming it: all while on, as set while off.)
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_NARROW_BARRIERS")) {
+            return if crate::ab::on(bit) { NARROW_ALL } else { set };
+        }
+    }
+    set
 }
 
 /// Whether placed-copy barriers in `place.rs` are narrowed (`place` sub-mode).

@@ -7,6 +7,7 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use crate::many_readers::{ManyReaders, Reading, Writing};
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -1425,15 +1426,16 @@ struct ViewShapes {
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry)
-/// and a released resource take it alone.
-static VIEWS: std::sync::OnceLock<std::sync::RwLock<Views>> = std::sync::OnceLock::new();
+/// and a released resource take it alone. (A lock for each reading thread
+/// with `VICTORY_VIEWS_SHARDED`: [`ManyReaders`].)
+static VIEWS: std::sync::OnceLock<ManyReaders<Views>> = std::sync::OnceLock::new();
 
 static VIEW_SHAPES: std::sync::OnceLock<std::sync::RwLock<ViewShapes>> = std::sync::OnceLock::new();
 
 #[inline]
-fn views_lock() -> &'static std::sync::RwLock<Views> {
+fn views_lock() -> &'static ManyReaders<Views> {
     VIEWS.get_or_init(|| {
-        std::sync::RwLock::new(Views {
+        ManyReaders::new(Views {
             list: Vec::new(),
             index: FastMap::default(),
             by_resource: FastMap::default(),
@@ -1729,32 +1731,24 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
+fn views_read() -> Reading<'static, Views> {
     let lock = views_lock();
-    match lock.try_read() {
-        Ok(views) => views,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let views = lock.read().unwrap_or_else(|e| e.into_inner());
-            waited(1, started);
-            views
-        }
-    }
+    lock.try_read().unwrap_or_else(|| {
+        let started = std::time::Instant::now();
+        let views = lock.read();
+        waited(1, started);
+        views
+    })
 }
 
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
+fn views_write() -> Writing<'static, Views> {
     let lock = views_lock();
-    match lock.try_write() {
-        Ok(views) => views,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let views = lock.write().unwrap_or_else(|e| e.into_inner());
-            waited(1, started);
-            views
-        }
-    }
+    lock.try_write().unwrap_or_else(|| {
+        let started = std::time::Instant::now();
+        let views = lock.write();
+        waited(1, started);
+        views
+    })
 }
 
 fn shapes_read() -> std::sync::RwLockReadGuard<'static, ViewShapes> {

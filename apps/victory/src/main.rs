@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(all(windows, not(feature = "diagnostics")))]
+mod heap;
 mod inspect;
 #[cfg(windows)]
 mod play;
@@ -20,6 +22,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+/// Windows' heap, or mimalloc with `VICTORY_MIMALLOC=1` ([`heap`]).
+/// (Diagnostics builds count every block: victory-gpu's own allocator.)
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: heap::Chosen = heap::Chosen;
 
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it

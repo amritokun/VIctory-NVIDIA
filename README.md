@@ -195,6 +195,14 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
   turns off only the PlayStation pads).
 - **F8** toggles vehicle camera auto-center bypass live (bypassed by default;
   `VICTORY_VEHICLE_AUTO_CENTER=1` or **F1 > VEHICLE AUTO-CENTER** re-enables it).
+- **The mouse as the right stick** (`VICTORY_MOUSE_AS_STICK=1`, with MOUSE AND
+  KEYBOARD off): the mouse moves the camera as the pad's right stick, beside
+  any pad, alike at any frame rate. Left button RT, right button LT, middle
+  RS (`VICTORY_MOUSE_LEFT`, `_RIGHT`, `_MIDDLE`: RT LT RB LB RS LS A B X Y
+  NONE). `VICTORY_MOUSE_SENS` (0.06), `VICTORY_MOUSE_FLOOR` (0.25, past the
+  title's dead zone), `VICTORY_MOUSE_CURVE` (1), `VICTORY_MOUSE_INVERT_Y`.
+  F9 lets the mouse go and takes it back; the keys at a US keyboard's
+  `[` and `]` make it slower or faster.
 - **F9** manually toggles mouse cursor capture; **`[`** / **`]`** step mouse
   sensitivity down/up by 15%.
 - **Native 1:1 mouse aiming & keyboard controls** (`VICTORY_NATIVE_MOUSE=1` by
