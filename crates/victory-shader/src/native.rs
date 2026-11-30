@@ -598,9 +598,12 @@ fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource
 /// version 2  u32 2, u32 size - 0xc, u32 code dwords, u8 0x40, u8 first
 ///            user-data dword, u8 count of 0x41 records, u8 0; records
 ///            from +0x10 (graphics stages)
-/// version 3  u32 3, u32 size - 0x14, u32 code dwords (0 seen), u32 0,
-///            16 bytes not decoded, u32 x6 not decoded; records from +0x38
-///            (the compute stage)
+/// version 3    u32 3, u32 size - 0x14, u32 code dwords (0 seen), u32 0,
+///              16 bytes not decoded, u32 x6 not decoded; records from +0x38
+///              (the compute stage)
+/// version 0x403  FSPX kind 7 header: u32 0x403, u32 size - 0x14, u32 code
+///              dwords, u64 0, u8 0x40, u8 first user-data, u8 count, u8 0;
+///              records from +0x18 (FSPX compute stage)
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LooseMetadata {
@@ -618,6 +621,7 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     let (head, from) = match version {
         2 => (0xc, 0x10),
         3 => (0x14, 0x38),
+        0x403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
     if u32_at(meta, 4)? as usize + head != meta.len() {
@@ -1725,5 +1729,31 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    #[test]
+    fn loose_metadata_and_compute_read_fspx_0x403() {
+        let mut meta = vec![0u8; FSPX_RECORDS];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&0x10u32.to_le_bytes());
+        meta[0x14..0x18].copy_from_slice(&[0x40, 4, 1, 0]);
+        meta.extend(record(0x41, 0, 4, 0, 0, 2, 4, 0));
+        meta.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+
+        let m = loose_metadata(&meta).unwrap();
+        assert_eq!((m.version, m.code_dwords), (0x403, 0x10));
+        assert_eq!(m.used.len(), 1);
+
+        let mut code = vec![0u8; 0x40];
+        code[0x3c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        let c = loose_compute(&packet([8, 8, 1], 0xb8a), &code, &meta).unwrap();
+        let c = crate::Container::parse(&c).unwrap();
+        let p = native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap().remove(0);
+        assert_eq!(p.stage, HwStage::Cs);
+        assert_eq!(p.code.len(), 0x40);
+        assert_eq!(p.io, StageIo::Cs(ComputeIo { rsrc2: 0xb8a, threads: [8, 8, 1] }));
+        assert_eq!(p.used.len(), 1);
     }
 }
