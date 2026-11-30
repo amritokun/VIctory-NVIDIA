@@ -96,7 +96,31 @@ fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>>
     }
     &RETIRED[INDEX.with(|&i| i)]
 }
-/// Submissions started and finished (waited for).
+
+/// Retirements a thread keeps before taking its shard's lock: hundreds of
+/// thousands of descriptor slots are retired a second (`make_listed`'s
+/// `keep`), and going to the queue for each was 15% of the list
+/// translation's processor time (profiled 29.11 against the queue before the
+/// shards: 0.55 us a retirement, 0.07 us batched). [`bury`] drops what waited
+/// long after the last submission that may use it, so these reach it a little
+/// later than they could, and never earlier.
+const RETIRE_BATCH: usize = 256;
+
+thread_local! {
+    static TO_RETIRE: std::cell::RefCell<Vec<(u64, Retired)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Moves this thread's retirements into its shard, e.g. where its work of a
+/// list ends: one lock per [`RETIRE_BATCH`], not one per object.
+pub(crate) fn flush_retired() {
+    TO_RETIRE.with_borrow_mut(|batch| {
+        if batch.is_empty() {
+            return;
+        }
+        let mut retired = retired_shard().lock().unwrap_or_else(|e| e.into_inner());
+        retired.extend(batch.drain(..));
+    });
+}/// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -845,12 +869,16 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_shard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Resource(object)));
+    // Batched per thread ([`RETIRE_BATCH`]): the lock is taken once per few
+    // hundred, not once per slot.
+    let full = TO_RETIRE.with_borrow_mut(|batch| {
+        batch.push((started, Retired::Resource(object)));
+        batch.len() >= RETIRE_BATCH
+    });
+    if full {
+        flush_retired();
+    }
 }
-
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -868,6 +896,8 @@ fn bury_lag() -> u64 {
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
+    // This thread's batch first: what it holds may be older than `finished`.
+    flush_retired();
     uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
     let timing = relay_timing().then(Instant::now);
