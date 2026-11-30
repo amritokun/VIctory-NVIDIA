@@ -100,6 +100,73 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 /// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
 const BACKDROP_PROP: PCWSTR = w!("victory.backdrop");
+/// The size the title gave its top-level window when it made it. A window the player resizes (or
+/// maximises) no longer says what the picture's proportions are, so full screen keeps this.
+static CONTENT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// What to keep proportional: the title's own window size when it made one, else what the window
+/// shows now. A player's resize says the work area's proportions, not the picture's.
+fn proportions(remembered: Option<(i32, i32)>, client: (i32, i32)) -> (i32, i32) {
+    match remembered {
+        Some((width, height)) if width > 0 && height > 0 => (width, height),
+        _ => client,
+    }
+}
+
+/// Remembers the size the title gave its top-level window; zero for either leaves it unset.
+fn remember_content(width: i32, height: i32) {
+    if width > 0 && height > 0 {
+        *CONTENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((width, height));
+    }
+}
+
+fn remembered_content() -> Option<(i32, i32)> {
+    *CONTENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What full screen and a maximised window are fitted into (F1's ASPECT RATIO row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// The picture's own proportions: the size the title gave its window.
+    Picture,
+    /// A named ratio, e.g. 21:9 on a screen that wide.
+    Ratio(i32, i32),
+    /// The whole area, stretched (`VICTORY_ASPECT=stretch`, or `VICTORY_FULLSCREEN=stretch`).
+    Stretch,
+}
+
+/// The ratio `VICTORY_ASPECT` names. `stretch` (and the older `VICTORY_FULLSCREEN=stretch`) fill
+/// the area; an unknown name keeps the picture's own, as does leaving it unset.
+fn asked_fit(name: &str, fullscreen: Option<&str>) -> Fit {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("stretch") || fullscreen.is_some_and(|v| v.eq_ignore_ascii_case("stretch")) {
+        return Fit::Stretch;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "16:9" => Fit::Ratio(16, 9),
+        "16:10" => Fit::Ratio(16, 10),
+        "21:9" => Fit::Ratio(21, 9),
+        "32:9" => Fit::Ratio(32, 9),
+        "4:3" => Fit::Ratio(4, 3),
+        _ => Fit::Picture,
+    }
+}
+
+fn fit_asked() -> Fit {
+    asked_fit(
+        &std::env::var("VICTORY_ASPECT").unwrap_or_default(),
+        std::env::var("VICTORY_FULLSCREEN").ok().as_deref(),
+    )
+}
+
+/// The ratio to fit `picture` into, or `None` to fill the whole area.
+fn fit_ratio(fit: Fit, picture: (i32, i32)) -> Option<(i32, i32)> {
+    match fit {
+        Fit::Picture => Some(picture),
+        Fit::Ratio(width, height) => Some((width, height)),
+        Fit::Stretch => None,
+    }
+}
 
 /// Fullscreen, the English keyboard and the mouse capture are asked for
 /// (`=1`, or the F1 menu): left unset, the window and input stay as before.
@@ -133,32 +200,104 @@ fn ensure_dpi_aware() {
     });
 }
 
-/// Computes the centred `(x, y, w, h)` box for `content_w` x `content_h`
-/// inside `screen_w` x `screen_h`, preserving proportions unless `stretch`.
-fn fullscreen_box(
-    screen_w: i32,
-    screen_h: i32,
-    content_w: i32,
-    content_h: i32,
-    stretch: bool,
-) -> (i32, i32, i32, i32) {
-    if stretch || content_w <= 0 || content_h <= 0 || screen_w <= 0 || screen_h <= 0 {
-        return (0, 0, screen_w, screen_h);
+/// `content_w` x `content_h`'s proportions as the largest rectangle inside `area`, centred,
+/// with an even width and height (a half-pixel scale is never asked of the swap chain).
+/// `area` itself when `stretch`, or when either size says nothing.
+fn fit_rect(area: RECT, content_w: i32, content_h: i32, stretch: bool) -> RECT {
+    let area_w = area.right - area.left;
+    let area_h = area.bottom - area.top;
+    if stretch || content_w <= 0 || content_h <= 0 || area_w <= 0 || area_h <= 0 {
+        return area;
     }
     let scale = f64::min(
-        f64::from(screen_w) / f64::from(content_w),
-        f64::from(screen_h) / f64::from(content_h),
+        f64::from(area_w) / f64::from(content_w),
+        f64::from(area_h) / f64::from(content_h),
     );
-    let w = ((f64::from(content_w) * scale).round() as i32).clamp(1, screen_w);
-    let h = ((f64::from(content_h) * scale).round() as i32).clamp(1, screen_h);
-    ((screen_w - w) / 2, (screen_h - h) / 2, w, h)
+    let even = |value: f64, limit: i32| {
+        let n = (value.round() as i32).clamp(2, limit.max(2));
+        (n & !1).max(2)
+    };
+    let width = even(f64::from(content_w) * scale, area_w);
+    let height = even(f64::from(content_h) * scale, area_h);
+    let left = area.left + (((area_w - width) / 2) & !1);
+    let top = area.top + (((area_h - height) / 2) & !1);
+    RECT { left, top, right: left + width, bottom: top + height }
 }
 
-fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
+/// `width` x `height` centred inside `area` (a `VICTORY_FULLSCREEN_RES` smaller than the monitor).
+fn centered_rect(area: RECT, width: i32, height: i32) -> RECT {
+    let area_w = area.right - area.left;
+    let area_h = area.bottom - area.top;
+    let width = width.clamp(1, area_w.max(1));
+    let height = height.clamp(1, area_h.max(1));
+    let left = area.left + (area_w - width) / 2;
+    let top = area.top + (area_h - height) / 2;
+    RECT { left, top, right: left + width, bottom: top + height }
+}
+
+/// The monitor `hwnd` is on, in physical pixels (the process is per-monitor DPI aware by then).
+fn monitor_of(hwnd: HWND) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    // SAFETY: plain queries on a window of this thread; the structure is ours.
+    unsafe {
+        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<gdi::MONITORINFO>() as u32;
+        (gdi::GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+}
+
+/// [`monitor_of`]'s work area: the monitor without its taskbar and docked bars.
+fn work_area_of(hwnd: HWND) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    // SAFETY: plain queries on a window of this thread; the structure is ours.
+    unsafe {
+        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<gdi::MONITORINFO>() as u32;
+        (gdi::GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+    }
+}
+
+/// The window rectangle a `width` x `height` client area needs with this window's frame: `left`
+/// and `top` are the frame's own margins (negative) for a client area at (0, 0).
+fn with_frame(hwnd: HWND, width: i32, height: i32) -> RECT {
+    // SAFETY: plain queries and a pure calculation.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        let mut rect = RECT { left: 0, top: 0, right: width, bottom: height };
+        wm::AdjustWindowRectEx(&mut rect, style, 0, ex);
+        rect
+    }
+}
+
+/// A maximised window's `(x, y, width, height)`: `site` (the picture's box) in the frame
+/// [`with_frame`] measured.
+fn maximised_for(site: RECT, frame: RECT) -> (i32, i32, i32, i32) {
+    (
+        site.left + frame.left,
+        site.top + frame.top,
+        frame.right - frame.left,
+        frame.bottom - frame.top,
+    )
+}
+
+/// A black backdrop behind `hwnd`, covering `area` (the whole monitor), so that the bars beside
+/// an aspect-fitted window are black rather than the desktop.
+fn spawn_backdrop(hwnd: HWND, area: RECT) {
     use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     static CLASS: std::sync::Once = std::sync::Once::new();
     const CLASS_NAME: PCWSTR = w!("VictoryBackdrop");
+    let (x, y, width, height) =
+        (area.left, area.top, area.right - area.left, area.bottom - area.top);
     // SAFETY: registers a minimal black-background class once and creates a disabled,
     // non-activating tool window placed directly behind `hwnd` in Z-order.
     unsafe {
@@ -184,10 +323,10 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
             CLASS_NAME,
             w!(""),
             wm::WS_POPUP | wm::WS_DISABLED,
-            0,
-            0,
-            screen_w,
-            screen_h,
+            x,
+            y,
+            width,
+            height,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             GetModuleHandleW(std::ptr::null()),
@@ -198,10 +337,10 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
             wm::SetWindowPos(
                 backdrop,
                 hwnd,
-                0,
-                0,
-                screen_w,
-                screen_h,
+                x,
+                y,
+                width,
+                height,
                 wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
             );
         }
@@ -213,35 +352,49 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
         return;
     }
     ensure_dpi_aware();
-    let stretch = std::env::var_os("VICTORY_FULLSCREEN").is_some_and(|v| v == "stretch");
+    let fit = fit_asked();
     // SAFETY: this thread owns the newly created top-level window.
     unsafe {
-        let (cw, ch) = if orig_w > 0 && orig_h > 0 {
+        let picture = if orig_w > 0 && orig_h > 0 {
+            remember_content(orig_w, orig_h);
             (orig_w, orig_h)
         } else {
             let mut client = RECT::default();
-            if wm::GetClientRect(hwnd, &mut client) != 0 {
+            let shown = if wm::GetClientRect(hwnd, &mut client) != 0 {
                 (client.right - client.left, client.bottom - client.top)
             } else {
                 (0, 0)
-            }
+            };
+            proportions(remembered_content(), shown)
         };
-        let (sw, sh) = std::env::var("VICTORY_FULLSCREEN_RES")
+        let (cw, ch) = fit_ratio(fit, picture).unwrap_or(picture);
+        let monitor = monitor_of(hwnd).unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: wm::GetSystemMetrics(wm::SM_CXSCREEN),
+            bottom: wm::GetSystemMetrics(wm::SM_CYSCREEN),
+        });
+        // `VICTORY_FULLSCREEN_RES` limits the window: a smaller box, centred on this monitor.
+        let area = std::env::var("VICTORY_FULLSCREEN_RES")
             .ok()
             .as_deref()
             .and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
-        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
-        enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
+            .map_or(monitor, |(width, height)| centered_rect(monitor, width, height));
+        let site = fit_rect(area, cw, ch, matches!(fit, Fit::Stretch));
+        enter_borderless(hwnd, site);
         let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
-        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
-            spawn_backdrop(hwnd, sw, sh);
+        let filled = site.left == monitor.left
+            && site.top == monitor.top
+            && site.right == monitor.right
+            && site.bottom == monitor.bottom;
+        if bars && cw >= 320 && ch >= 200 && !filled {
+            spawn_backdrop(hwnd, monitor);
         }
         tracing::info!(
-            screen = ?(sw, sh),
+            monitor = ?(monitor.right - monitor.left, monitor.bottom - monitor.top),
             content = ?(cw, ch),
-            placed = ?(x, y, width, height),
-            stretch,
+            placed = ?(site.left, site.top, site.right - site.left, site.bottom - site.top),
+            fit = ?fit,
             "borderless fullscreen applied"
         );
     }
@@ -292,7 +445,6 @@ unsafe fn enter_borderless(hwnd: HWND, area: RECT) {
 /// Going back also removes the black backdrop `VICTORY_FULLSCREEN` may have
 /// put behind an aspect-fitted window.
 fn toggle_fullscreen(hwnd: HWND) {
-    use windows_sys::Win32::Graphics::Gdi as gdi;
     // SAFETY: runs on the window's thread; local structures.
     unsafe {
         let saved = {
@@ -311,13 +463,38 @@ fn toggle_fullscreen(hwnd: HWND) {
                 wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
             return;
         }
-        let mut info: gdi::MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<gdi::MONITORINFO>() as u32;
-        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
+        ensure_dpi_aware();
+        let Some(area) = monitor_of(hwnd) else {
             return;
+        };
+        // The proportions to keep are the title's own, read before the window is resized: a window
+        // the player has dragged larger or maximised says the work area's, and keeping those gave
+        // a stretched full screen.
+        let mut client = RECT::default();
+        let shown = if wm::GetClientRect(hwnd, &mut client) != 0 {
+            (client.right - client.left, client.bottom - client.top)
+        } else {
+            (0, 0)
+        };
+        let picture = proportions(remembered_content(), shown);
+        let fit = fit_asked();
+        let (cw, ch) = fit_ratio(fit, picture).unwrap_or(picture);
+        let site = fit_rect(area, cw, ch, matches!(fit, Fit::Stretch));
+        enter_borderless(hwnd, site);
+        let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
+        let filled = site.left == area.left
+            && site.top == area.top
+            && site.right == area.right
+            && site.bottom == area.bottom;
+        if bars && cw >= 320 && ch >= 200 && !filled {
+            spawn_backdrop(hwnd, area);
         }
-        enter_borderless(hwnd, info.rcMonitor);
+        tracing::info!(
+            content = ?(cw, ch),
+            placed = ?(site.left, site.top, site.right - site.left, site.bottom - site.top),
+            fit = ?fit,
+            "Alt+Enter: borderless full screen"
+        );
     }
 }
 
@@ -625,6 +802,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() && !offscreen() {
+            remember_content(orig_w, orig_h);
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
             super::icon::start(hwnd);
@@ -656,6 +834,29 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // A maximised window is fitted the way full screen is (F1's ASPECT RATIO row): Windows would
+    // give it the whole work area, and the swap chain stretches the picture on a wider or taller
+    // screen. `stretch` leaves Windows to fill the work area, as before.
+    // SAFETY: WM_GETMINMAXINFO hands a MINMAXINFO in `lparam`, and the window is this thread's.
+    if message == wm::WM_GETMINMAXINFO && lparam != 0 && unsafe { wm::GetParent(hwnd) }.is_null() {
+        let mut client = RECT::default();
+        let shown = if unsafe { wm::GetClientRect(hwnd, &mut client) } != 0 {
+            (client.right - client.left, client.bottom - client.top)
+        } else {
+            (0, 0)
+        };
+        let picture = proportions(remembered_content(), shown);
+        if let (Some((cw, ch)), Some(work)) = (fit_ratio(fit_asked(), picture), work_area_of(hwnd)) {
+            let site = fit_rect(work, cw, ch, false);
+            let frame = with_frame(hwnd, site.right - site.left, site.bottom - site.top);
+            let (x, y, width, height) = maximised_for(site, frame);
+            // SAFETY: the system passed a MINMAXINFO with this message.
+            let info = unsafe { &mut *(lparam as *mut wm::MINMAXINFO) };
+            info.ptMaxPosition = POINT { x, y };
+            info.ptMaxSize = POINT { x: width, y: height };
+            return 0;
+        }
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
@@ -1144,16 +1345,103 @@ mod tests {
 
     #[test]
     fn fullscreen_box_preserves_aspect_on_ultrawide_and_tall_screens() {
+        let boxed = |screen_w: i32, screen_h: i32, content_w: i32, content_h: i32, stretch: bool| {
+            let site = fit_rect(area(0, 0, screen_w, screen_h), content_w, content_h, stretch);
+            (site.left, site.top, site.right - site.left, site.bottom - site.top)
+        };
         // 4K 16:9 on a 5120x2160 (21:9) display: native 1:1 3840x2160 centred with 640px bars.
-        assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, false), (640, 0, 3840, 2160));
+        assert_eq!(boxed(5120, 2160, 3840, 2160, false), (640, 0, 3840, 2160));
         // 1440p 16:9 on a 5120x2160 (21:9) display: scaled 1.5x to 3840x2160 centred.
-        assert_eq!(fullscreen_box(5120, 2160, 2560, 1440, false), (640, 0, 3840, 2160));
+        assert_eq!(boxed(5120, 2160, 2560, 1440, false), (640, 0, 3840, 2160));
         // 1440p 16:9 on a 5120x1440 (32:9) display: 2560x1440 centred with 1280px bars.
-        assert_eq!(fullscreen_box(5120, 1440, 2560, 1440, false), (1280, 0, 2560, 1440));
+        assert_eq!(boxed(5120, 1440, 2560, 1440, false), (1280, 0, 2560, 1440));
         // 16:9 on a 16:10 (2560x1600) display: letterboxed vertically at 2560x1440.
-        assert_eq!(fullscreen_box(2560, 1600, 2560, 1440, false), (0, 80, 2560, 1440));
+        assert_eq!(boxed(2560, 1600, 2560, 1440, false), (0, 80, 2560, 1440));
         // Explicit stretch fills the screen.
-        assert_eq!(fullscreen_box(5120, 2160, 3840, 2160, true), (0, 0, 5120, 2160));
+        assert_eq!(boxed(5120, 2160, 3840, 2160, true), (0, 0, 5120, 2160));
+    }
+
+    fn area(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    /// `windows-sys`' `RECT` has no `PartialEq` or `Debug`; compare its four numbers.
+    fn corners(r: RECT) -> (i32, i32, i32, i32) {
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    #[test]
+    fn fit_rect_keeps_proportions_centred_on_that_monitor() {
+        // 1440p 16:9 in a 5120x2160 ultrawide: 3840x2160 between 640px pillars.
+        let site = fit_rect(area(0, 0, 5120, 2160), 2560, 1440, false);
+        assert_eq!(corners(site), (640, 0, 4480, 2160));
+        // A monitor with a negative origin keeps the box on it, not at the virtual origin.
+        let site = fit_rect(area(2560, -708, 5120, 1452), 1920, 1080, false);
+        assert_eq!((site.left, site.top), (2560, -348));
+        assert_eq!((site.right - site.left, site.bottom - site.top), (2560, 1440));
+        // Stretch, and sizes that say nothing: the whole area.
+        assert_eq!(corners(fit_rect(area(0, 0, 100, 50), 16, 9, true)), (0, 0, 100, 50));
+        assert_eq!(corners(fit_rect(area(0, 0, 100, 50), 0, 0, false)), (0, 0, 100, 50));
+    }
+
+    #[test]
+    fn fit_rect_has_even_edges() {
+        // 2420x1668 with 4:3 content: the scale is not whole, the edges still are.
+        let site = fit_rect(area(0, 0, 2421, 1669), 800, 600, false);
+        let (w, h) = (site.right - site.left, site.bottom - site.top);
+        assert_eq!((w & 1, h & 1), (0, 0), "{w}x{h}");
+        assert!(site.left >= 0 && site.top >= 0 && site.right <= 2421 && site.bottom <= 1669);
+    }
+
+    #[test]
+    fn a_smaller_fullscreen_res_is_centred_on_the_monitor() {
+        let monitor = area(2560, -708, 5120, 1452);
+        let limited = centered_rect(monitor, 1920, 1080);
+        assert_eq!(corners(limited), (2880, -168, 4800, 912));
+        // 16:9 content inside that limit is that limit.
+        let site = fit_rect(limited, 1920, 1080, false);
+        assert_eq!(
+            (site.left, site.top, site.right - site.left, site.bottom - site.top),
+            (2880, -168, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn the_aspect_row_names_the_box_the_picture_is_fitted_into() {
+        // Left unset, the picture's own proportions.
+        assert_eq!(asked_fit("", None), Fit::Picture);
+        // F1's ASPECT RATIO: a named box, and STRETCH fills the screen.
+        assert_eq!(asked_fit("16:9", None), Fit::Ratio(16, 9));
+        assert_eq!(asked_fit("21:9", None), Fit::Ratio(21, 9));
+        assert_eq!(asked_fit(" 4:3 ", None), Fit::Ratio(4, 3));
+        assert_eq!(asked_fit("stretch", None), Fit::Stretch);
+        // The older switch still fills the screen; an unknown name keeps the picture.
+        assert_eq!(asked_fit("", Some("stretch")), Fit::Stretch);
+        assert_eq!(asked_fit("banana", None), Fit::Picture);
+        // `fit_ratio` gives 16:9 into a 21:9 area bars at the sides, and STRETCH nothing to keep.
+        assert_eq!(fit_ratio(Fit::Ratio(16, 9), (3840, 2160)), Some((16, 9)));
+        assert_eq!(fit_ratio(Fit::Picture, (3840, 2160)), Some((3840, 2160)));
+        assert_eq!(fit_ratio(Fit::Stretch, (3840, 2160)), None);
+    }
+
+    #[test]
+    fn a_maximised_window_keeps_its_frame_and_the_pictures_place() {
+        // A 3840x2160 picture's box on a 5120x2160 work area, with an 8px / 31px frame.
+        let site = fit_rect(area(0, 0, 5120, 2160), 3840, 2160, false);
+        let frame = RECT { left: -8, top: -31, right: 3840 + 8, bottom: 2160 + 8 };
+        let (x, y, width, height) = maximised_for(site, frame);
+        assert_eq!((x, y), (632, -31));
+        assert_eq!((width, height), (3856, 2199));
+    }
+
+    #[test]
+    fn a_resized_window_does_not_redefine_the_picture() {
+        // The title made a 3840x2160 window; the player then maximises it on a 2420x1668 screen.
+        assert_eq!(proportions(Some((3840, 2160)), (2420, 1668)), (3840, 2160));
+        // Nothing remembered (a window from before this was kept): what it shows now.
+        assert_eq!(proportions(None, (2420, 1668)), (2420, 1668));
+        // A size that says nothing is not remembered either.
+        assert_eq!(proportions(Some((0, 0)), (2420, 1668)), (2420, 1668));
     }
 
     #[test]

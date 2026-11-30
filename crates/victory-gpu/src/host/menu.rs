@@ -245,6 +245,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    // The box full screen and a maximised window are fitted into: 16:9 keeps the picture's own
+    // proportions; STRETCH fills the screen (what full screen used to do).
+    Item { var: "VICTORY_ASPECT", label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("16:10", "16:10"), ("21:9", "21:9"), ("32:9", "32:9"), ("4:3", "4:3"), ("stretch", "STRETCH (FILL)")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -338,6 +341,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
             "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
             "OFF WHILE YOU PLAY.",
+        ],
+        "VICTORY_ASPECT" => [
+            "THE SHAPE OF THE PICTURE IN FULL SCREEN AND WHEN THE WINDOW",
+            "IS MAXIMISED. 16:9 KEEPS IT AS THE GAME DRAWS IT, WITH BARS",
+            "BESIDE IT ON A WIDER SCREEN. STRETCH FILLS THE WHOLE SCREEN.",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
@@ -2125,10 +2133,11 @@ mod tests {
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
+        // The menu scrolls: keep the console row in the window first (#rows above it).
+        menu.at = console;
         "series-x".clone_into(&mut menu.values[console]);
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
-        menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
@@ -2283,3 +2292,4 @@ mod tests {
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
     }
 }
+
