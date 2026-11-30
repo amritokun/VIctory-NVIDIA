@@ -1711,6 +1711,22 @@ extern "system" fn copy_texture_region(
 }
 
 #[cfg(windows)]
+fn subresource_count(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize).max(1)
+    };
+    let planes = if matches!(desc.Format.0 as u32, 19..=22 | 44..=47) {
+        2
+    } else {
+        1
+    };
+    u32::from(desc.MipLevels).max(1) * layers * planes
+}
+
+#[cfg(windows)]
 fn mip_size(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, sub: u32) -> (u64, u64, u64) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let mips = u32::from(desc.MipLevels).max(1);
@@ -1735,20 +1751,11 @@ fn record_resource_copy(
     from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D};
     use windows::core::Interface;
 
     // SAFETY: `to` and `from` are live D3D12 textures.
     let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
     let (src_fmt, dst_fmt) = (from_desc.Format.0 as u32, to_desc.Format.0 as u32);
-    let subresource_count = |d: &D3D12_RESOURCE_DESC| {
-        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            u32::from(d.DepthOrArraySize).max(1)
-        };
-        u32::from(d.MipLevels).max(1) * layers
-    };
     let to_subs = subresource_count(&to_desc);
     let from_subs = subresource_count(&from_desc);
 
@@ -1846,7 +1853,9 @@ fn record_texture_copy(
     // SAFETY: `to` is a live D3D12 texture.
     let dst_desc = unsafe { to.GetDesc() };
     let dst_fmt = dst_desc.Format.0 as u32;
-    let dst_size = mip_size(&dst_desc, to_location.footprint.offset as u32);
+    let dst_sub = to_location.footprint.offset as u32;
+    let dst_subs = subresource_count(&dst_desc);
+    let dst_size = mip_size(&dst_desc, dst_sub);
     // SAFETY: `b_ptr` is a valid `D3D12_BOX` pointer from the caller when present.
     let src_box = host_box.map(|b_ptr| {
         let b = unsafe { *b_ptr };
@@ -1855,6 +1864,40 @@ fn record_texture_copy(
 
     let src_tex_if_sub = src_texture.filter(|_| from.kind != FOOTPRINT);
     let src_desc_opt = src_tex_if_sub.map(|tex| unsafe { tex.GetDesc() });
+    if crate::toggled!("VICTORY_GEOMETRY_COPIES") {
+        if to_location.kind != FOOTPRINT && dst_sub >= dst_subs {
+            static DST_OOB: AtomicU64 = AtomicU64::new(0);
+            let n = DST_OOB.fetch_add(1, Relaxed) + 1;
+            if n <= 16 || n.is_multiple_of(256) {
+                tracing::warn!(
+                    count = n,
+                    dst_fmt,
+                    dst_sub,
+                    dst_subs,
+                    "skipping CopyTextureRegion with out-of-range destination subresource"
+                );
+            }
+            return;
+        }
+        if let Some(src_desc) = &src_desc_opt {
+            let src_sub = from.footprint.offset as u32;
+            let src_subs = subresource_count(src_desc);
+            if src_sub >= src_subs {
+                static SRC_OOB: AtomicU64 = AtomicU64::new(0);
+                let n = SRC_OOB.fetch_add(1, Relaxed) + 1;
+                if n <= 16 || n.is_multiple_of(256) {
+                    tracing::warn!(
+                        count = n,
+                        src_fmt = src_desc.Format.0 as u32,
+                        src_sub,
+                        src_subs,
+                        "skipping CopyTextureRegion with out-of-range source subresource"
+                    );
+                }
+                return;
+            }
+        }
+    }
     let (src_fmt, src_size) = match &src_desc_opt {
         Some(d) => (d.Format.0 as u32, mip_size(d, from.footprint.offset as u32)),
         None => (
@@ -5259,6 +5302,25 @@ mod tests {
             Some(&src_tex),
             sub_loc(&src_tex),
             None,
+        );
+
+        // 3) Out-of-range destination subresource index (e.g. sub=6 on a 1-mip destination, id=850):
+        //    must also be skipped cleanly so Close() does not fail with 0x80070057.
+        let oob_dst_loc = CopyLocation {
+            resource: dst_tex.as_raw().cast_const().cast(),
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint::subresource_index(6),
+        };
+        record_texture_copy(
+            &list,
+            &dst_tex,
+            oob_dst_loc,
+            0,
+            0,
+            0,
+            Some(&src_tex),
+            sub_loc(&src_tex),
+            Some(&raw const valid_box),
         );
 
         unsafe {
