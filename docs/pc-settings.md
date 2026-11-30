@@ -81,7 +81,7 @@ change that needs the device reset (the graphics and video settings).
 YES applies and saves; NO puts the old settings back. The rows follow
 that. A Resolution pick is kept by VIctory: saved when the menu is left
 and applied at the next start, dropped by that NO (see
-[Resolution](#resolution); live only with `VICTORY_LIVE_RESOLUTION=1`,
+[Resolution](#resolution); live only with `VICTORY_LIVE_RESETS=1`,
 experimental), through hooks at the menu's close (`0x23A59A0`) and revert
 (`0x23A7180`). The Refresh Rate, Window Mode, VSync and Triple Buffering
 rows, the launcher's and VIctory's rows keep their choices the same way,
@@ -94,6 +94,13 @@ saved and the layer takes it within a quarter of a second (see
 [The launcher's rows](#the-launchers-rows) and
 [The VIctory rows](#the-victory-rows)).
 
+The stock Graphics rows — the Graphics and Advanced Graphics sections'
+own rows — are the exception: the title applies them with its
+graphics-device reset, which hung in game, so a change to them is kept
+for the next start instead (see
+[Stock Graphics rows](#stock-graphics-rows)). Its choices are kept in the
+same file, as `stock=<hash>:<type>:<value>,...`.
+
 Before SetSettings runs, VIctory looks at what it is handed
 (`crates/victory-gpu/src/settings_accept.rs`, from the caves at Accept and
 at the menu's apply): the object Accept builds from the current settings,
@@ -102,12 +109,12 @@ menu is left and the copy still differs from the current settings. It
 logs every field of the video settings the working copy
 changes — its offset, old and new value, the member where VIctory knows
 it — and their count, so a run says what the title was asked to change
-when it resets its device. Two rules keep changes from the title (see
-[Stock Graphics rows](#stock-graphics-rows)): at a 3840x2160 output
-the Graphics tab's own rows are put back as the current settings have
-them, and the render-scaling row never reaches SetSettings with a scene
-past 2560x1440, whether the menu changed it or a new output outgrew the
-value it keeps.
+when it resets its device. Three rules keep changes from the title (see
+[Stock Graphics rows](#stock-graphics-rows)): at every output the
+Graphics tab's own rows are put back as the current settings have them —
+their changes kept for the next start — and the render-scaling row never
+reaches SetSettings with a scene past 2560x1440, whether the menu changed
+it or a new output outgrew the value it keeps.
 
 ## Text
 
@@ -282,9 +289,11 @@ goes through that device reset, and in game the title's device reset hung
 (two of three observed same-size resets at a 3840x2160 output, and a
 VSync change's under frame generation); until that is found, the live
 change is only there for investigating it, with
-`VICTORY_LIVE_RESOLUTION=1`, experimental and off by default.
+`VICTORY_LIVE_RESETS=1`, experimental and off by default — the one switch
+for every row that goes through the reset (see
+[Stock Graphics rows](#stock-graphics-rows)).
 
-With `VICTORY_LIVE_RESOLUTION=1` and the Series X profile the output
+With `VICTORY_LIVE_RESETS=1` and the Series X profile the output
 follows the row live (but see below for two cases where it does not). A
 pick goes into the menu's working copy as the other rows' picks do (the
 game's own resolutionFullscreen setting), so the menu counts it as a
@@ -331,7 +340,7 @@ start, saved when the menu is left. The title itself is told of one
 display mode only, the size the session starts at.
 
 Two cases keep a session's output as it starts even with
-`VICTORY_LIVE_RESOLUTION=1`, a pick waiting for the
+`VICTORY_LIVE_RESETS=1`, a pick waiting for the
 next start as on Series S. With `VICTORY_NATIVE_4K=1` (no DLSS) and no
 saved size, the session keeps the stock path, whose full-size scene that
 switch asks for. And DLAA's scene is the output's full size, which the
@@ -562,9 +571,10 @@ it is written to `victory-settings.txt`; most of it applies at the next
 start — the rows' descriptions say so, and why: the title reads the
 console type once, at its start, to choose its renderer, memory heaps and
 pools, and the renderer and NVIDIA's Streamline are set up before the
-title starts. With `VICTORY_LIVE_RESOLUTION=1` (experimental, see
-[Resolution](#resolution)), three things a session takes at once; without
-it, Series X Picture, DLSS Quality and Series S Render Resolution apply at
+title starts. With `VICTORY_LIVE_RESETS=1` (experimental, see
+[Resolution](#resolution) and [Stock Graphics rows](#stock-graphics-rows)),
+three things a session takes at once; without it, Series X Picture, DLSS
+Quality, Series S Render Resolution and the stock Graphics rows apply at
 the next start too, at every output size:
 
 - **Series X Picture**, 2560x1440 or 3840x2160, where the output follows
@@ -627,17 +637,69 @@ vSync). #2862 (Marvisak/VIctory) reports an
 out-of-memory crash when a stock Graphics change is confirmed
 (render-target reconfiguration).
 
-So while the session's output is 3840x2160 those rows are read-only:
-Accept puts the Graphics section's rows and the Advanced Graphics
-section's back as the current settings have them, and SetSettings sees
-none of their changes. The rows still step in the menu, a NO drops the
-picks as any other, and the log says
-`settings rows: stock Graphics changes are not applied at 3840x2160
-output: ...`, with each field's offset, old and new value. The video
-rows (Resolution) and the console's Display rows go through as before.
-Below 3840x2160 the stock rows apply as the title applies them.
-`VICTORY_STOCK_GRAPHICS_4K=1` lets them through at 3840x2160 too (for
-the same-size reset's live gate), logged once.
+So a stock change never goes through that reset by default. Accept puts
+the Graphics section's rows and the Advanced Graphics section's back as
+the current settings have them, at every output size, and SetSettings
+sees none of their changes. The rows still step in the menu, and a NO
+drops the picks as any other. The log says
+`settings rows: stock Graphics changes are not applied live
+(VICTORY_LIVE_RESETS=1 has them live): ...`, with each field's offset,
+old and new value. The video rows (Resolution) and the console's Display
+rows go through as before.
+
+What becomes of the change depends on the session:
+
+- With the native output path — every Series X session with the rows —
+  it is kept for the next start, in `pc-settings.txt` as
+  `stock=<hash>:<type>:<value>,...`: one entry per member, named by the
+  hash of its name as the retail build's descriptors hold it, with the
+  descriptor's type byte and the member's u32 (a bool's 0 or 1). The menu
+  shows what is kept: when Settings opens, the kept entries are written
+  into the menu's working copy, so the rows show the values the next start
+  applies (this session may still run the old ones). When it is left, every
+  kept entry takes the value its row shows, and the members the menu's
+  apply found changed join: a kept choice set back to the value the game
+  runs is kept at that value, not left stale, and Restore Defaults keeps
+  the defaults for the kept members too; a close that changed nothing
+  writes nothing. (The apply puts the stock rows back into the copy before
+  SetSettings sees them, so at the close the copy shows the game's values:
+  VIctory keeps what the copy held before that put-back, and reads the
+  copy itself when no apply ran.) A NO drops the menu's changes as any
+  other, and the close after it keeps nothing — the kept entries stay as
+  they were. At the next start the entries are checked against the
+  descriptors of the mapped image — an entry whose hash is no stock
+  member's, or whose type is not its member's, is skipped with a warning —
+  and the rest are written into every copy the title makes of its settings
+  collection, the boot apply's first, before the title makes its device. A
+  kept render-scaling value whose scene at the output the session runs at
+  would be past 2560x1440 is applied at what fits for that output — the
+  rule of the render-scaling row below — logged once at the start, the
+  file keeping the value saved; the fit is for the session's output (the
+  native output path's size, what the store's stub writes as the copy's
+  resolutionFullscreen), never for a copy's own value, and a copy that
+  says another is logged against it. The render-scaling row's description
+  says both shares then, after its usual sentence: "Saved: 1/1. This
+  output runs 2/3: 1/1 applies where its scene has no more pixels than
+  2560x1440." The render-scaling row is the only stock member the output
+  limits.
+  The title applies them with its reset at the start; their descriptions
+  say "A change is saved when Settings is left and applies the next time
+  the game starts." The file is never cleared — an entry stays even at the
+  value the title would default to, since the title's default is never
+  seen to compare with — and the title's own settings never hold the stock
+  rows' changes. One case is not followed: after the menu's Apply command,
+  which puts the copy back without closing the menu, a row stepped and
+  then stepped back to the game's value before the menu is left is kept
+  at the Apply's value.
+- Without the native output path (Series S, the stock output) there is no
+  store to write into, so the change is dropped: the rows are read-only,
+  and their descriptions say "A change cannot be applied in this
+  configuration: the game keeps its current value."
+- With `VICTORY_LIVE_RESETS=1` (experimental, off by default; see
+  [Switches](#switches)) the stock rows apply live, as the title applies
+  them, and nothing is kept: the reset the hang was seen in. At a
+  3840x2160 output they are put back there too, unless
+  `VICTORY_STOCK_GRAPHICS_4K=1`, logged once.
 
 The render-scaling row (the Advanced Graphics section's `scalingMode`:
 the scene's share of the output, 16 values from 1:1 to 5:2) never
@@ -664,5 +726,5 @@ would be larger than 2560x1440 (render-target heap)`.
 | `VICTORY_TEARING=0` | no tearing presents, whatever the VSync row says |
 | `VICTORY_DISPLAY_MODE=WxH` | the display mode reported to the title at start |
 | `VICTORY_DISPLAY_REFRESH=<hz>` | an extra refresh rate in the reported mode list and in the Refresh Rate row |
-| `VICTORY_STOCK_GRAPHICS_4K=1` | the stock Graphics rows apply at a 3840x2160 output too (the same-size reset's live gate) |
-| `VICTORY_LIVE_RESOLUTION=1` | experimental, off by default: the Resolution row changes the output live and the scene rows (DLSS Quality, Series S Render Resolution, Series X Picture's 1080p to 1440p) change the scene live, through the game's device reset, which hung in game; without it they apply at the next start |
+| `VICTORY_STOCK_GRAPHICS_4K=1` | with `VICTORY_LIVE_RESETS=1`: the stock Graphics rows apply at a 3840x2160 output too (the same-size reset's live gate); without it, nothing |
+| `VICTORY_LIVE_RESETS=1` | experimental, off by default: the one switch for every live device reset — the Resolution row changes the output live, the scene rows (DLSS Quality, Series S Render Resolution, Series X Picture's 1080p to 1440p) change the scene live, and the stock Graphics rows go through SetSettings as the title applies them (below 3840x2160, and there too with `VICTORY_STOCK_GRAPHICS_4K=1`); the reset hung in game, so without it every one of them is kept for the next start |

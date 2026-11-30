@@ -16,7 +16,7 @@
 //! answer as the title's own. When VIctory has no text for the key, the cave
 //! runs the title's lookup as before.
 //!
-//! Three sources answer, in this order:
+//! Four sources answer, in this order:
 //!
 //! - `TEXT` holds the English for the keys of VIctory's own that the rows
 //!   name: the Graphics tab's and its sections' titles, the Video and the
@@ -34,6 +34,12 @@
 //!   rate, window mode and vSync, and the launcher rows' values (frame
 //!   generation levels and types, DLSS models). The rows' steppers show
 //!   their value looked up as a text key, and their values are those keys.
+//! - The stock Graphics rows' descriptions, with what a change comes to
+//!   this run appended ([`stock_rows`]: the next start's, or nothing can
+//!   take it), from `STOCK_ROWS`, built once when `apps/victory`'s
+//!   `pc_settings` says which it is; the render-scaling row's says too where
+//!   the start applied a kept value of it at another share than the one
+//!   saved, for the session's output ([`stock_scaling_fitted`]).
 //!
 //! Every text lookup of the title passes through the hook, the game's own
 //! texts included, and most of them are misses here. So a lookup takes no lock
@@ -45,7 +51,7 @@ use std::ffi::CStr;
 use std::io::Write;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 use victory_core::settings::{stock_labels, Text};
 
@@ -113,7 +119,7 @@ pub const fn joaat(key: &str) -> u32 {
 
 /// The title's hash of a setting's member name: joaat over the name as
 /// written, without the lowercasing a text key gets ([`LABELS`]).
-const fn member(name: &str) -> u32 {
+pub(crate) const fn member(name: &str) -> u32 {
     Joaat::new().feed_as_written(name.as_bytes()).finish()
 }
 
@@ -482,10 +488,137 @@ static STOCK: LazyLock<Vec<(u32, &'static CStr)>> = LazyLock::new(|| {
     table
 });
 
+/// What the stock Graphics rows do with a change, for the run: set by
+/// `apps/victory`'s `pc_settings` once it knows the session
+/// ([`stock_rows`]), before the title asks for any text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockRows {
+    /// `VICTORY_LIVE_RESETS=1`: the title applies them live, through its
+    /// device reset; the descriptions say nothing more.
+    Live,
+    /// The native output path: the guard keeps a change from SetSettings,
+    /// it is saved when Settings is left and written into every settings
+    /// store at the next start.
+    NextStart,
+    /// No native output path (Series S, the stock output): the guard keeps
+    /// a change from SetSettings and nothing takes it later.
+    ReadOnly,
+}
+
+/// What the stock Graphics rows' descriptions say of a change under
+/// [`StockRows::NextStart`] and [`StockRows::ReadOnly`], appended to each.
+const NEXT_START: &str = "A change is saved when Settings is left and applies the next time the game starts.";
+const READ_ONLY: &str = "A change cannot be applied in this configuration: the game keeps its current value.";
+
+/// The render-scaling row's (scalingMode's) description key: the row
+/// `stock_labels` names "Upscaling mode", between POMQuality's and
+/// scatteringVolumeQuality's in the title's order, as the members follow
+/// each other.
+const SCALING_DESC: u32 = 0xc463_1129;
+
+/// The stock Graphics rows' descriptions with [`NEXT_START`] or
+/// [`READ_ONLY`] appended, by description key — and the render-scaling
+/// row's with what a start did to a kept value of it ([`fitted_sentence`])
+/// when one was fitted: built once by [`stock_rows`], its strings kept as
+/// [`STOCK`]'s are, and answered after every other table. Empty under
+/// [`StockRows::Live`] and before [`stock_rows`] ran.
+static STOCK_ROWS: OnceLock<Vec<(u32, &'static CStr)>> = OnceLock::new();
+
+/// A kept render-scaling value the start applied at another share than the
+/// one saved: the share saved and the share the session's output runs, each
+/// as the log writes it (`(2, 3)` is 2/3). Set once by
+/// [`stock_scaling_fitted`], read when [`stock_rows`] builds.
+static FITTED: OnceLock<((u32, u32), (u32, u32))> = OnceLock::new();
+
+/// `share` as the log writes it: `2/3`.
+fn share(share: (u32, u32)) -> String {
+    format!("{}/{}", share.0, share.1)
+}
+
+/// What the render-scaling row's description says of a kept value the start
+/// fitted to the session's output: `fitted` the share saved and the share
+/// this output runs.
+fn fitted_sentence(fitted: ((u32, u32), (u32, u32))) -> String {
+    let (saved, runs) = fitted;
+    format!("Saved: {}. This output runs {}: {} applies where its scene has no more pixels than 2560x1440.", share(saved), share(runs), share(saved))
+}
+
+/// The Video section's rows `stock_labels` has as its last four (Display
+/// adapter, Monitor, Triple buffering and V-Sync), by name ID: members of
+/// the video struct, not the Graphics tab's rows — their changes go through
+/// SetSettings as the title applies them, or are VIctory's own rows'.
+const VIDEO_ROWS: [u32; 4] = [0xff7f_05de, 0x51b0_58b3, 0x4399_8925, 0xfb0e_70c2];
+
+/// The description keys of every stock Graphics row: the help IDs
+/// `stock_labels` has (the rows with a help ID, the rows without one, the
+/// nameless rows'; not the Video section's) and the nameless rows' keys
+/// [`TEXT`] answers ([`LABELS`]'s, but uiOverlay's, the DLSS Model row's
+/// member).
+fn stock_help_keys() -> impl Iterator<Item = u32> {
+    stock_labels::EN
+        .iter()
+        .filter(|row| !VIDEO_ROWS.contains(&row.name_id))
+        .map(|row| row.help_id)
+        .chain(stock_labels::EN_EXTRA_HELP.iter().map(|extra| extra.help.id()))
+        .chain(stock_labels::EN_UNNAMED.iter().map(|row| row.help.id()))
+        .chain(LABELS.iter().map(|&(_, _, desc)| desc).filter(|&desc| desc != joaat("vid_dlss_model_desc")))
+        .filter(|&id| id != 0)
+}
+
+/// Every stock Graphics row's description, as VIctory answers it, with
+/// `sentence` appended — and the render-scaling row's, where `fitted` is
+/// Some, with [`fitted_sentence`] after it: `(description key, text)`,
+/// sorted, each key once.
+fn with_sentence(sentence: &str, fitted: Option<((u32, u32), (u32, u32))>) -> Vec<(u32, &'static CStr)> {
+    let mut table: Vec<_> = stock_help_keys()
+        .filter_map(|key| {
+            let text = static_text(key)?;
+            let mut text = format!("{} {sentence}", text.to_string_lossy());
+            if key == SCALING_DESC
+                && let Some(fitted) = fitted
+            {
+                text.push(' ');
+                text.push_str(&fitted_sentence(fitted));
+            }
+            Some((key, terminated(&text)))
+        })
+        .collect();
+    table.sort_unstable_by_key(|&(key, _)| key);
+    table.dedup_by_key(|entry| entry.0);
+    table
+}
+
+/// Says the start applied a kept render-scaling value at another share than
+/// the one saved, `saved` and `runs` the shares as the log writes them: the
+/// row's description says both from [`stock_rows`] on. Set before it; the
+/// first setting stands.
+pub fn stock_scaling_fitted(saved: (u32, u32), runs: (u32, u32)) {
+    let _ = FITTED.set((saved, runs));
+}
+
+/// Says what the stock Graphics rows do with a change this run
+/// ([`StockRows`]): their descriptions, as VIctory answers them, get
+/// [`NEXT_START`] or [`READ_ONLY`] appended from now on, built here once —
+/// the render-scaling row's with [`fitted_sentence`] too where
+/// [`stock_scaling_fitted`] said a value was fitted. The first setting
+/// stands.
+pub fn stock_rows(mode: StockRows) {
+    let sentence = match mode {
+        StockRows::Live => return,
+        StockRows::NextStart => NEXT_START,
+        StockRows::ReadOnly => READ_ONLY,
+    };
+    let _ = STOCK_ROWS.set(with_sentence(sentence, FITTED.get().copied()));
+}
+
 /// VIctory's fixed text for `hash`: [`TEXT`]'s, else the stock Graphics
-/// rows': [`WORDING`]'s where it has the ID, else [`STOCK`]'s.
+/// rows': [`WORDING`]'s where it has the ID, else [`STOCK`]'s, else the
+/// stock rows' description with its sentence ([`STOCK_ROWS`]).
 fn static_text(hash: u32) -> Option<&'static CStr> {
-    lookup(TEXT, hash).or_else(|| lookup(WORDING, hash)).or_else(|| lookup(&STOCK[..], hash))
+    lookup(TEXT, hash)
+        .or_else(|| lookup(WORDING, hash))
+        .or_else(|| lookup(&STOCK[..], hash))
+        .or_else(|| STOCK_ROWS.get().and_then(|rows| lookup(rows, hash)))
 }
 
 /// Slots of the run-time table. The number is a power of two and far more than
@@ -773,6 +906,79 @@ mod tests {
                 None => assert_eq!(got.to_bytes(), text.english().as_bytes(), "{id:#010x}"),
             }
         }
+    }
+
+    /// Every stock Graphics row's description gets the sentence appended —
+    /// #1981's wording, `stock_labels`' and `TEXT`'s alike — and nothing
+    /// else does: no label, no heading, no row of VIctory's.
+    #[test]
+    fn stock_descriptions_get_the_sentence_appended() {
+        let keys: Vec<u32> = stock_help_keys().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        assert!(keys.len() >= 69, "every stock row with a label has a description: {}", keys.len());
+        for named in [joaat("vx_sharpen_desc"), joaat("vx_water_reflection_width_desc"), joaat("victory_stock_alpha_transmission_desc"), 0x0651_dd7e, 0x104a_c344] {
+            assert!(keys.contains(&named), "{named:#010x} is a stock row's description");
+        }
+        for sentence in [NEXT_START, READ_ONLY] {
+            let table = with_sentence(sentence, None);
+            assert_eq!(table.iter().map(|&(key, _)| key).collect::<Vec<_>>(), keys, "every description key, once, sorted");
+            for (key, text) in table {
+                let plain = static_text(key).unwrap_or_else(|| panic!("{key:#010x} answers nothing"));
+                assert_eq!(text.to_string_lossy(), format!("{} {sentence}", plain.to_string_lossy()), "{key:#010x}");
+            }
+        }
+        for row in stock_labels::EN {
+            assert!(!keys.contains(&row.name_id), "{:#010x} is a label", row.name_id);
+        }
+        for group in stock_labels::EN_HEADINGS {
+            assert!(!keys.contains(&group.heading.id()), "a heading");
+        }
+        for row in stock_labels::EN_UNNAMED {
+            assert!(!keys.contains(&row.name.id()), "a nameless row's name");
+        }
+        assert!(!keys.contains(&joaat("vid_dlss_model_desc")), "the DLSS Model row is not a stock row");
+        // The Video section's four rows (the stock table's last) are not the Graphics tab's.
+        let video: Vec<_> = stock_labels::EN.iter().filter(|row| VIDEO_ROWS.contains(&row.name_id)).collect();
+        assert_eq!(video.len(), 4);
+        for row in video {
+            assert!(!keys.contains(&row.help_id), "{:#010x} is a Video section row's description", row.help_id);
+        }
+        // Nothing is set for the run in the tests: the answers stay as they were.
+        assert!(STOCK_ROWS.get().is_none());
+    }
+
+    /// A kept render-scaling value a start fitted to the session's output is
+    /// said in its row's description, after the sentence: the share saved and
+    /// the share this output runs, as the log writes them. No other row's
+    /// description changes, and nothing is said when nothing was fitted.
+    #[test]
+    fn a_fitted_render_scaling_is_said_in_its_description() {
+        // The row `SCALING_DESC` describes is scalingMode's: `stock_labels`
+        // names it "Upscaling mode", between POMQuality's and
+        // scatteringVolumeQuality's rows, as the members follow each other.
+        let at = stock_labels::EN.iter().position(|row| row.help_id == SCALING_DESC).expect("the render-scaling row");
+        assert_eq!(stock_labels::EN[at].name, "Upscaling mode");
+        assert_eq!(stock_labels::EN[at + 1].name, "Atmospheric scattering quality");
+        let fitted = ((1, 1), (2, 3));
+        for sentence in [NEXT_START, READ_ONLY] {
+            let plain = with_sentence(sentence, None);
+            let noted = with_sentence(sentence, Some(fitted));
+            assert_eq!(noted.iter().map(|&(key, _)| key).collect::<Vec<_>>(), plain.iter().map(|&(key, _)| key).collect::<Vec<_>>(), "the same keys, once, sorted");
+            for (&(key, was), &(_, is)) in plain.iter().zip(&noted) {
+                if key == SCALING_DESC {
+                    assert!(was.to_string_lossy().ends_with(sentence), "the normal description otherwise");
+                    assert_eq!(
+                        is.to_string_lossy(),
+                        format!("{} Saved: 1/1. This output runs 2/3: 1/1 applies where its scene has no more pixels than 2560x1440.", was.to_string_lossy()),
+                        "the saved and the running shares, after the sentence"
+                    );
+                } else {
+                    assert_eq!(is, was, "{key:#010x}: only the render-scaling row's says it");
+                }
+            }
+        }
+        assert_eq!(fitted_sentence(((4, 3), (1, 2))), "Saved: 4/3. This output runs 1/2: 4/3 applies where its scene has no more pixels than 2560x1440.");
+        // Nothing is set for the run in the tests.
+        assert!(FITTED.get().is_none());
     }
 
     /// A setting's member name is hashed as written, unlike a text key:

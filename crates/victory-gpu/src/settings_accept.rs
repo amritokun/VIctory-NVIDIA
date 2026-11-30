@@ -14,18 +14,20 @@
 //! working copy, the current settings (what the object held before the copy)
 //! and the object itself. It:
 //!
-//! - logs every field the working copy changes against the current settings
-//!   ([`changed`]: its offset, old and new value, the member where it is one
-//!   of `display_settings`' fields) and their count, so a run names what the
-//!   title was asked to change when its device resets;
 //! - puts the stock Graphics tab's rows back as the current settings have
-//!   them while the output is 3840x2160 ([`GRAPHICS_ROWS`],
-//!   [`ADVANCED_ROWS`]): the reset is triggered by the title's
-//!   settings-change detector (vSync, refreshRate, tripleBuffered,
-//!   outputIndex, resolution and graphics fields); 2 of 3 observed resets
-//!   at 3840x2160 output hung, both same-size; the hang's own cause is not
-//!   identified, and #2862 reports an out-of-memory crash when a stock
-//!   Graphics change is confirmed — unless `VICTORY_STOCK_GRAPHICS_4K=1`;
+//!   them, at every output ([`GRAPHICS_ROWS`], [`ADVANCED_ROWS`]), and
+//!   records the changes for the next start ([`crate::stock_rows`], where
+//!   the rows and their kept choices are described): the reset is
+//!   triggered by the title's settings-change detector (vSync,
+//!   refreshRate, tripleBuffered, outputIndex, resolution and graphics
+//!   fields); 2 of 3 observed resets at 3840x2160 output hung, both
+//!   same-size; the hang's own cause is not identified, and #2862 reports
+//!   an out-of-memory crash when a stock Graphics change is confirmed. The
+//!   rows apply live only with `VICTORY_LIVE_RESETS=1` ([`live_resets`]),
+//!   which also has the Resolution row and the scene rows change the
+//!   output and the scene live: then the stock rows go through below
+//!   3840x2160, and at 3840x2160 too with `VICTORY_STOCK_GRAPHICS_4K=1`,
+//!   and nothing is recorded;
 //! - never hands SetSettings a render-scaling row ([`SCALING_MODE`]) drawing
 //!   a scene past 2560x1440 pixels at the output ([`scene`]): such a scene
 //!   needs the render-target heap past its stock size, which is committed at
@@ -108,10 +110,10 @@ const RATIOS: [(u32, u32); 15] = [
 /// the largest known to fit the render-target heap.
 const SCENE_LIMIT: (u32, u32) = (2560, 1440);
 
-/// The output the stock Graphics rows do not apply at.
+/// The output the stock Graphics rows do not apply at live.
 const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 
-/// What the 3840x2160 rule puts back: the two stock blocks.
+/// What is put back: the two stock blocks.
 const STOCK_BLOCKS: [Range<usize>; 2] = [GRAPHICS_ROWS, ADVANCED_ROWS];
 
 /// The render-scaling row's u32.
@@ -128,6 +130,20 @@ const SMALLEST_MODE: u32 = 1;
 /// 3840x2160 output too, for the same-size reset's live gate.
 static THROUGH_4K: LazyLock<bool> =
     LazyLock::new(|| std::env::var("VICTORY_STOCK_GRAPHICS_4K").is_ok_and(|v| v.trim() == "1"));
+
+/// `VICTORY_LIVE_RESETS=1`: the one switch for every live device reset.
+/// The Resolution row changes the output live, the scene rows (DLSS
+/// Quality, Series S Render Resolution, Series X Picture's 1080p to 1440p)
+/// change the scene live, and the stock Graphics rows go through SetSettings
+/// as the title applies them, below 3840x2160 and, with
+/// `VICTORY_STOCK_GRAPHICS_4K=1`, there too. Experimental and off by
+/// default: that reset hung in game. Without it every one of them is kept
+/// for the next start — the stock rows by [`crate::stock_rows`], the others
+/// by `pc_rows` — and none is applied live.
+pub fn live_resets() -> bool {
+    static LIVE_RESETS: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_LIVE_RESETS").is_ok_and(|v| v.trim() == "1"));
+    *LIVE_RESETS
+}
 
 /// The scene rows' live apply, registered by `apps/victory`'s `pc_settings`
 /// once its image patches are in: called on the title's UI thread before
@@ -185,6 +201,20 @@ pub fn fitting(output: (u32, u32)) -> u32 {
         .filter(|&mode| fits(mode))
         .max_by_key(|&mode| pixels(scene(output, mode)))
         .unwrap_or(SMALLEST_MODE)
+}
+
+/// The scalingMode a start applies for one kept as `mode`, with `output` the
+/// output the session runs at: `mode`, unless its [`scene`] at `output` is
+/// past 2560x1440, when it is [`fitting`] — [`guard`]'s rule for the row as
+/// the settings hold it. The render-scaling row is the only stock member the
+/// output limits: the guard's other rules put the two stock blocks back
+/// whole, or keep a live change of this row from SetSettings.
+pub fn start_mode(output: (u32, u32), mode: u32) -> u32 {
+    if too_large(scene(output, mode)) {
+        fitting(output)
+    } else {
+        mode
+    }
 }
 
 /// One u32 of the collection the working copy changes: where it is in the
@@ -267,7 +297,8 @@ pub struct Report {
     /// Those among the Graphics tab's rows and the Advanced Graphics
     /// struct's members: the stock Graphics rows.
     pub graphics: Vec<Changed>,
-    /// Whether [`Self::graphics`] were put back: the 3840x2160 rule.
+    /// Whether [`Self::graphics`] were put back: the rule that keeps the
+    /// stock rows from SetSettings.
     pub graphics_kept: bool,
     /// The render-scaling row put back, with the scene it asked for.
     pub scaling: Option<Scaling>,
@@ -284,25 +315,27 @@ fn is_graphics(offset: usize) -> bool {
 /// The decision over the collection ([`RANGE`] bytes) of the working copy
 /// (`working`), the current settings (`current`) and the object Accept hands
 /// SetSettings (`applied`, its bytes the working copy's already):
-/// [`changed`], then what goes back into `applied`. While `output` is
-/// 3840x2160 the stock Graphics rows ([`STOCK_BLOCKS`]) go back to the
-/// current settings', unless `through_4k`; else a changed render-scaling
-/// row goes back when the scene it asks for at `output` is past 2560x1440.
-/// Last, the row as the object then holds it — the current settings' value,
-/// the menu not having changed it or its change put back — is set to
-/// [`fitting`] where its scene at `output` is past 2560x1440. The video
-/// struct always goes through. Pure.
+/// [`changed`], then what goes back into `applied`. Without `live_resets`
+/// the stock Graphics rows ([`STOCK_BLOCKS`]) go back to the current
+/// settings' at every output; with it ([`live_resets`]) while `output` is
+/// 3840x2160 they do too, unless `through_4k`, and else a changed
+/// render-scaling row goes back when the scene it asks for at `output` is
+/// past 2560x1440. Last, the row as the object then holds it — the current
+/// settings' value, the menu not having changed it or its change put back —
+/// is set to [`fitting`] where its scene at `output` is past 2560x1440. The
+/// video struct always goes through. Pure.
 pub fn guard(
     working: &[u8; RANGE],
     current: &[u8; RANGE],
     applied: &mut [u8; RANGE],
     output: (u32, u32),
+    live_resets: bool,
     through_4k: bool,
 ) -> Report {
     let changes = changed(working, current);
     let graphics = changes.iter().copied().filter(|c| is_graphics(c.offset)).collect();
     let mut report = Report { changes, graphics, ..Report::default() };
-    if output == STOCK_OUTPUT && !through_4k {
+    if !live_resets || (output == STOCK_OUTPUT && !through_4k) {
         for range in STOCK_BLOCKS {
             applied[range.clone()].copy_from_slice(&current[range]);
         }
@@ -360,10 +393,11 @@ fn share(ratio: (u32, u32)) -> String {
 }
 
 /// Says what the guard found and did for `which` of the two paths: a line per
-/// changed field, their count, then what was put back or set (or, with
-/// `VICTORY_STOCK_GRAPHICS_4K=1` at a 3840x2160 output, that the stock
-/// Graphics rows went through, once).
-fn log(report: &Report, output: (u32, u32), which: &'static str) {
+/// changed field, their count, then what was put back or set — the stock
+/// Graphics rows, kept for the next start or (with `live_resets`, at a
+/// 3840x2160 output only) not applied — or, with `VICTORY_STOCK_GRAPHICS_4K=1`
+/// at a 3840x2160 output, that they went through, once.
+fn log(report: &Report, output: (u32, u32), which: &'static str, live_resets: bool) {
     for Changed { offset, old, new } in &report.changes {
         let name = field(*offset).map_or(String::new(), |name| format!(" ({name})"));
         tracing::info!("settings rows: the working copy changes {offset:#x}{name}: {old:#x} -> {new:#x}");
@@ -376,10 +410,18 @@ fn log(report: &Report, output: (u32, u32), which: &'static str) {
     );
     if report.graphics_kept {
         if !report.graphics.is_empty() {
-            tracing::warn!(
-                "settings rows: stock Graphics changes are not applied at 3840x2160 output: {}",
-                listed(&report.graphics)
-            );
+            if live_resets {
+                tracing::warn!(
+                    "settings rows: stock Graphics changes are not applied at 3840x2160 output: {}",
+                    listed(&report.graphics)
+                );
+            } else {
+                tracing::warn!(
+                    "settings rows: stock Graphics changes are not applied live (VICTORY_LIVE_RESETS=1 has them live): {}; \
+                     they are kept for the next start",
+                    listed(&report.graphics)
+                );
+            }
         }
     } else if !report.graphics.is_empty() && output == STOCK_OUTPUT {
         static NOTED: Once = Once::new();
@@ -417,10 +459,15 @@ fn log(report: &Report, output: (u32, u32), which: &'static str) {
 /// `apps/victory`'s) runs first, on `applied` and `current` themselves, so
 /// a scene change's outputIndex toggle is in `applied` before [`guard`]
 /// reads the collections; [`guard`] then decides over the three
-/// collections, what it puts back is written into `applied`, and [`log`]
-/// says what happened, naming `which`. `through_4k` is
-/// `VICTORY_STOCK_GRAPHICS_4K`'s value, a parameter so the two paths
-/// can be exercised without the process's environment.
+/// collections, what it puts back is written into `applied`, the stock rows
+/// put back are recorded for the next start
+/// ([`crate::stock_rows::record`]; without `live_resets`, and where a start
+/// installed the keeper — with whether `applied` is `working` itself, the
+/// menu's apply's path, which puts the copy back in place), and [`log`]
+/// says what happened, naming `which`.
+/// `live_resets` is `VICTORY_LIVE_RESETS`'s value and `through_4k`
+/// `VICTORY_STOCK_GRAPHICS_4K`'s, parameters so the two paths can be
+/// exercised without the process's environment.
 ///
 /// # Safety
 ///
@@ -433,8 +480,12 @@ unsafe fn guard_call(
     applied: *mut u8,
     output: u64,
     which: &'static str,
+    live_resets: bool,
     through_4k: bool,
 ) {
+    // The menu's apply hands SetSettings the working copy itself: its
+    // put-backs go into it, in place.
+    let in_place = applied == working.cast_mut();
     // SAFETY: the caller's promise.
     let (working_ptr, current_ptr) = (working as *mut u8, current);
     let (working, current) = unsafe { (stage(working), stage(current)) };
@@ -450,7 +501,10 @@ unsafe fn guard_call(
     }
     let mut object = working;
     let output = (output as u32, (output >> 32) as u32);
-    let report = guard(&working, &current, &mut object, output, through_4k);
+    let report = guard(&working, &current, &mut object, output, live_resets, through_4k);
+    if !live_resets {
+        crate::stock_rows::record(&report.graphics, &working, in_place);
+    }
     // What the guard put back, written into the object; nothing else of it
     // is touched.
     let put_back: &[Range<usize>] = if report.graphics_kept {
@@ -472,7 +526,7 @@ unsafe fn guard_call(
             );
         }
     }
-    log(&report, output, which);
+    log(&report, output, which, live_resets);
 }
 
 /// [`guard_call`] for Accept's object: the GUARD cave's call, before Accept's
@@ -488,7 +542,7 @@ pub unsafe extern "win64" fn victory_settings_accept(
     output: u64,
 ) {
     // SAFETY: the caller's promise.
-    unsafe { guard_call(working, current, applied, output, "Accept", *THROUGH_4K) };
+    unsafe { guard_call(working, current, applied, output, "Accept", live_resets(), *THROUGH_4K) };
 }
 
 /// [`guard_call`] for the menu's apply, which hands SetSettings the working
@@ -502,7 +556,7 @@ pub unsafe extern "win64" fn victory_settings_accept(
 /// and [`ADVANCED_ROWS`] writable.
 pub unsafe extern "win64" fn victory_settings_apply(working: *mut u8, current: *const u8, output: u64) {
     // SAFETY: the caller's promise.
-    unsafe { guard_call(working, current, working, output, "the menu's apply", *THROUGH_4K) };
+    unsafe { guard_call(working, current, working, output, "the menu's apply", live_resets(), *THROUGH_4K) };
 }
 
 #[cfg(test)]
@@ -538,6 +592,11 @@ mod tests {
     /// `output` as the caves pack it, `w | h << 32`.
     fn packed((w, h): (u32, u32)) -> u64 {
         u64::from(w) | u64::from(h) << 32
+    }
+
+    /// The stock rows' fields where `applied` differs from `current`.
+    fn stock_changes(applied: &[u8; RANGE], current: &[u8; RANGE]) -> Vec<Changed> {
+        changed(applied, current).into_iter().filter(|c| is_graphics(c.offset)).collect()
     }
 
     /// Every field the working copy changes is listed, in offset order, with
@@ -591,30 +650,112 @@ mod tests {
         assert_eq!((field(0x44), field(0x1e4), field(0x1d4)), (None, None, None));
     }
 
-    /// At a 3840x2160 output the Graphics tab's rows and the Advanced
-    /// Graphics members go back to the current settings' values, and
-    /// nothing else does: the console's Display rows, the video struct and
-    /// the structs' heads are the working copy's still.
+    /// Without the switch the Graphics tab's rows and the Advanced Graphics
+    /// members go back to the current settings' values at every output,
+    /// whatever `VICTORY_STOCK_GRAPHICS_4K`, and nothing else does: the
+    /// console's Display rows, the video struct and the structs' heads are
+    /// the working copy's still.
     #[test]
-    fn at_3840x2160_the_stock_graphics_rows_are_put_back() {
+    fn without_the_switch_the_stock_rows_are_put_back_at_every_output() {
+        for output in [(3840, 2160), (2560, 1600), (2560, 1440), (1920, 1080), (3840, 1600), (1280, 720), (0, 0)] {
+            for through_4k in [false, true] {
+                let mut current = collection(0x10);
+                put(&mut current, 0x144, STOCK_MODE); // fits, so the row is only put back
+                let mut working = current;
+                for at in [0x24, 0x44, 0x8c, 0xa0, 0x144, 0x1d0, 0x1f4, 0x204] {
+                    put(&mut working, at, 0xdead_beef);
+                }
+                working[0xb1] ^= 0xff;
+                let mut applied = working;
+                let report = guard(&working, &current, &mut applied, output, false, through_4k);
+                for range in [GRAPHICS_ROWS, ADVANCED_ROWS] {
+                    assert_eq!(&applied[range.clone()], &current[range.clone()], "{range:#x?} at {output:?}");
+                }
+                assert_eq!(&applied[0x20..0x44], &working[0x20..0x44], "the console's Display rows go through");
+                assert_eq!(&applied[0x1d4..], &working[0x1d4..], "the padding and the video struct go through");
+                assert_eq!(&applied[..0x20], &working[..0x20], "the collection's head is left");
+                assert!(report.graphics_kept);
+                assert_eq!(
+                    report.graphics.iter().map(|c| c.offset).collect::<Vec<_>>(),
+                    [0x44, 0x8c, 0xa0, 0xb0, 0x144, 0x1d0]
+                );
+                assert_eq!(
+                    report.changes.len(),
+                    report.graphics.len() + 3,
+                    "the Display row, adapterIndex and resolutionFullscreen too"
+                );
+                assert_eq!(report.scaling, None, "the scaling row is among the rows put back");
+
+                // Without a stock change the guard says so, and writes the same bytes.
+                let mut untouched = current;
+                let report = guard(&current, &current, &mut untouched, output, false, through_4k);
+                assert_eq!(untouched, current);
+                assert!(report.graphics.is_empty() && report.graphics_kept);
+            }
+        }
+    }
+
+    /// Without the switch, a working copy changing every stock member and the
+    /// video struct's reset-triggering members besides hands SetSettings no
+    /// changed stock field at any output: both stock blocks read as the
+    /// current settings do, the video struct as the working copy has it
+    /// (the host-side rows never write those members), the console's Display
+    /// rows too, and every stock change is among the guard's.
+    #[test]
+    fn without_the_switch_set_settings_is_handed_no_changed_stock_field() {
+        for output in [(2560, 1600), (3840, 2160), (2560, 1440), (1920, 1080), (3840, 1600), (1280, 720)] {
+            let mut current = collection(0x10);
+            put(&mut current, 0x144, STOCK_MODE); // fits every output here, so the row is only put back
+            let mut working = current;
+            for at in GRAPHICS_ROWS.clone().chain(ADVANCED_ROWS.clone()).step_by(4) {
+                put(&mut working, at, u32_at(&current, at).wrapping_add(1));
+            }
+            for second in [0x141, 0x159] {
+                working[second] ^= 1; // the second bool of a field, its u32 already changed
+            }
+            for at in [0x1f8, 0x1fc, 0x204, 0x214] {
+                put(&mut working, at, u32_at(&current, at).wrapping_add(1));
+            }
+            working[0x20c] ^= 1;
+            let mut applied = working;
+            let report = guard(&working, &current, &mut applied, output, false, false);
+            assert!(stock_changes(&applied, &current).is_empty(), "{output:?}");
+            assert_eq!(report.graphics.len(), 96, "{output:?}: 19 Graphics rows and 77 Advanced Graphics fields");
+            assert!(report.graphics_kept && report.scaling.is_none() && report.rescaled.is_none());
+            assert_eq!(&applied[0x1d8..], &working[0x1d8..], "{output:?}: the video struct is the working copy's");
+            assert_eq!(&applied[0x20..0x44], &working[0x20..0x44], "{output:?}: the console's Display rows go through");
+        }
+    }
+
+    /// With the switch the stock rows apply live below 3840x2160, and at
+    /// 3840x2160 they are put back unless `VICTORY_STOCK_GRAPHICS_4K=1`.
+    #[test]
+    fn with_the_switch_the_stock_rows_are_live_below_3840x2160() {
         let mut current = collection(0x10);
-        put(&mut current, 0x144, STOCK_MODE); // fits, so the row is only put back
+        put(&mut current, 0x144, STOCK_MODE);
         let mut working = current;
-        for at in [0x24, 0x44, 0x8c, 0xa0, 0x144, 0x1d0, 0x1f4, 0x204] {
+        for at in [0x44, 0x8c, 0xa0, 0x144, 0x1d0, 0x1f4, 0x204] {
             put(&mut working, at, 0xdead_beef);
         }
         working[0xb1] ^= 0xff;
+        // Live below 3840x2160, the scaling row unchanged (it has its own
+        // rule): every other stock change goes through.
+        let mut through = working;
+        put(&mut through, 0x144, STOCK_MODE);
+        for output in [(3840, 1600), (2560, 1440), (2560, 1600), (1920, 1080), (0, 0)] {
+            let mut applied = through;
+            let report = guard(&through, &current, &mut applied, output, true, false);
+            assert_eq!(applied, through, "{output:?}");
+            assert!(!report.graphics_kept && report.scaling.is_none());
+            assert_eq!(report.graphics.len(), 5, "{output:?}");
+        }
         let mut applied = working;
-        let report = guard(&working, &current, &mut applied, (3840, 2160), false);
+        let report = guard(&working, &current, &mut applied, (3840, 2160), true, false);
         for range in [GRAPHICS_ROWS, ADVANCED_ROWS] {
             assert_eq!(&applied[range.clone()], &current[range.clone()], "{range:#x?}");
         }
-        assert_eq!(
-            &applied[0x20..0x44],
-            &working[0x20..0x44],
-            "the console's Display rows go through"
-        );
-        assert_eq!(&applied[0x1e8..], &working[0x1e8..], "the video struct goes through");
+        assert_eq!(&applied[0x20..0x44], &working[0x20..0x44]);
+        assert_eq!(&applied[0x1d4..], &working[0x1d4..], "the video struct goes through");
         assert_eq!(&applied[0x1d4..0x1e8], &working[0x1d4..0x1e8], "the padding is left");
         assert!(report.graphics_kept);
         assert_eq!(
@@ -623,38 +764,21 @@ mod tests {
         );
         assert_eq!(
             report.changes.len(),
-            report.graphics.len() + 3,
-            "the Display row, adapterIndex and resolutionFullscreen too"
+            report.graphics.len() + 2,
+            "adapterIndex and resolutionFullscreen too"
         );
         assert_eq!(report.scaling, None, "the scaling row is among the rows put back");
 
         // Without a stock change the guard says so, and writes the same bytes.
         let mut untouched = current;
-        let report = guard(&current, &current, &mut untouched, (3840, 2160), false);
+        let report = guard(&current, &current, &mut untouched, (3840, 2160), true, false);
         assert_eq!(untouched, current);
         assert!(report.graphics.is_empty() && report.graphics_kept);
     }
 
-    /// Below 3840x2160 nothing of the stock Graphics rows is put back.
-    #[test]
-    fn below_3840x2160_the_stock_graphics_rows_apply() {
-        let mut current = collection(0x10);
-        put(&mut current, 0x144, STOCK_MODE);
-        let mut working = current;
-        for at in [0x44, 0x8c, 0xa0, 0x1d0] {
-            put(&mut working, at, 0xdead_beef);
-        }
-        for output in [(3840, 1600), (2560, 1440), (1920, 1080), (0, 0)] {
-            let mut applied = working;
-            let report = guard(&working, &current, &mut applied, output, false);
-            assert_eq!(applied, working, "{output:?}");
-            assert!(!report.graphics_kept && report.scaling.is_none());
-            assert_eq!(report.graphics.len(), 4);
-        }
-    }
-
     /// `VICTORY_STOCK_GRAPHICS_4K=1` lets the stock Graphics rows through at
-    /// a 3840x2160 output; the scaling row is still weighed there.
+    /// a 3840x2160 output with the switch; the scaling row is still weighed
+    /// there.
     #[test]
     fn the_switch_lets_the_stock_graphics_rows_through() {
         let current = collection(0x10);
@@ -662,13 +786,13 @@ mod tests {
         put(&mut working, 0x44, 7);
         put(&mut working, 0x144, 2);
         let mut applied = working;
-        let report = guard(&working, &current, &mut applied, (3840, 2160), true);
+        let report = guard(&working, &current, &mut applied, (3840, 2160), true, true);
         assert_eq!(applied, working, "2:3 at 3840x2160 is the stock scene");
         assert!(!report.graphics_kept && report.scaling.is_none() && report.graphics.len() == 2);
 
         put(&mut working, 0x144, 14);
         let mut applied = working;
-        let report = guard(&working, &current, &mut applied, (3840, 2160), true);
+        let report = guard(&working, &current, &mut applied, (3840, 2160), true, true);
         assert_eq!(applied[0x44], working[0x44], "the Graphics row went through");
         assert_eq!(&applied[..0x144], &working[..0x144]);
         assert_eq!(&applied[0x148..], &working[0x148..]);
@@ -699,10 +823,12 @@ mod tests {
 
     /// The render-scaling row goes back to the current settings' value, only
     /// when the working copy changes it and the scene it asks for at the
-    /// output is past 2560x1440 — weighed alone (the switch on): at 3840x2160
-    /// only 1/2 and 2/3 apply, at 2560x1440 every value up to 29/30, at
-    /// 1920x1080 up to 5/4. Without the switch the 3840x2160 rule puts the
-    /// row back with the rest, whatever its scene.
+    /// output is past 2560x1440 — weighed alone (the switch on, and at
+    /// 3840x2160 with `VICTORY_STOCK_GRAPHICS_4K`): at 3840x2160 only 1/2
+    /// and 2/3 apply, at 2560x1440 every value up to 29/30, at 1920x1080 up
+    /// to 5/4. Without the switch, or at 3840x2160 without
+    /// `VICTORY_STOCK_GRAPHICS_4K`, the rule puts the row back with the
+    /// rest, whatever its scene.
     #[test]
     fn render_scaling_past_2560x1440_is_put_back() {
         for (output, applied_modes) in [
@@ -718,7 +844,7 @@ mod tests {
                 let mut working = current;
                 put(&mut working, 0x144, mode);
                 let mut applied = working;
-                let report = guard(&working, &current, &mut applied, output, true);
+                let report = guard(&working, &current, &mut applied, output, true, true);
                 let asked = scene(output, mode);
                 // Past 15 the title draws 1:1, as for 0.
                 if applied_modes.contains(&if mode > 15 { 0 } else { mode }) {
@@ -743,28 +869,36 @@ mod tests {
                 let mut held = collection(0x10);
                 put(&mut held, 0x144, 1);
                 let mut same = held;
-                let report = guard(&held, &held, &mut same, output, true);
+                let report = guard(&held, &held, &mut same, output, true, true);
                 assert_eq!((same, report.scaling, report.rescaled), (held, None, None));
             }
         }
-        // A smaller scene applies.
+        // A smaller scene applies, live.
         let mut current = collection(0x10);
         put(&mut current, 0x144, 14);
         let mut working = current;
         put(&mut working, 0x144, 2);
         let mut applied = working;
-        let report = guard(&working, &current, &mut applied, (2560, 1440), false);
+        let report = guard(&working, &current, &mut applied, (2560, 1440), true, false);
         assert_eq!((applied, report.scaling), (working, None));
-        // At 3840x2160 the stock rows' rule comes first: the row is put back
-        // with its section, even where its scene would fit.
+        // At 3840x2160 without VICTORY_STOCK_GRAPHICS_4K the stock rows'
+        // rule comes first: the row is put back with its section, even
+        // where its scene would fit.
         put(&mut current, 0x144, 1);
         let mut working = current;
         put(&mut working, 0x144, 2);
         let mut applied = working;
-        let report = guard(&working, &current, &mut applied, (3840, 2160), false);
+        let report = guard(&working, &current, &mut applied, (3840, 2160), true, false);
         assert_eq!(&applied[SCALING_FIELD.clone()], &current[SCALING_FIELD.clone()]);
         assert!(report.graphics_kept && report.scaling.is_none() && report.rescaled.is_none());
         assert_eq!(report.graphics, [Changed { offset: SCALING_MODE, old: 1, new: 2 }]);
+        // Without the switch, at any output: the same.
+        for output in [(2560, 1440), (1920, 1080)] {
+            let mut applied = working;
+            let report = guard(&working, &current, &mut applied, output, false, false);
+            assert_eq!(&applied[SCALING_FIELD.clone()], &current[SCALING_FIELD.clone()]);
+            assert!(report.graphics_kept && report.scaling.is_none() && report.rescaled.is_none());
+        }
     }
 
     /// The value the settings keep can be too large for the output being
@@ -779,39 +913,39 @@ mod tests {
         assert_eq!(fitting((6000, 3000)), 1, "nothing fits: the smallest scene");
         let stock = Rescaled { from: (1, 1), to: (2, 3) };
         // 1/1 kept, the Resolution row making the output 3840x2160: with and
-        // without the switch.
-        for through_4k in [false, true] {
+        // without the switch, with and without VICTORY_STOCK_GRAPHICS_4K.
+        for (live_resets, through_4k) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut current = collection(0x10);
             put(&mut current, 0x144, 0);
             let mut want = current;
             put(&mut want, 0x144, STOCK_MODE);
             let mut applied = current;
-            let report = guard(&current, &current, &mut applied, (3840, 2160), through_4k);
+            let report = guard(&current, &current, &mut applied, (3840, 2160), live_resets, through_4k);
             assert_eq!(applied, want);
             assert!(report.changes.is_empty() && report.scaling.is_none());
-            assert_eq!((report.graphics_kept, report.rescaled), (!through_4k, Some(stock)));
+            assert_eq!((report.graphics_kept, report.rescaled), (!live_resets || !through_4k, Some(stock)));
             // Where it fits, the kept value stays.
             let mut applied = current;
-            let report = guard(&current, &current, &mut applied, (2560, 1440), through_4k);
+            let report = guard(&current, &current, &mut applied, (2560, 1440), live_resets, through_4k);
             assert_eq!((applied, report.rescaled), (current, None));
         }
         // 2/1 kept at 1280x720 (a 2560x1440 scene), the output then 2560x1440.
         let mut current = collection(0x10);
         put(&mut current, 0x144, 14);
         let mut applied = current;
-        let report = guard(&current, &current, &mut applied, (2560, 1440), false);
+        let report = guard(&current, &current, &mut applied, (2560, 1440), false, false);
         assert_eq!(&applied[SCALING_FIELD.clone()], &STOCK_MODE.to_le_bytes());
         assert_eq!(report.rescaled, Some(Rescaled { from: (2, 1), to: (2, 3) }));
         // Where 2/3 does not fit either: the largest that does.
         let mut applied = current;
-        let report = guard(&current, &current, &mut applied, (5760, 2160), false);
+        let report = guard(&current, &current, &mut applied, (5760, 2160), false, false);
         assert_eq!(&applied[SCALING_FIELD.clone()], &1u32.to_le_bytes());
         assert_eq!(report.rescaled, Some(Rescaled { from: (2, 1), to: (1, 2) }));
-        // A changed row that fits is left alone.
+        // A changed row that fits is left alone, live.
         let mut working = current;
         put(&mut working, 0x144, 2);
         let mut applied = working;
-        let report = guard(&working, &current, &mut applied, (2560, 1440), false);
+        let report = guard(&working, &current, &mut applied, (2560, 1440), true, false);
         assert_eq!((applied, report.scaling, report.rescaled), (working, None, None));
     }
 
@@ -825,60 +959,86 @@ mod tests {
         working[VIDEO + 0x144..VIDEO + 0x148].copy_from_slice(&14u32.to_le_bytes());
         working[VIDEO + 0x1f4..VIDEO + 0x1f8].copy_from_slice(&2u32.to_le_bytes());
 
+        // Live, at 3840x2160: the stock rows are put back.
         let mut applied = working.clone();
         // SAFETY: three settings objects' worth of bytes, this thread's.
         unsafe {
-            victory_settings_accept(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((3840, 2160)));
+            guard_call(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((3840, 2160)), "Accept", true, false);
         }
         assert_eq!(&applied[VIDEO + 0x44..VIDEO + 0x90], &current[VIDEO + 0x44..VIDEO + 0x90]);
         assert_eq!(&applied[VIDEO + 0xa0..VIDEO + 0x1d4], &current[VIDEO + 0xa0..VIDEO + 0x1d4]);
         assert_eq!(&applied[..VIDEO + 0x44], &working[..VIDEO + 0x44]);
         assert_eq!(&applied[VIDEO + 0x1d4..], &working[VIDEO + 0x1d4..]);
 
+        // Live, below 3840x2160: only the scaling row that does not fit.
         let mut applied = working.clone();
         // SAFETY: as above.
         unsafe {
-            victory_settings_accept(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((2560, 1440)));
+            guard_call(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((2560, 1440)), "Accept", true, false);
         }
         assert_eq!(&applied[VIDEO + 0x144..VIDEO + 0x148], &current[VIDEO + 0x144..VIDEO + 0x148]);
         assert_eq!(&applied[VIDEO + 0x140..VIDEO + 0x144], &working[VIDEO + 0x140..VIDEO + 0x144]);
         applied[VIDEO + 0x144..VIDEO + 0x148].copy_from_slice(&working[VIDEO + 0x144..VIDEO + 0x148]);
-        assert_eq!(applied, working, "nothing else is touched below 3840x2160");
+        assert_eq!(applied, working, "nothing else is touched below 3840x2160, live");
 
-        // The kept 1/1 does not fit a 3840x1600 output: the stock 2/3 is set
-        // in the object, nothing else touched.
+        // The kept 1/1 does not fit a 3840x1600 output, live: the stock 2/3
+        // is set in the object, nothing else touched.
         current[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&0u32.to_le_bytes());
         working[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&0u32.to_le_bytes());
         let mut applied = working.clone();
         // SAFETY: as above.
         unsafe {
-            victory_settings_accept(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((3840, 1600)));
+            guard_call(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((3840, 1600)), "Accept", true, false);
         }
         assert_eq!(&applied[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4], &STOCK_MODE.to_le_bytes());
         applied[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(applied, working, "nothing else is touched");
 
-        // The menu's apply, in place: the working copy itself is what SetSettings is handed.
-        let mut held = working.clone();
-        held[VIDEO + 0x44..VIDEO + 0x48].copy_from_slice(&7u32.to_le_bytes());
+        // Without the switch, at a 2560x1600 output: both stock blocks are
+        // the current settings' in the object — the scaling row too, by the
+        // rule above — and the video struct, the Display rows and the rest
+        // of the object are the working copy's.
+        let mut applied = working.clone();
         // SAFETY: as above.
-        unsafe { victory_settings_apply(held.as_mut_ptr(), current.as_ptr(), packed((3840, 2160))) };
-        assert_eq!(&held[VIDEO + 0x44..VIDEO + 0x48], &current[VIDEO + 0x44..VIDEO + 0x48], "the stock row is put back in the working copy");
+        unsafe {
+            guard_call(working.as_ptr(), current.as_ptr(), applied.as_mut_ptr(), packed((2560, 1600)), "Accept", false, false);
+        }
+        assert_eq!(&applied[VIDEO + 0x44..VIDEO + 0x144], &current[VIDEO + 0x44..VIDEO + 0x144]);
+        assert_eq!(&applied[VIDEO + 0x148..VIDEO + 0x1d4], &current[VIDEO + 0x148..VIDEO + 0x1d4]);
+        assert_eq!(&applied[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4], &STOCK_MODE.to_le_bytes());
+        assert_eq!(&applied[..VIDEO + 0x44], &working[..VIDEO + 0x44]);
+        assert_eq!(&applied[VIDEO + 0x1d4..], &working[VIDEO + 0x1d4..]);
+        assert_eq!(&applied[VIDEO + 0x1f4..VIDEO + 0x1f8], &2u32.to_le_bytes(), "adapterIndex is the working copy's");
+
+        // The menu's apply, in place, without the switch at 2560x1600: the
+        // stock rows are put back in the working copy itself.
+        let mut held = working.clone();
+        // SAFETY: as above.
+        unsafe { guard_call(held.as_mut_ptr(), current.as_ptr(), held.as_mut_ptr(), packed((2560, 1600)), "the menu's apply", false, true) };
+        assert_eq!(&held[VIDEO + 0x44..VIDEO + 0x144], &current[VIDEO + 0x44..VIDEO + 0x144], "the stock rows are put back in the working copy");
         assert_eq!(&held[..VIDEO + 0x44], &working[..VIDEO + 0x44]);
-        assert_eq!(&held[VIDEO + 0x1e8..], &working[VIDEO + 0x1e8..], "the video struct goes through");
+        assert_eq!(&held[VIDEO + 0x1d4..], &working[VIDEO + 0x1d4..], "the video struct goes through");
     }
 
-    /// Accept's object and the menu's apply enforce the two rules the same
-    /// way: the stock Graphics rows read-only at 3840x2160 output (or
-    /// through, as `VICTORY_STOCK_GRAPHICS_4K` has it) and the
-    /// render-scaling row never past a 2560x1440-pixel scene. `guard_call`
-    /// takes the switch as a parameter so both paths can be run without the
-    /// process's environment; here `through_4k` is tried both ways.
+    /// Accept's object and the menu's apply enforce the same rules: without
+    /// the switch the stock rows are put back at every output; with it they
+    /// are read-only at 3840x2160 unless `VICTORY_STOCK_GRAPHICS_4K` has
+    /// them through, and the render-scaling row never passes a
+    /// 2560x1440-pixel scene. `guard_call` takes both switches as parameters
+    /// so both paths can be run without the process's environment.
     #[test]
     fn accept_and_apply_enforce_the_same_rules() {
-        for (output, through_4k) in
-            [((3840, 2160), false), ((3840, 2160), true), ((2560, 1440), false), ((3840, 1600), true)]
-        {
+        for (output, live_resets, through_4k) in [
+            ((3840, 2160), true, false),
+            ((3840, 2160), true, true),
+            ((2560, 1440), true, false),
+            ((3840, 1600), true, true),
+            ((3840, 2160), false, false),
+            ((3840, 2160), false, true),
+            ((2560, 1600), false, false),
+            ((2560, 1440), false, true),
+            ((3840, 1600), false, true),
+        ] {
             let mut current = object(0x10);
             // The scaling row as the settings keep it: one that does not
             // fit the output, so a change that is put back sets a fitting
@@ -900,6 +1060,7 @@ mod tests {
                     applied.as_mut_ptr(),
                     packed(output),
                     "Accept",
+                    live_resets,
                     through_4k,
                 );
             }
@@ -907,48 +1068,46 @@ mod tests {
             let mut held = working.clone();
             // SAFETY: as above.
             unsafe {
-                guard_call(held.as_mut_ptr(), current.as_ptr(), held.as_mut_ptr(), packed(output), "the menu's apply", through_4k);
+                guard_call(held.as_mut_ptr(), current.as_ptr(), held.as_mut_ptr(), packed(output), "the menu's apply", live_resets, through_4k);
             }
             assert_eq!(
                 &applied[VIDEO..VIDEO + RANGE],
                 &held[VIDEO..VIDEO + RANGE],
-                "{output:?} through_4k={through_4k}: Accept's object and the apply's working copy agree"
+                "{output:?} live_resets={live_resets} through_4k={through_4k}: Accept's object and the apply's working copy agree"
             );
             let applied_range = &applied[VIDEO..VIDEO + RANGE];
             let kept = u32::from_le_bytes(applied_range[SCALING_MODE..SCALING_MODE + 4].try_into().unwrap());
             // The stock blocks as the current settings have them where the
-            // 3840x2160 rule puts them back (else the working copy's), the
-            // video struct as the working copy's, and the scaling row as
-            // the fitting value set where the kept scene is too large.
+            // rule puts them back (else the working copy's), the video
+            // struct as the working copy's, and the scaling row as the
+            // fitting value set where the kept scene is too large.
+            let at = |range: &Range<usize>| VIDEO + range.start..VIDEO + range.end;
             let mut want = working[VIDEO..VIDEO + RANGE].to_vec();
-            if output == (3840, 2160) && !through_4k {
-                let at = |range: &Range<usize>| VIDEO + range.start..VIDEO + range.end;
+            let put_back = !live_resets || (output == (3840, 2160) && !through_4k);
+            if put_back {
                 want[GRAPHICS_ROWS.clone()].copy_from_slice(&current[at(&GRAPHICS_ROWS)]);
                 want[ADVANCED_ROWS.clone()].copy_from_slice(&current[at(&ADVANCED_ROWS)]);
             }
             // The row as the object holds it after the put-backs — the
             // current settings' where its change was put back — is set to
             // the fitting value where its scene is too large.
-            let at_mode = |object: &[u8]| {
-                u32::from_le_bytes(object[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].try_into().unwrap())
-            };
+            let at_mode = |object: &[u8]| u32::from_le_bytes(object[VIDEO + SCALING_MODE..VIDEO + SCALING_MODE + 4].try_into().unwrap());
             let mut want_mode = at_mode(&working);
-            if output != (3840, 2160) || through_4k {
-                if want_mode != at_mode(&current) && too_large(scene(output, want_mode)) {
-                    want_mode = at_mode(&current);
-                }
-            } else {
+            if put_back || (want_mode != at_mode(&current) && too_large(scene(output, want_mode))) {
                 want_mode = at_mode(&current);
             }
             if too_large(scene(output, want_mode)) {
                 want_mode = fitting(output);
             }
             want[SCALING_MODE..SCALING_MODE + 4].copy_from_slice(&want_mode.to_le_bytes());
-            assert_eq!(kept, want_mode, "{output:?} through_4k={through_4k}");
-            assert_eq!(applied_range, &want[..], "{output:?} through_4k={through_4k}");
-            if output != (3840, 2160) || through_4k {
-                assert_eq!(u32::from_le_bytes(applied_range[0x44..0x48].try_into().unwrap()), 7, "{output:?}");
-            }
+            assert_eq!(kept, want_mode, "{output:?} live_resets={live_resets} through_4k={through_4k}");
+            assert_eq!(applied_range, &want[..], "{output:?} live_resets={live_resets} through_4k={through_4k}");
+            let row = u32::from_le_bytes(applied_range[0x44..0x48].try_into().unwrap());
+            assert_eq!(
+                row,
+                if put_back { u32::from_le_bytes(current[at(&GRAPHICS_ROWS)][..4].try_into().unwrap()) } else { 7 },
+                "{output:?} live_resets={live_resets} through_4k={through_4k}"
+            );
             // Nothing outside the collection is touched on either path.
             assert_eq!(&applied[..VIDEO], &working[..VIDEO]);
             assert_eq!(&held[..VIDEO], &working[..VIDEO]);
@@ -989,7 +1148,7 @@ mod tests {
     /// and reset the device a second time.
     #[test]
     fn a_live_scene_apply_does_not_reset_twice() {
-        let _ = set_scene_apply(test_scene_apply);
+        set_scene_apply(test_scene_apply);
         let mut current = object(0x10);
         let mut working = object(0x30);
         SCENE_ON.store(working.as_ptr() as usize, Ordering::Relaxed);

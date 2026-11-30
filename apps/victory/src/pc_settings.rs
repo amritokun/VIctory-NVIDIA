@@ -41,8 +41,14 @@
 //! itself over when the menu is left and the copy still differs from the
 //! current settings — through the APPLY_GUARD cave the APPLY cave calls.
 //! Every field the working copy changes is logged, the stock Graphics tab's
-//! rows are put back while the output is 3840x2160, and the render-scaling
-//! row is never handed over with a scene past 2560x1440.
+//! rows are put back — without `VICTORY_LIVE_RESETS=1` at every output, and
+//! VIctory keeps the changes for the next start
+//! (`victory_gpu::stock_rows`: saved to its settings file when the menu is
+//! left, and at the next start written into every copy the title makes of
+//! its settings collection by the STORE cave's host call from the
+//! settings-store stub, before the title makes its device of the copy) —
+//! and the render-scaling row is never handed over with a scene past
+//! 2560x1440.
 //!
 //! Every site is checked against the retail build's stock bytes (length +
 //! BLAKE3; no title bytes are kept here) before anything is written, and so
@@ -52,11 +58,11 @@
 //! `rel32` reach of the image; the cached patched image stays
 //! build-identical because no absolute address is ever baked into it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use victory_gpu::{pc_rows, pc_text, settings_accept};
+use victory_gpu::{pc_rows, pc_text, settings_accept, stock_rows};
 
 use crate::run::native_1440p::{self, Scene};
 
@@ -213,9 +219,24 @@ const STEPPER: u32 = 0xe870_16bd;
 /// its prologue, and past it.
 const MENU_REVERT: u32 = 0x023a_7180;
 const MENU_REVERT_NEXT: u32 = 0x023a_7189;
-/// The menu's close (`0x23A59A0`): its tail jump, and where it goes.
+/// The menu's close (`0x23A59A0`, the controller in `rcx`, kept in `rsi`):
+/// its tail jump, and where it goes. At the tail jump `rcx` is the
+/// controller `+0x19b0` (`add rsi, 0x19b0; mov rcx, rsi`, `0x23A5A36`), the
+/// argument of the place it goes to — so the working copy, the controller
+/// `+0x10` ([`CTRL_WORKING`], the `lea rcx, [rsi+0x10]` of its comparison
+/// at `0x23A59D8`), is `rcx - 0x19a0` there.
 const MENU_CLOSE_TAIL: u32 = 0x023a_5a46;
 const MENU_CLOSE_NEXT: u32 = 0x023a_5a90;
+/// What the close's tail jump adds to the controller for `rcx`.
+const CTRL_CLOSE_ARG: u32 = 0x19b0;
+/// The menu's open (`0x23A5490`, the controller in `rsi`): after the two
+/// copies that make the working copy — the snapshot (`+0x708`) from the
+/// current settings, then the working copy (`+0x10`) from the snapshot,
+/// both through `0x1D70750` — the load of the holder (7 bytes), and past
+/// it. There the copy shows what the current settings hold; the stock
+/// Graphics rows' kept choices go into it (OPEN).
+const MENU_OPEN_SITE: u32 = 0x023a_54cd;
+const MENU_OPEN_NEXT: u32 = 0x023a_54d4;
 /// The menu's apply of its working copy (`0x23A5A50`, the controller in
 /// `rcx`), and where the controller keeps that working copy. The apply is
 /// what hands SetSettings the copy itself: the menu's close calls it when
@@ -328,6 +349,14 @@ const GUARD: usize = 0x720;
 /// The menu's apply's guard, the rows' with them too: the host's look at
 /// what the apply hands SetSettings, the working copy in place.
 const APPLY_GUARD: usize = 0x760;
+/// The settings store's host call, the rows' with the native output path:
+/// the stock Graphics rows' kept choices go into the copy's destination
+/// ([`cave_store`]), called from the SETTINGS cave; it ends with the
+/// `vzeroupper` the site displaced and a return.
+const STORE: usize = 0x7a0;
+/// The menu's open ([`cave_open`]), the rows' with: the stock Graphics
+/// rows' kept choices go into the working copy just made.
+const OPEN: usize = 0x800;
 /// The text and pool part of the page, after the guards' room: LABELS'
 /// slot holds the widget-ctor tail's two caves (the label keys, then the
 /// extra help it falls through to), GROUPS and POOL the page's own, and the
@@ -341,6 +370,7 @@ const HELP_TABLE: usize = 0xab0;
 const PAGE_USED: usize = HELP_TABLE + 0x30;
 const _: () = assert!(TARGETS + 0x40 <= ROW_TABLE, "the output targets cave runs into the rows' table");
 const _: () = assert!(GUARD + 0x40 <= APPLY_GUARD, "the Accept's guard runs into the apply's");
+const _: () = assert!(APPLY_GUARD + 0x40 <= STORE && STORE + 0x40 <= OPEN && OPEN + 0x30 <= LABELS_CAVE, "the store's or the open's host call runs into its neighbours");
 const _: () = assert!(ROW_TABLE + (ROW_ROOM + 1) * ROW_ENTRY <= ENUM_GATE, "the rows' table runs into the enum gate");
 const _: () = assert!(WIDGET_ROWS.len() <= ROW_ROOM, "the rows' table has no room for every row");
 const _: () = assert!(CLOSE + 0x30 <= OUTPUT, "the rows' caves run into the live output's");
@@ -404,9 +434,30 @@ const ROWS: &[Stock] = &[
     },
     Stock { rva: MENU_REVERT, len: 9, hash: "d38a245da1555c686a0e497fce4506c1046419aa125fc9ee2bc5f004506746ab" },
     Stock { rva: MENU_CLOSE_TAIL, len: 5, hash: "482868dbf3990dbd48100bc7f5d8a03d96ef791747aefc2463300857a237bf11" },
+    Stock { rva: MENU_OPEN_SITE, len: 5, hash: "56fb38af7808fe0cfb6bf945dbf320dce1a747d178acb7798904b89acd5d3209" },
     Stock { rva: GROUPS_SITE, len: 5, hash: "41a7db404d14b337af5666dea704ac2e804bda1b41e92936063915295c0c9b19" },
     Stock { rva: POOL_SITE, len: POOL_SITE_LEN, hash: "c95b73460333649f4c3de99d6fd3111f0a878b8c109d70d649987353eef24a01" },
 ];
+
+/// The menu's layout the close's and the open's caves go by, as the retail
+/// build has it; checked with the rows' sites, never patched.
+const MENU_EVIDENCE: &[Stock] = &[
+    // The open: the working copy is the controller's `+0x10`, made from
+    // the snapshot (`rdi`) through the settings copy (`0x23A54C1`).
+    Stock { rva: 0x023a_54c1, len: 12, hash: "4eddd6d8fe1b8d02c5aa38213b9402a1c47bdd6e44e37abd7ded2e566a06e63c" },
+    // The close: its controller argument kept in `rsi` (`0x23A59AD`), the
+    // working copy it compares at `+0x10` (`0x23A59D8`), and the
+    // `+0x19b0` it hands the tail jump's target in `rcx` (`0x23A5A36`).
+    Stock { rva: 0x023a_59ad, len: 3, hash: "4c626ee5bd282cd3f6dff6cb12d2b34ce671e82a88ed5c8df47bdf458bb0beb5" },
+    Stock { rva: 0x023a_59d8, len: 5, hash: "b757f5c883349dd8bec301f8b0df5b33ddc244ff847c8961882f0519d2e3bf57" },
+    Stock { rva: 0x023a_5a36, len: 9, hash: "0a7546980c0e582c82ad96012298d998c713ead3e1cc5e3e1adf3ced7ce404f8" },
+];
+
+/// Every site the rows are gated on: [`ROWS`]' (each patched), the menu's
+/// layout ([`MENU_EVIDENCE`]) and the struct rows'.
+fn rows_sites() -> impl Iterator<Item = &'static Stock> {
+    ROWS.iter().chain(MENU_EVIDENCE).chain(STRUCT_ROW_SITES.iter().filter(|_| STRUCT_ROWS))
+}
 
 /// The Resolution and Refresh Rate rows' sites ([`STRUCT_ROWS`]).
 const STRUCT_ROW_SITES: &[Stock] = &[
@@ -442,9 +493,9 @@ const UPSCALING_HEADER_SITE: Stock =
 /// but the first's (`+0x10`) — with the arrays that order their members (a
 /// count, then each member record's distance) and scalingMode's record head
 /// (its name hash, its type). What `victory_gpu::settings_accept` goes by:
-/// the stock Graphics rows' offsets, scalingMode's. Not patched; the stock
-/// test named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE` checks them.
-#[cfg(test)]
+/// the stock Graphics rows' offsets, scalingMode's; what [`stock_members`]
+/// reads the stock rows' members from, checked first. The stock test named
+/// by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE` checks them.
 const LAYOUT: &[Stock] = &[
     Stock { rva: 0x06c3_7018, len: 0x82, hash: "f86c07a1a623a89a393cb1f3b78b08eeaeb6aa8557d79903c6bf0f598a220c0f" },
     Stock { rva: 0x06c3_8588, len: 0x152, hash: "5ac1737b384e29bddd276ef2c7c288ed16bcac3c6f46b0bcd9148827617a1140" },
@@ -512,6 +563,10 @@ struct Host {
     settings_apply: usize,
     /// The untitled groups' headings: `victory_stock_groups`.
     settings_groups: usize,
+    /// The settings store's: `victory_stock_store`.
+    settings_store: usize,
+    /// The menu's open's: `victory_stock_opened`.
+    settings_opened: usize,
 }
 
 impl Host {
@@ -528,6 +583,8 @@ impl Host {
             settings_accept: settings_accept::victory_settings_accept as *const () as usize,
             settings_apply: settings_accept::victory_settings_apply as *const () as usize,
             settings_groups: victory_stock_groups as *const () as usize,
+            settings_store: victory_stock_store as *const () as usize,
+            settings_opened: victory_stock_opened as *const () as usize,
         }
     }
 }
@@ -546,7 +603,7 @@ struct Rows {
 }
 
 /// What [`apply`] writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Parts {
     /// The Settings > DISPLAY rows.
     pub(crate) rows: bool,
@@ -561,6 +618,10 @@ pub(crate) struct Parts {
     /// in — Series X's with the native output path, Series S's always —
     /// with the rows. None where no live scene apply is possible.
     pub(crate) scene_live: Option<native_1440p::SceneLive>,
+    /// VIctory's settings file (`pc-settings.txt`), where the stock
+    /// Graphics rows' kept choices are (`stock=`), with the rows. None
+    /// without them: nothing is kept then.
+    pub(crate) settings_file: Option<PathBuf>,
 }
 
 /// The live output's words in the page, and how the scene follows the
@@ -677,6 +738,115 @@ unsafe extern "win64" fn victory_stock_groups(owner: *mut u8) {
             }
         }
     }
+}
+
+/// The settings store's host call (the STORE cave, from SETTINGS at the
+/// settings-collection copy's last store): the stock Graphics rows' kept
+/// choices go into the collection the title just copied — before the title
+/// applies the video settings of it and makes its device
+/// (`victory_gpu::stock_rows::store`, where the order is set out). Nothing
+/// without an installed start.
+///
+/// # Safety
+///
+/// `collection` is the copy's destination, the title's on this thread:
+/// `RANGE` bytes at `VIDEO` of it writable.
+unsafe extern "win64" fn victory_stock_store(collection: *mut u8) {
+    // SAFETY: the caller's promise.
+    unsafe { stock_rows::store(collection) };
+}
+
+/// The menu's open's host call (the OPEN cave, after the copy that makes
+/// the working copy): the stock Graphics rows' kept choices go into the
+/// copy, so the rows show what the next start applies
+/// (`victory_gpu::stock_rows::opened`). Nothing without an installed
+/// start.
+///
+/// # Safety
+///
+/// `working` is the menu's working copy, just copied from the current
+/// settings: `VIDEO + RANGE` bytes from its base writable, this thread's.
+unsafe extern "win64" fn victory_stock_opened(working: *mut u8) {
+    // SAFETY: the caller's promise.
+    unsafe { stock_rows::opened(working) };
+}
+
+/// Where the graphics struct and the advanced graphics struct sit in the
+/// settings collection (`victory_gpu::settings_accept::RANGE`): the
+/// graphics struct's own members from its `+0x10`, the Advanced Graphics
+/// struct at `+0x90`.
+const GRAPHICS_STRUCT: usize = 0x10;
+const ADVANCED_STRUCT: usize = 0x90;
+
+/// One settings struct's members as its descriptor names them: `(offset in
+/// the struct, the hash of the member's name, its type)`, in the
+/// descriptor's order. The descriptor is `[pointer to the members' array:
+/// u64][name hash: u32][size: u32][flags: u16][offsets: u32...]`, the first
+/// member's `+0x10` among the offsets; the array is `[tag: u8][count: u16]
+/// [distances: u16...]`, each distance from the array's start to the
+/// member's record, and a record `[...][name hash at +0x18][type at +0x1c]`.
+/// `image_base` is the base the pointer is written for. A count that does
+/// not match the offsets, a pointer or a record outside the image, or a
+/// type no stock row has is the error.
+fn descriptor_members<'a>(
+    image_base: usize,
+    bytes_at: impl Fn(u32, usize) -> Option<&'a [u8]>,
+    descriptor: &Stock,
+) -> Result<Vec<(usize, u32, stock_rows::Kind)>, String> {
+    use victory_gpu::stock_rows::Kind;
+    let u16_at = |bytes: &[u8], at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("two bytes"));
+    let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+    let bytes = bytes_at(descriptor.rva, descriptor.len).ok_or_else(|| format!("site {:#x} is outside the image", descriptor.rva))?;
+    let pointer = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
+    let array = usize::try_from(pointer).ok().and_then(|pointer| pointer.checked_sub(image_base)).and_then(|rva| u32::try_from(rva).ok()).ok_or_else(|| format!("the descriptor at {:#x} names its members' array outside the image", descriptor.rva))?;
+    let offsets = (18..descriptor.len).step_by(4).map(|at| u32_at(bytes, at) as usize).collect::<Vec<_>>();
+    let head = bytes_at(array, 3).ok_or_else(|| format!("the members' array at {array:#x} is outside the image"))?;
+    let count = u16_at(head, 1) as usize;
+    if count != offsets.len() {
+        return Err(format!("the descriptor at {:#x} has {} offsets and its array {count} members", descriptor.rva, offsets.len()));
+    }
+    let distances = bytes_at(array + 3, 2 * count).ok_or_else(|| format!("the members' array at {array:#x} is outside the image"))?;
+    offsets
+        .iter()
+        .enumerate()
+        .map(|(at, &offset)| {
+            let distance = u16_at(distances, 2 * at) as usize;
+            let record = bytes_at(array + distance as u32, 0x1e).ok_or_else(|| format!("a member record of the descriptor at {:#x} is outside the image", descriptor.rva))?;
+            let kind = Kind::of_type(record[0x1c]).ok_or_else(|| format!("the member at {offset:#x} of the descriptor at {:#x} is of type {:#x}, which no stock row has", descriptor.rva, record[0x1c]))?;
+            Ok((offset, u32_at(record, 0x18), kind))
+        })
+        .collect()
+}
+
+/// The stock Graphics rows' members as the retail build's descriptors name
+/// them ([`LAYOUT`], checked first): the graphics struct's rows from
+/// ambientLightingQuality on and every member of the advanced graphics
+/// struct, each where it is in the settings collection, with the hash of
+/// its name and its type (`victory_gpu::stock_rows::Member`). A descriptor
+/// that is not the retail bytes, or a member not where the guard's rows
+/// have it, is the error; then nothing is kept. `image_base` is the base
+/// the descriptors' pointers are written for: the mapped image's at the
+/// start, the preferred one in a test's copy.
+fn stock_members<'a>(
+    image_base: usize,
+    bytes_at: impl Fn(u32, usize) -> Option<&'a [u8]>,
+) -> Result<Vec<stock_rows::Member>, String> {
+    use victory_gpu::settings_accept::{ADVANCED_ROWS, GRAPHICS_ROWS};
+    use victory_gpu::stock_rows::Member;
+    check_stock(&bytes_at, LAYOUT)?;
+    let mut members = Vec::new();
+    for (descriptor, base) in [&LAYOUT[0], &LAYOUT[1]].into_iter().zip([GRAPHICS_STRUCT, ADVANCED_STRUCT]) {
+        for (offset, hash, kind) in descriptor_members(image_base, &bytes_at, descriptor)? {
+            let at = base + offset;
+            // The graphics struct's first nine members are the console's
+            // Display rows, which go through as they did.
+            if GRAPHICS_ROWS.contains(&at) || ADVANCED_ROWS.contains(&at) {
+                members.push(Member { offset: at, hash, kind });
+            }
+        }
+    }
+    stock_rows::check(&members)?;
+    Ok(members)
 }
 
 /// The resolution chosen in the game's Settings > DISPLAY rows
@@ -1018,10 +1188,12 @@ fn cave_guard(cave: usize, host: usize, output: Option<usize>) -> Vec<u8> {
 /// Replays the overwritten store, writes the legacy UI flag and UI size as
 /// Series S's preset has them — what the native path's UI pool is sized
 /// for — and the output size kept at `output` (OUTPUT, which only the
-/// menu's apply changes) into resFS on every store; then the `vzeroupper`
-/// and back. `rsi` is the destination collection; only `rax` and the flags
-/// change (`rcx`/`rdx` are the next call's arguments).
-fn cave_settings(image_base: usize, cave: usize, output: usize) -> Vec<u8> {
+/// menu's apply changes) into resFS on every store; then, with the rows,
+/// calls `store` ([`cave_store`]: the stock Graphics rows' kept choices
+/// into the copy, then the `vzeroupper`), and jumps back itself. `rsi` is
+/// the destination collection; only `rax` and the flags change (`rcx`/`rdx`
+/// are the next call's arguments, which the store keeps).
+fn cave_settings(image_base: usize, cave: usize, output: usize, store: Option<usize>) -> Vec<u8> {
     let mut c = vec![0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00]; // vmovups [rsi+0x638], ymm0 (the stock store)
     c.extend([0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]); // mov byte [rsi+0x638], 1 (legacy UI flag)
     c.extend([0x48, 0xb8]); // mov rax, legacy UI size
@@ -1029,8 +1201,30 @@ fn cave_settings(image_base: usize, cave: usize, output: usize) -> Vec<u8> {
     c.extend([0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]); // mov [rsi+0x63c], rax
     branch(&mut c, cave, &[0x48, 0x8b, 0x05], output); // mov rax, [rip+output]
     c.extend([0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]); // mov [rsi+0x654], rax (resFS)
-    c.extend([0xc5, 0xf8, 0x77]); // vzeroupper
+    match store {
+        Some(store) => c.extend(call(cave + c.len(), store).expect("the store's cave out of rel32 reach")),
+        None => c.extend([0xc5, 0xf8, 0x77]), // vzeroupper
+    }
     c.extend(jmp(cave + c.len(), image_base + SETTINGS_STORE_NEXT as usize).expect("cave out of rel32 reach"));
+    c
+}
+
+/// STORE: the settings store's host call, called from SETTINGS (`call
+/// rel32`, so `rsp` is as at a callee's entry) with `rsi` the copy's
+/// destination. The two arguments of the call after the site (`rcx`, `rdx`,
+/// set before it and live) are pushed, the host gets the collection in
+/// `rcx` and writes the stock Graphics rows' kept choices into it
+/// ([`victory_stock_store`]), the arguments are popped, then the
+/// `vzeroupper` the site displaced and a return to SETTINGS, which jumps
+/// back. `rsi` and `rdi` are non-volatile, what the code after the site
+/// reads; `rax` is dead there. The two pushes and 0x28 leave the host call
+/// 16-aligned with its shadow space, and nothing above `rsp` is read.
+fn cave_store(host: usize) -> Vec<u8> {
+    let mut c = vec![0x51, 0x52, 0x48, 0x83, 0xec, 0x28]; // push rcx; push rdx; sub rsp, 0x28
+    c.extend([0x48, 0x89, 0xf1]); // mov rcx, rsi  ; the copy's destination
+    call_abs(&mut c, host);
+    c.extend([0x48, 0x83, 0xc4, 0x28, 0x5a, 0x59]); // add rsp, 0x28; pop rdx; pop rcx
+    c.extend([0xc5, 0xf8, 0x77, 0xc3]); // vzeroupper; ret
     c
 }
 
@@ -1384,14 +1578,35 @@ fn cave_revert(image_base: usize, cave: usize, reverted: usize) -> Vec<u8> {
     c
 }
 
-/// CLOSE: the menu's close, at its tail jump (`rcx` its argument, `rsp` as
-/// at the close's entry): tells `closed` (a choice still pending is
-/// saved), then the tail jump.
+/// CLOSE: the menu's close, at its tail jump (`rcx` the controller
+/// `+0x19b0` ([`CTRL_CLOSE_ARG`]), the argument of the place the jump goes
+/// to; `rsp` as at the close's entry): tells `closed`, with the working
+/// copy — the controller `+0x10` ([`CTRL_WORKING`]), `rcx - 0x19a0` here —
+/// in `rcx`, then the tail jump with `rcx` as it was.
 fn cave_close(image_base: usize, cave: usize, closed: usize) -> Vec<u8> {
     let mut c = vec![0x51, 0x48, 0x83, 0xec, 0x20]; // push rcx; sub rsp, 0x20
+    c.extend([0x48, 0x8d, 0x89]); // lea rcx, [rcx-0x19a0] ; the working copy
+    c.extend((i32::from(CTRL_WORKING) - CTRL_CLOSE_ARG as i32).to_le_bytes());
     call_abs(&mut c, closed);
     c.extend([0x48, 0x83, 0xc4, 0x20, 0x59]); // add rsp, 0x20; pop rcx
     branch(&mut c, cave, &[0xe9], image_base + MENU_CLOSE_NEXT as usize);
+    c
+}
+
+/// OPEN: the menu's open, after the copy that makes the working copy
+/// (`rsi` the controller; `rsp` 16-aligned there, in the function's own
+/// frame): tells `opened`, with the working copy — the controller `+0x10`
+/// — in `rcx`, then the load the jump displaced (the holder, re-aimed from
+/// here) and on past it. The volatile registers are dead across the copy
+/// the site follows, and the code after it sets `rcx` and `rdx` anew;
+/// `rax` is the load's.
+fn cave_open(image_base: usize, cave: usize, opened: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xec, 0x20]; // sub rsp, 0x20
+    c.extend([0x48, 0x8d, 0x4e, CTRL_WORKING]); // lea rcx, [rsi+0x10] ; the working copy
+    call_abs(&mut c, opened);
+    c.extend([0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+    branch(&mut c, cave, &[0x48, 0x8b, 0x05], image_base + SETTINGS_HOLDER as usize); // mov rax, [rip+holder] (displaced)
+    branch(&mut c, cave, &[0xe9], image_base + MENU_OPEN_NEXT as usize);
     c
 }
 
@@ -1554,6 +1769,7 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
         put(&mut caves, POOL, &cave_pool(image_base, page + POOL));
         put(&mut caves, REVERT, &cave_revert(image_base, page + REVERT, rows.host.settings_reverted));
         put(&mut caves, CLOSE, &cave_close(image_base, page + CLOSE, rows.host.settings_closed));
+        put(&mut caves, OPEN, &cave_open(image_base, page + OPEN, rows.host.settings_opened));
         if rows.apply_hook {
             // The apply's guard, on the working copy the apply hands
             // SetSettings; the output apply only where the output changes
@@ -1630,6 +1846,8 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
             // and close.
             hook(MENU_REVERT, REVERT, 9),
             hook(MENU_CLOSE_TAIL, CLOSE, 5),
+            // The stock Graphics rows show their kept choices at the open.
+            hook(MENU_OPEN_SITE, OPEN, 5),
         ]);
         // The menu's apply: its guard, where its site is the retail bytes.
         if rows.apply_hook {
@@ -1655,7 +1873,13 @@ fn build(image_base: usize, page: usize, rows: Option<&Rows>, native: Option<Nat
     }
     if let Some(native) = native {
         put(&mut caves, OUTPUT, &pair(native.size.0, native.size.1));
-        put(&mut caves, SETTINGS, &cave_settings(image_base, page + SETTINGS, page + OUTPUT));
+        // With the rows, the store calls the host that writes the stock
+        // Graphics rows' kept choices into the copy.
+        let store = rows.map(|rows| {
+            put(&mut caves, STORE, &cave_store(rows.host.settings_store));
+            page + STORE
+        });
+        put(&mut caves, SETTINGS, &cave_settings(image_base, page + SETTINGS, page + OUTPUT, store));
         patches.push(hook(SETTINGS_STORE_SITE, SETTINGS, 11));
     }
     // The scene apply's words: OUTPUT on Series S too (the guards' output
@@ -1753,7 +1977,7 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
             .then(|| unsafe { std::slice::from_raw_parts(start as *const u8, len) })
     };
     let rows = if parts.rows {
-        let sites = ROWS.iter().chain(STRUCT_ROW_SITES.iter().filter(|_| STRUCT_ROWS));
+        let sites = rows_sites();
         match check_stock(bytes_at, sites).and_then(|()| stock_vtables(bytes_at, image_base)) {
             Ok(vtables) => {
                 let apply_hook = match check_stock(bytes_at, [&APPLY_SITE]) {
@@ -1777,14 +2001,15 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         check_stock(bytes_at, [&SETTINGS_STORE])
             .map_err(|why| anyhow::anyhow!("the {w}x{h} output's settings-store stub: {why}"))?;
     }
-    // The live output and the live scene go through the game's device
-    // reset, which hung in game: only with `VICTORY_LIVE_RESOLUTION=1`
-    // (experimental). Without it the Resolution and scene rows save their
-    // choice for the next start.
-    let live_resolution = pc_rows::live_resolution();
+    // The live output, the live scene and the stock Graphics rows' live
+    // apply go through the game's device reset, which hung in game: only
+    // with `VICTORY_LIVE_RESETS=1` (experimental). Without it the
+    // Resolution and scene rows save their choice for the next start, and
+    // the stock rows' choices are kept for it (`stock_rows`).
+    let live_resets = settings_accept::live_resets();
     let live = match (parts.native_output, &rows) {
-        (Some(_), Some(rows)) if rows.struct_rows && !live_resolution => {
-            println!("display        the Resolution row applies at the next start (VICTORY_LIVE_RESOLUTION=1: live, experimental)");
+        (Some(_), Some(rows)) if rows.struct_rows && !live_resets => {
+            println!("display        the Resolution row applies at the next start (VICTORY_LIVE_RESETS=1: live, experimental)");
             None
         }
         (Some((_, scene)), Some(rows)) if rows.struct_rows && scene.full_size() => {
@@ -1812,7 +2037,7 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         // The title's own temporal pass (`mode` None) writes the page's
         // SCALE word, which only the temporal cave feeds — the Resolution
         // row's live change's (`live`); without it there is no live scene.
-        (true, Some(_)) if !live_resolution => None,
+        (true, Some(_)) if !live_resets => None,
         (true, Some(l)) if l.mode.is_none() && live.is_none() => None,
         (true, Some(live)) if !live.scene.full_size() => Some(live),
         (true, Some(_)) => {
@@ -1831,6 +2056,54 @@ pub(crate) fn apply(image_base: usize, size: usize, parts: Parts) -> anyhow::Res
         println!("pc settings    skipped: no RWX page within reach of the image");
         return Ok(false);
     };
+    // The stock Graphics rows' kept choices: with the rows and the native
+    // output path, whose settings-store stub writes them into every copy,
+    // unless live. Their members come from the retail build's descriptors
+    // of the image; a descriptor that is not the retail bytes, or a member
+    // not where the guard's rows have it, leaves the rows read-only with one
+    // line — nothing is kept then, and their descriptions say so.
+    let stock = match (&rows, &parts.native_output, live_resets) {
+        (Some(_), Some((output, _)), false) => match stock_members(image_base, bytes_at) {
+            Ok(members) => {
+                // The entries are fitted for the output the session runs at —
+                // the native output path's size, what the store's stub keeps
+                // in resFS and the title sizes its scene from — never for a
+                // copy's own resolutionFullscreen.
+                stock_rows::install(members, parts.settings_file.as_deref(), *output);
+                // A kept render-scaling value the start applied at another
+                // share than the one saved: its row's description says so,
+                // set before the descriptions are built below.
+                if let Some((saved, runs)) = stock_rows::fitted_scaling() {
+                    pc_text::stock_scaling_fitted(saved, runs);
+                }
+                println!(
+                    "display        the stock Graphics rows' choices are kept in {} and written into every settings store, a render scaling too large for the {}x{} output fitted to it",
+                    parts.settings_file.as_ref().map_or_else(|| "memory only".to_string(), |file| file.display().to_string()),
+                    output.0,
+                    output.1
+                );
+                true
+            }
+            Err(why) => {
+                println!("display        the stock Graphics rows are read-only: their members are not read from this build ({why})");
+                false
+            }
+        },
+        (Some(_), None, false) => {
+            println!("display        the stock Graphics rows are read-only without the native output path: a change is not kept");
+            false
+        }
+        _ => false,
+    };
+    if rows.is_some() {
+        pc_text::stock_rows(if live_resets {
+            pc_text::StockRows::Live
+        } else if stock {
+            pc_text::StockRows::NextStart
+        } else {
+            pc_text::StockRows::ReadOnly
+        });
+    }
     let native = parts.native_output.map(|(size, _)| Native { size, live });
     let (caves, patches) = build(image_base, page, rows.as_ref(), native, scene_live);
     if let (Some(_), Some((_, scene))) = (live, parts.native_output) {
@@ -1892,6 +2165,8 @@ mod tests {
         settings_accept: 0x7ff6_1000_0080,
         settings_apply: 0x7ff6_1000_0090,
         settings_groups: 0x7ff6_1000_00a0,
+        settings_store: 0x7ff6_1000_00b0,
+        settings_opened: 0x7ff6_1000_00c0,
     };
 
     /// The menu's revert and close caves are this code: every branch and
@@ -1933,19 +2208,50 @@ mod tests {
         assert_eq!(MENU_REVERT_NEXT, MENU_REVERT + 9);
         assert_eq!(check_site(stock(MENU_REVERT), Some(&revert[22..31])), Ok(()), "the prologue it displaces");
 
+        // The close's tail jump has the controller `+0x19b0` in `rcx`: the
+        // host gets the working copy, the controller `+0x10`.
         let close = cave_close(TEST_BASE, TEST_PAGE + CLOSE, TEST_HOST.settings_closed);
         check(
             &close,
             CLOSE,
-            &[(23, 27, game(MENU_CLOSE_NEXT))],
-            &[(7, TEST_HOST.settings_closed)],
-            "51 48 83 ec 20 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 59 e9 00 00 00 00",
+            &[(30, 34, game(MENU_CLOSE_NEXT))],
+            &[(14, TEST_HOST.settings_closed)],
+            "51 48 83 ec 20 48 8d 89 60 e6 ff ff 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 59 e9 00 00 00 00",
             OUTPUT - CLOSE,
         );
         assert_eq!(check_site(stock(MENU_CLOSE_TAIL), Some(&jmp_to(MENU_CLOSE_TAIL, MENU_CLOSE_NEXT))), Ok(()));
+        assert_eq!((CTRL_WORKING as i32 - CTRL_CLOSE_ARG as i32).to_le_bytes(), [0x60, 0xe6, 0xff, 0xff], "rcx - 0x19a0");
+        // The evidence the cave goes by: the open's hook takes the load
+        // right after the working copy's copy, and the close's `add rsi,
+        // 0x19b0; mov rcx, rsi` ends at the epilogue before the tail jump.
+        let evidence = |rva: u32| MENU_EVIDENCE.iter().find(|s| s.rva == rva).unwrap();
+        assert_eq!(
+            (evidence(0x023a_54c1).rva as usize + evidence(0x023a_54c1).len, evidence(0x023a_5a36).rva as usize + evidence(0x023a_5a36).len),
+            (MENU_OPEN_SITE as usize, MENU_CLOSE_TAIL as usize - 7)
+        );
+
+        // The open: the host gets the working copy, the controller `+0x10`
+        // in `rsi`; the load the jump displaced is replayed, re-aimed.
+        let open = cave_open(TEST_BASE, TEST_PAGE + OPEN, TEST_HOST.settings_opened);
+        check(
+            &open,
+            OPEN,
+            &[(27, 31, game(SETTINGS_HOLDER)), (32, 36, game(MENU_OPEN_NEXT))],
+            &[(10, TEST_HOST.settings_opened)],
+            "48 83 ec 20 48 8d 4e 10 48 b8 00 00 00 00 00 00 00 00 ff d0 48 83 c4 20 48 8b 05 00 00 00 00 e9 00 00 00 00",
+            LABELS_CAVE - OPEN,
+        );
+        assert_eq!(MENU_OPEN_NEXT, MENU_OPEN_SITE + 7);
+        let load = [
+            &[0x48, 0x8b, 0x05][..],
+            &i32::try_from(SETTINGS_HOLDER as i64 - (MENU_OPEN_SITE + 7) as i64).unwrap().to_le_bytes(),
+        ]
+        .concat();
+        assert_eq!(check_site(stock(MENU_OPEN_SITE), Some(&load[..5])), Ok(()), "the load it displaces, rebuilt from the site");
 
         let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
         assert_eq!(caves.len(), PAGE_USED);
+        assert_ne!(caves[OPEN], 0xcc, "the open's cave is written with the rows");
     }
 
     /// The Accept cave is this code: the copy from the working copy into
@@ -2100,7 +2406,7 @@ mod tests {
         let base = TEST_BASE;
         let at = |rva: u32| base + rva as usize;
 
-        let s = cave_settings(base, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT);
+        let s = cave_settings(base, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT, None);
         assert_eq!(&s[..8], &[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00], "the replayed stock store");
         assert_eq!(s[s.len() - 5], 0xe9);
         assert_eq!(branch_target(&s, s.len() - 5, TEST_PAGE + SETTINGS), at(SETTINGS_STORE_NEXT));
@@ -2113,6 +2419,26 @@ mod tests {
         assert_eq!(&s[load + 7..load + 14], &[0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00], "mov [rsi+0x654], rax");
         assert_eq!(&s[s.len() - 8..s.len() - 5], &[0xc5, 0xf8, 0x77], "vzeroupper before the jump back");
         assert!(s.len() <= TAB - SETTINGS);
+
+        // With the rows, the store cave is called in the vzeroupper's place
+        // and returns to the cave's own jump back: the host call with the
+        // copy's destination, between the site's live arguments pushed and
+        // popped.
+        let s = cave_settings(base, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT, Some(TEST_PAGE + STORE));
+        // The 46 bytes before the `vzeroupper` are the plain cave's.
+        assert_eq!(&s[..46], &cave_settings(base, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT, None)[..46]);
+        assert_eq!(s[46], 0xe8, "call rel32 to the store");
+        assert_eq!(branch_target(&s, 46, TEST_PAGE + SETTINGS), TEST_PAGE + STORE);
+        assert_eq!(s[51], 0xe9, "the cave's own jump back, live once the store returns");
+        assert_eq!(s.len(), 56, "the call, then the cave's own jump back");
+        assert_eq!(branch_target(&s, s.len() - 5, TEST_PAGE + SETTINGS), at(SETTINGS_STORE_NEXT), "the jump back past the site");
+        let store = cave_store(TEST_HOST.settings_store);
+        assert_eq!(&store[..9], &[0x51, 0x52, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xf1], "push rcx; push rdx; sub rsp, 28h; mov rcx, rsi");
+        assert_eq!(imm64(&store, 11), TEST_HOST.settings_store);
+        assert_eq!(&store[19..27], &[0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0x5a, 0x59], "call rax; add rsp, 28h; pop rdx; pop rcx");
+        assert_eq!(&store[27..], &[0xc5, 0xf8, 0x77, 0xc3], "vzeroupper; ret");
+        assert_eq!(store.len(), 31);
+        assert!(store.len() <= LABELS_CAVE - STORE);
 
         let a = cave_accept(base, TEST_PAGE + ACCEPT, TEST_PAGE + GUARD);
         // The copy goes from the working copy (rsi-based) into newobj (r14-based).
@@ -2585,7 +2911,17 @@ mod tests {
             let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&with_struct_rows), with_native.then_some(native), None);
             let want = cave_apply_guard(TEST_BASE, TEST_PAGE + APPLY_GUARD, host, page_word.then_some(TEST_PAGE + OUTPUT));
             assert_eq!(caves[APPLY_GUARD..APPLY_GUARD + want.len()], want[..]);
-            assert!(caves[APPLY_GUARD + want.len()..LABELS_CAVE].iter().all(|b| *b == 0xcc), "nothing past the apply's guard, before the text caves");
+            assert!(caves[APPLY_GUARD + want.len()..STORE].iter().all(|b| *b == 0xcc), "nothing past the apply's guard, before the store's call");
+            let store = cave_store(TEST_HOST.settings_store);
+            if with_native {
+                assert_eq!(&caves[STORE..STORE + store.len()], &store[..], "the store's host call, the native output's with the rows");
+            } else {
+                assert!(caves[STORE..STORE + store.len()].iter().all(|b| *b == 0xcc), "no store's host call without the native output");
+            }
+            assert!(caves[STORE + store.len()..OPEN].iter().all(|b| *b == 0xcc), "nothing past the store's call, before the open's");
+            let open = cave_open(TEST_BASE, TEST_PAGE + OPEN, TEST_HOST.settings_opened);
+            assert_eq!(&caves[OPEN..OPEN + open.len()], &open[..], "the open's host call, the rows' with the native output or without it");
+            assert!(caves[OPEN + open.len()..LABELS_CAVE].iter().all(|b| *b == 0xcc), "nothing past the open's call, before the text caves");
             let apply = cave_apply(TEST_BASE, TEST_PAGE + APPLY, live.then_some(0x7ff6_1000_00a0), TEST_PAGE + APPLY_GUARD);
             assert_eq!(caves[APPLY..APPLY + apply.len()], apply[..]);
             assert!(caves[APPLY + apply.len()..TARGETS].iter().all(|b| *b == 0xcc), "nothing past the apply cave");
@@ -2603,7 +2939,14 @@ mod tests {
         unhooked.apply_hook = false;
         let (caves, patches) = build(TEST_BASE, TEST_PAGE, Some(&unhooked), Some(native(true)), None);
         assert!(patches.iter().all(|(rva, _)| *rva != MENU_APPLY), "the apply is hooked only where its site is the retail bytes");
-        assert!(caves[APPLY..TARGETS].iter().all(|b| *b == 0xcc) && caves[APPLY_GUARD..LABELS_CAVE].iter().all(|b| *b == 0xcc));
+        assert!(caves[APPLY..TARGETS].iter().all(|b| *b == 0xcc), "no apply cave without its hook");
+        assert!(caves[APPLY_GUARD..STORE].iter().all(|b| *b == 0xcc), "nor its guard");
+        let store = cave_store(TEST_HOST.settings_store);
+        assert_eq!(&caves[STORE..STORE + store.len()], &store[..], "the store's host call is written with the rows");
+        assert!(caves[STORE + store.len()..OPEN].iter().all(|b| *b == 0xcc), "nothing past it, before the open's");
+        let open = cave_open(TEST_BASE, TEST_PAGE + OPEN, TEST_HOST.settings_opened);
+        assert_eq!(&caves[OPEN..OPEN + open.len()], &open[..], "the open's host call is written with the rows still");
+        assert!(caves[OPEN + open.len()..LABELS_CAVE].iter().all(|b| *b == 0xcc), "nothing past it, before the text caves");
         assert_ne!(caves[GUARD], 0xcc, "Accept's guard is written still");
     }
 
@@ -2623,6 +2966,7 @@ mod tests {
             (pc_text::TEXT_SITE_RVA, TEXT),
             (MENU_REVERT, REVERT),
             (MENU_CLOSE_TAIL, CLOSE),
+            (MENU_OPEN_SITE, OPEN),
             (SCALE_STORE, TEMPORAL),
             (TARGETS_SITE, TARGETS),
             (MENU_APPLY, APPLY),
@@ -2661,6 +3005,24 @@ mod tests {
         let live: Vec<u32> = patches.iter().map(|(rva, _)| *rva).filter(|rva| *rva != SETTINGS_STORE_SITE).collect();
         assert_eq!(live, [] as [u32; 0], "the live change is the rows' only");
         assert!(caves[APPLY..].iter().all(|b| *b == 0xcc), "no apply cave without the rows");
+        // The store's host call is the rows' too: with them and the native
+        // output, the settings cave calls it and it ends the site's code;
+        // without the rows the settings cave ends itself.
+        let plain = cave_settings(TEST_BASE, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT, None);
+        assert_eq!(&caves[SETTINGS..SETTINGS + plain.len()], &plain[..], "no store's call without the rows");
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), Some(native(false)), None);
+        let store = cave_store(TEST_HOST.settings_store);
+        assert_eq!(&caves[STORE..STORE + store.len()], &store[..], "the store's host call with the rows");
+        assert!(caves[STORE + store.len()..OPEN].iter().all(|b| *b == 0xcc), "the store fits its room");
+        let with = cave_settings(TEST_BASE, TEST_PAGE + SETTINGS, TEST_PAGE + OUTPUT, Some(TEST_PAGE + STORE));
+        assert_eq!(&caves[SETTINGS..SETTINGS + with.len()], &with[..], "the settings cave calls it");
+        assert_eq!(branch_target(&caves[SETTINGS..], 46, TEST_PAGE + SETTINGS), TEST_PAGE + STORE);
+        let (caves, _) = build(TEST_BASE, TEST_PAGE, Some(&rows(true)), None, None);
+        assert!(caves[STORE..OPEN].iter().all(|b| *b == 0xcc), "no store's call without the native output");
+        let open = cave_open(TEST_BASE, TEST_PAGE + OPEN, TEST_HOST.settings_opened);
+        assert_eq!(&caves[OPEN..OPEN + open.len()], &open[..], "the open's host call is the rows', without the native output too");
+        assert!(caves[OPEN + open.len()..LABELS_CAVE].iter().all(|b| *b == 0xcc), "nothing past it, before the text caves");
+        assert!(caves[SETTINGS..TAB].iter().all(|b| *b == 0xcc), "nor a settings cave");
     }
 
     /// The struct rows are written with their switch only; Window Mode's
@@ -2721,7 +3083,7 @@ mod tests {
             let offset = image.info.rva_to_file_offset(rva)? as usize;
             image.bytes.get(offset..offset + len)
         };
-        let sites = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE, &VTABLES_STOCK]).chain(LIVE_SITES);
+        let sites = rows_sites().chain([&SETTINGS_STORE, &VTABLES_STOCK]).chain(LIVE_SITES);
         check_stock(bytes_at, sites).unwrap();
         // The member BOOL_GATE takes by its name hash is a bool's record in
         // the retail build.
@@ -2736,6 +3098,126 @@ mod tests {
         );
         // The file's pointers are for the preferred base.
         assert_eq!(stock_vtables(bytes_at, PREFERRED_BASE as usize), Ok(mapped(PREFERRED_BASE as usize)));
+    }
+
+
+    /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`:
+    /// the stock Graphics rows' members as the descriptors name them — the
+    /// Graphics tab's 19 rows and the Advanced Graphics struct's 80, every
+    /// u32 of the two stock blocks a member's start (the second bool of a
+    /// field aside), each where the guard's rows have it, with the type it
+    /// is kept under; the file's pointers are for the preferred base.
+    /// Without it, nothing is checked.
+    #[test]
+    fn stock_members_come_from_the_retail_descriptors() {
+        use victory_gpu::settings_accept::{ADVANCED_ROWS, GRAPHICS_ROWS};
+        use victory_gpu::stock_rows::Kind;
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let image = victory_loader::prepare(&bytes).unwrap();
+        let bytes_at = |rva: u32, len: usize| {
+            let offset = image.info.rva_to_file_offset(rva)? as usize;
+            image.bytes.get(offset..offset + len)
+        };
+        let members = stock_members(PREFERRED_BASE as usize, bytes_at).unwrap();
+        assert_eq!(members.len(), 99, "the Graphics tab's 19 rows and the Advanced Graphics struct's 80 members");
+        for at in GRAPHICS_ROWS.clone().chain(ADVANCED_ROWS.clone()).step_by(4) {
+            assert!(members.iter().any(|member| member.offset == at), "{at:#x}: no member of the stock rows starts here");
+        }
+        // Every member is at a 4-byte offset of the blocks, or the second
+        // bool of one (its first beside it).
+        for member in &members {
+            let first = member.offset % 4 == 0 && (GRAPHICS_ROWS.contains(&member.offset) || ADVANCED_ROWS.contains(&member.offset));
+            let second = member.kind == Kind::Bool && member.offset % 4 == 1 && members.iter().any(|other| other.offset + 1 == member.offset && other.kind == Kind::Bool);
+            assert!(first || second, "{member:?}");
+        }
+        // Members the guard and the rows go by.
+        for (offset, hash, kind) in [
+            (0x44, 0x1d63_b691, Kind::Enum),    // ambientLightingQuality
+            (0x48, 0xc46a_b757, Kind::Uint),    // anisotropicFiltering
+            (0x5c, 0x6fa3_00dc, Kind::Float),   // graphicsQualityPreset
+            (0x84, 0x8605_863e, Kind::Enum),    // textureQuality
+            (0x8c, 0xfbba_0e4b, Kind::Enum),    // waterQuality
+            (0xa0, 0x2fce_5d4f, Kind::Bool),    // asyncComputeEnabled
+            (0x140, 0x513d_0a6c, Kind::Bool),   // rtLODLightShadows
+            (0x141, 0xf8d9_e6c0, Kind::Bool),   // rtDynamicShadows
+            (0x144, 0x56d2_5a85, Kind::Enum),   // scalingMode
+            (0x1a0, 0xe63a_6729, Kind::Int),    // waterReflectionResX
+            (0x1d0, 0xc017_3716, Kind::Float),  // manualMipBias
+        ] {
+            assert!(members.contains(&stock_rows::Member { offset, hash, kind }), "{offset:#x} {hash:#x}");
+            assert!(victory_gpu::settings_accept::GRAPHICS_ROWS.contains(&offset) || ADVANCED_ROWS.contains(&offset));
+        }
+        // Not the console's Display rows, before the Graphics tab's.
+        assert!(members.iter().all(|member| member.offset >= 0x44));
+        // The mapped image's base works the same: the pointers move with it.
+        let shifted = |rva: u32, len: usize| bytes_at(rva, len);
+        assert_eq!(stock_members(PREFERRED_BASE as usize, shifted).unwrap(), members);
+    }
+
+    /// A descriptor is read as the retail build lays it out, and a count
+    /// that does not match the offsets, a pointer or a record outside the
+    /// image, or a type no stock row has is the error; a site that is not
+    /// the retail bytes keeps [`stock_members`] from reading anything.
+    #[test]
+    fn stock_members_are_read_from_the_descriptors() {
+        use victory_gpu::stock_rows::Kind;
+        // A small image with one descriptor of three members — hdr,
+        // hdrIntensity and rtDynamicShadows' records as the retail build
+        // has them — at 0x100, its members' array at 0x200 and the records
+        // at 0x240, 0x280 and 0x2c0.
+        let mut image = vec![0u8; 0x400];
+        image[0x100..0x108].copy_from_slice(&(PREFERRED_BASE + 0x200).to_le_bytes());
+        image[0x108..0x10c].copy_from_slice(&0x299f_3ebeu32.to_le_bytes()); // the struct's name hash
+        image[0x10c..0x110].copy_from_slice(&0x80u32.to_le_bytes()); // its size
+        for (at, offset) in [0x10u32, 0x14, 0xb1].into_iter().enumerate() {
+            image[0x112 + 4 * at..0x116 + 4 * at].copy_from_slice(&offset.to_le_bytes());
+        }
+        image[0x200] = 5;
+        image[0x201..0x203].copy_from_slice(&3u16.to_le_bytes());
+        for at in 0..3 {
+            image[0x203 + 2 * at..0x205 + 2 * at].copy_from_slice(&((0x40 + 0x40 * at) as u16).to_le_bytes());
+            let record = 0x240 + 0x40 * at;
+            image[record + 0x18..record + 0x1c].copy_from_slice(&[0xe656_83e1u32, 0x374d_a11d, 0xf8d9_e6c0][at].to_le_bytes());
+            image[record + 0x1c] = [0x00, 0x06, 0x00][at];
+        }
+        let descriptor = Stock { rva: 0x100, len: 0x1e, hash: "" };
+        fn read(image: &[u8], base: usize, descriptor: &Stock) -> Result<Vec<(usize, u32, Kind)>, String> {
+            descriptor_members(base, |rva, len| image.get(rva as usize..rva as usize + len), descriptor)
+        }
+        assert_eq!(
+            read(&image, PREFERRED_BASE as usize, &descriptor).unwrap(),
+            [(0x10, 0xe656_83e1, Kind::Bool), (0x14, 0x374d_a11d, Kind::Uint), (0xb1, 0xf8d9_e6c0, Kind::Bool)]
+        );
+        // The pointer is for another base: outside the image.
+        assert!(read(&image, PREFERRED_BASE as usize + 0x1000, &descriptor).unwrap_err().contains("outside the image"));
+        // A count that does not match the offsets.
+        image[0x201..0x203].copy_from_slice(&2u16.to_le_bytes());
+        assert!(read(&image, PREFERRED_BASE as usize, &descriptor).unwrap_err().contains("3 offsets and its array 2 members"));
+        image[0x201..0x203].copy_from_slice(&3u16.to_le_bytes());
+        // A record outside the image.
+        image[0x205..0x207].copy_from_slice(&0xf000u16.to_le_bytes());
+        assert!(read(&image, PREFERRED_BASE as usize, &descriptor).unwrap_err().contains("a member record"));
+        image[0x205..0x207].copy_from_slice(&0x80u16.to_le_bytes());
+        // A type no stock row has.
+        image[0x240 + 0x1c] = 0x0c;
+        assert!(read(&image, PREFERRED_BASE as usize, &descriptor).unwrap_err().contains("type 0xc"));
+        // A descriptor that is not the retail bytes: nothing is read.
+        static ZEROS: [u8; 0x100] = [0; 0x100];
+        let zeros = |rva: u32, len: usize| -> Option<&[u8]> {
+            let _ = rva;
+            ZEROS.get(..len)
+        };
+        let err = stock_members(PREFERRED_BASE as usize, zeros).unwrap_err();
+        assert!(err.contains("not the retail bytes"), "{err}");
+        let none = |rva: u32, len: usize| -> Option<&[u8]> {
+            let _ = (rva, len);
+            None
+        };
+        let err = stock_members(PREFERRED_BASE as usize, none).unwrap_err();
+        assert!(err.contains("outside the image"), "{err}");
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`:
@@ -2826,7 +3308,7 @@ mod tests {
         };
         let code = [
             BOOL_GATE_NEXT, ACCEPT_CALL, SETTINGS_STORE_NEXT, ADD_TAB, ENUM_BUILDER, U32_BUILDER, FACTORY_RETURN,
-            WIDGET_STATE, BIND, NOTIFY, MENU_REVERT_NEXT, MENU_CLOSE_NEXT, MENU_APPLY_NEXT, GROUPS_NEXT, GROUPS_CALL,
+            WIDGET_STATE, BIND, NOTIFY, MENU_REVERT_NEXT, MENU_CLOSE_NEXT, MENU_OPEN_NEXT, MENU_APPLY_NEXT, GROUPS_NEXT, GROUPS_CALL,
             POOL_NEXT, POOL_TARGET, SCALE_STORE_NEXT, TARGETS_FLAG_LOOK, TARGETS_MAKE, TARGET_SIZE_COPY,
             pc_text::TEXT_SITE_RVA,
         ];
@@ -2847,6 +3329,8 @@ mod tests {
             .map(|e| (u32::from_le_bytes(e[0..4].try_into().unwrap()), u32::from_le_bytes(e[4..8].try_into().unwrap())))
             .filter(|(begin, _)| *begin != 0)
             .collect();
+        // The patched sites only: a branch into the middle of one the hook
+        // would cut; the menu's evidence is never patched.
         let sites = ROWS.iter().chain(STRUCT_ROW_SITES).chain([&SETTINGS_STORE]).chain(LIVE_SITES);
         let mut checked = 0;
         for site in sites.filter(|s| section(s.rva).is_some_and(|sec| sec.characteristics & EXECUTE != 0)) {
@@ -3030,10 +3514,18 @@ lea rsi, [rcx+10h]
 jmp"#));
         block(&mut out, "cave", "close", page + CLOSE, &cave_close(TEST_BASE, page + CLOSE, TEST_HOST.settings_closed), Some(r#"push rcx
 sub rsp, 20h
+lea rcx, [rcx-19a0h]
 mov rax, 7ff610000070h
 call rax
 add rsp, 20h
 pop rcx
+jmp"#));
+        block(&mut out, "cave", "open", page + OPEN, &cave_open(TEST_BASE, page + OPEN, TEST_HOST.settings_opened), Some(r#"sub rsp, 20h
+lea rcx, [rsi+10h]
+mov rax, 7ff6100000c0h
+call rax
+add rsp, 20h
+mov rax, [14aad3ce0h]
 jmp"#));
         block(&mut out, "cave", "accept", page + ACCEPT, &cave_accept(TEST_BASE, page + ACCEPT, page + GUARD), Some(r#"push rsi
 lea rsi, [rsi+460h]
@@ -3071,7 +3563,7 @@ mov rax, 7ff610000080h
 call rax
 add rsp, 28h
 ret"#));
-        block(&mut out, "cave", "settings", page + SETTINGS, &cave_settings(TEST_BASE, page + SETTINGS, page + OUTPUT), Some(r#"vmovups [rsi+638h], ymm0
+        block(&mut out, "cave", "settings", page + SETTINGS, &cave_settings(TEST_BASE, page + SETTINGS, page + OUTPUT, None), Some(r#"vmovups [rsi+638h], ymm0
 mov [rsi+638h], 1
 mov rax, 87000000f00h
 mov [rsi+63ch], rax
@@ -3079,6 +3571,26 @@ mov rax, [150000600h]
 mov [rsi+654h], rax
 vzeroupper
 jmp"#));
+        // With the rows: the store's host call in the vzeroupper's place.
+        block(&mut out, "cave", "settings_rows", page + SETTINGS, &cave_settings(TEST_BASE, page + SETTINGS, page + OUTPUT, Some(page + STORE)), Some(r#"vmovups [rsi+638h], ymm0
+mov [rsi+638h], 1
+mov rax, 87000000f00h
+mov [rsi+63ch], rax
+mov rax, [150000600h]
+mov [rsi+654h], rax
+call
+jmp"#));
+        block(&mut out, "cave", "store", page + STORE, &cave_store(TEST_HOST.settings_store), Some(r#"push rcx
+push rdx
+sub rsp, 28h
+mov rcx, rsi
+mov rax, 7ff6100000b0h
+call rax
+add rsp, 28h
+pop rdx
+pop rcx
+vzeroupper
+ret"#));
         block(&mut out, "cave", "c1", page + C1, &cave_c1(TEST_BASE, page + C1), Some(r#"mov rax, [rsi]
 test rax, rax
 je
@@ -3407,9 +3919,15 @@ ret"#));
             };
             let sites: &[(&str, u32, usize, &[(&str, usize, usize)])] = &[
                 ("accept_site", ACCEPT_SITE, 19, &[("accept", 13, 17)]),
-                ("settings_store", SETTINGS_STORE_SITE, 8, &[("settings", 0, 1)]),
+                ("settings_store", SETTINGS_STORE_SITE, 8, &[("settings", 0, 1), ("settings_rows", 0, 1)]),
+                // The `vzeroupper` after the store: the settings cave's own
+                // without the rows, the store's with them.
+                ("settings_upper", SETTINGS_STORE_SITE + 8, 3, &[("settings", 6, 7), ("store", 9, 10)]),
                 ("apply_site", MENU_APPLY, 6, &[("apply_live", 8, 11), ("apply_plain", 5, 8)]),
                 ("menu_revert", MENU_REVERT, 9, &[("revert", 6, 9)]),
+                ("menu_close", MENU_CLOSE_TAIL, 5, &[("close", 7, 8)]),
+                // The open's load, replayed re-aimed from the cave.
+                ("menu_open", MENU_OPEN_SITE, 7, &[("open", 5, 6)]),
                 ("ctor_tail", WIDGET_CTOR_TAIL, 9, &[("help", 15, 19)]),
                 ("text_site", pc_text::TEXT_SITE_RVA, pc_text::TEXT_SITE_STOCK.len(), &[("text", 14, 18)]),
             ];

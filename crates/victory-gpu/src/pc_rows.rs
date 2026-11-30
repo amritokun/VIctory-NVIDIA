@@ -15,8 +15,9 @@
 //! A row is named by its member's name hash (joaat_cs of the member's
 //! name). The Resolution row keeps its choice for the next start and never
 //! writes the settings: the game's device reset, which a live change needs,
-//! hung in game. Only with `VICTORY_LIVE_RESOLUTION=1` (experimental, for
-//! investigating that hang; [`live_resolution`]) does it edit its member in
+//! hung in game. Only with `VICTORY_LIVE_RESETS=1` (experimental, for
+//! investigating that hang; [`crate::settings_accept::live_resets`]) does it
+//! edit its member in
 //! the menu's working copy — the `field` the stubs pass (`[widget+0x50]`)
 //! is resolutionFullscreen's `{w, h}` — where the session's output can
 //! follow it live (the native output path with the rows, Series X:
@@ -1197,7 +1198,9 @@ pub enum ScenePick {
 /// the 1080-line one. The launcher settings as the menu holds them — a
 /// choice pending in a row counting at once, as [`requirements_hold`] reads them.
 ///
-/// The live apply needs the same-size device reset the settings' change
+/// Without `VICTORY_LIVE_RESETS=1` ([`crate::settings_accept::live_resets`])
+/// every scene choice is the next start's, at every output. With it, the
+/// live apply needs the same-size device reset the settings' change
 /// detector triggers, which is risky at a 3840x2160 output (2 of 3 observed
 /// resets there hung, both same-size): there every scene choice is the
 /// next start's, unless `VICTORY_STOCK_GRAPHICS_4K=1`. DLAA's full-size
@@ -1206,10 +1209,9 @@ pub enum ScenePick {
 /// generation running it is refused (the next start's as well, since the
 /// choice stays saved). With no FidelityFX path the scene is the title's
 /// own temporal pass's, which the Series X picture's 1080p-to-1440p flips
-/// to 1080 lines, live, where it differs from the session's; the output
-/// sizes are the Resolution row's own live change. With the title's own
-/// upscaler the FidelityFX scene is fixed, and no scene row's choice
-/// changes it live.
+/// to 1080 lines, where it differs from the session's; the output sizes
+/// are the Resolution row's own change. With the title's own upscaler the
+/// FidelityFX scene is fixed, and no scene row's choice changes it.
 pub fn scene_pick(output: (u32, u32), fidelityfx: bool, render_1080p: bool) -> ScenePick {
     scene_pick_for(
         output,
@@ -1221,6 +1223,7 @@ pub fn scene_pick(output: (u32, u32), fidelityfx: bool, render_1080p: bool) -> S
         &held_now(graphics_choices::S_RES),
         &held_now(graphics_choices::X_RES),
         crate::streamline::framegen_kind() == Some("FSR 3"),
+        crate::settings_accept::live_resets(),
     )
     .0
 }
@@ -1228,9 +1231,10 @@ pub fn scene_pick(output: (u32, u32), fidelityfx: bool, render_1080p: bool) -> S
 /// [`scene_pick`]'s decision over the launcher settings as strings (what
 /// [`held_now`] answers) and whether FSR 3 frame generation runs — the
 /// arguments as values so the tests set them. See [`scene_pick`] for the
-/// rules. The second answer is the launcher keys whose pending choice the
-/// live pick ran on (for [`taken`]'s line), empty for a next-start or no
-/// pick.
+/// rules, and `live_resets` `VICTORY_LIVE_RESETS`'s value (a parameter so
+/// the tests set it). The second answer is the launcher keys whose pending
+/// choice the live pick ran on (for [`taken`]'s line), empty for a
+/// next-start or no pick.
 #[allow(clippy::too_many_arguments)] // the launcher settings as values, for the tests
 pub fn scene_pick_for(
     output: (u32, u32),
@@ -1242,6 +1246,7 @@ pub fn scene_pick_for(
     s_res: &str,
     x_res: &str,
     fsr3_fg: bool,
+    live_resets: bool,
 ) -> (ScenePick, Vec<&'static str>) {
     if console == "series-s" {
         // The scene's size and the DLSS mode are one choice
@@ -1254,7 +1259,7 @@ pub fn scene_pick_for(
         let mode = graphics_choices::series_s_mode(s_res, dlss)
             .and_then(Mode::from_name)
             .unwrap_or(Mode::Quality);
-        return (live_or_next(output, ScenePick::Live(LiveScene::Ffx(mode))), vec![graphics_choices::S_RES, graphics_choices::DLSS]);
+        return (live_or_next(output, ScenePick::Live(LiveScene::Ffx(mode)), live_resets), vec![graphics_choices::S_RES, graphics_choices::DLSS]);
     }
     if !fidelityfx {
         // No FidelityFX path: the title's own temporal pass, whose scene
@@ -1262,7 +1267,7 @@ pub fn scene_pick_for(
         // where it differs from the session's.
         let want = x_res == "1080to1440";
         return if want != render_1080p {
-            (live_or_next(output, ScenePick::Live(LiveScene::Temporal(want))), vec![graphics_choices::X_RES])
+            (live_or_next(output, ScenePick::Live(LiveScene::Temporal(want)), live_resets), vec![graphics_choices::X_RES])
         } else {
             (ScenePick::None, Vec::new())
         };
@@ -1291,15 +1296,18 @@ pub fn scene_pick_for(
         _ => Mode::Quality,
     };
     let keys = if upscaler == "title" { vec![graphics_choices::DLSS] } else { vec![graphics_choices::DLSS, graphics_choices::UPSCALER] };
-    (live_or_next(output, ScenePick::Live(LiveScene::Ffx(mode))), keys)
+    (live_or_next(output, ScenePick::Live(LiveScene::Ffx(mode)), live_resets), keys)
 }
 
-/// `pick` where the output allows the same-size reset live, else the next
-/// start's: at 3840x2160 the reset is the risky one (see [`scene_pick`]).
-fn live_or_next(output: (u32, u32), pick: ScenePick) -> ScenePick {
+/// `pick` where the session takes scene choices live, else the next start's:
+/// without `live_resets` at every output; with it everywhere but at a
+/// 3840x2160 output without `VICTORY_STOCK_GRAPHICS_4K=1` (the reset is
+/// the risky one there, see [`scene_pick`]) and for a DLAA scene past
+/// 2560x1440's pixels.
+fn live_or_next(output: (u32, u32), pick: ScenePick, live_resets: bool) -> ScenePick {
     let dlaa_too_big = matches!(pick, ScenePick::Live(LiveScene::Ffx(Mode::Dlaa)))
         && u64::from(output.0) * u64::from(output.1) > 2560 * 1440;
-    if (output == (3840, 2160) && !through_4k()) || dlaa_too_big { ScenePick::NextStart } else { pick }
+    if !live_resets || (output == (3840, 2160) && !through_4k()) || dlaa_too_big { ScenePick::NextStart } else { pick }
 }
 
 /// `VICTORY_STOCK_GRAPHICS_4K=1`: the stock Graphics rows apply at a
@@ -1309,18 +1317,6 @@ fn through_4k() -> bool {
     static THROUGH_4K: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_STOCK_GRAPHICS_4K").is_ok_and(|v| v.trim() == "1"));
     *THROUGH_4K
-}
-
-/// `VICTORY_LIVE_RESOLUTION=1`: the Resolution row changes the output live
-/// and the scene rows (DLSS Quality, Series S Render Resolution, Series X
-/// Picture's 1080p to 1440p) change the scene live, both through the game's
-/// device reset. Experimental and off by default: that reset hung in game.
-/// Without it, every one of them is saved when Settings is left and applies
-/// at the next start.
-pub fn live_resolution() -> bool {
-    static LIVE_RESOLUTION: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_LIVE_RESOLUTION").is_ok_and(|v| v.trim() == "1"));
-    *LIVE_RESOLUTION
 }
 
 /// The launcher keys whose pending choice the last live scene pick ran
@@ -1359,7 +1355,8 @@ fn reverted(row: Row, choice: Option<u32>) {
 
 /// The menu reverts its changes (NO to keeping them): the choices the rows
 /// keep host-side — the Resolution row's, the Refresh Rate, Window Mode,
-/// VSync and Triple Buffering rows' and the launcher rows' — go with them.
+/// VSync and Triple Buffering rows', the launcher rows' and the stock
+/// Graphics rows' ([`crate::stock_rows`]) — go with them.
 pub extern "win64" fn victory_settings_reverted() {
     if let Some((w, h)) = unpack(CHOSEN.swap(0, Ordering::Relaxed)) {
         tracing::info!("settings rows: the Resolution choice {w}x{h} is dropped with the menu's other changes");
@@ -1376,20 +1373,31 @@ pub extern "win64" fn victory_settings_reverted() {
         }
     }
     SCENE_LIVE_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::stock_rows::revert();
 }
 
 /// The menu closes: a choice still pending — the Resolution row's, the
-/// Refresh Rate, Window Mode, VSync or Triple Buffering row's, or one of the
-/// launcher's — is saved, as the game saves its own settings when the menu
-/// is left (and a NO has dropped it already); and the Resolution row's
-/// member, which the Series X picture row wrote through, is forgotten.
-pub extern "win64" fn victory_settings_closed() {
+/// Refresh Rate, Window Mode, VSync or Triple Buffering row's, one of the
+/// launcher's, or the stock Graphics rows' as their keeper reads them from
+/// the working copy `working` ([`crate::stock_rows::close`]) — is saved, as
+/// the game saves its own settings when the menu is left (and a NO has
+/// dropped it already); and the Resolution row's member, which the Series X
+/// picture row wrote through, is forgotten.
+///
+/// # Safety
+///
+/// `working` is the menu's working copy as it stands at the close, the
+/// settings object the controller keeps at `+0x10`: readable, this
+/// thread's.
+pub unsafe extern "win64" fn victory_settings_closed(working: *const u8) {
     save_resolution();
     save_refresh();
     save_window_mode();
     save_vsync();
     save_triple_buffering();
     save_launcher_rows();
+    // SAFETY: the caller's promise.
+    unsafe { crate::stock_rows::close(working) };
     RESOLUTION_FIELD.store(ptr::null_mut(), Ordering::Relaxed);
 }
 
@@ -1462,6 +1470,17 @@ unsafe fn write_pair(field: *mut u8, (a, b): (u32, u32)) {
 mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
+
+    /// A working copy for the menu's close: a settings object's worth of
+    /// zero bytes.
+    static WORKING: [u8; crate::settings_accept::VIDEO + crate::settings_accept::RANGE] =
+        [0; crate::settings_accept::VIDEO + crate::settings_accept::RANGE];
+
+    /// The menu's close, over `WORKING`.
+    fn menu_closed() {
+        // SAFETY: `WORKING` is VIDEO + RANGE bytes, this thread's.
+        unsafe { victory_settings_closed(WORKING.as_ptr()) };
+    }
 
     /// The rows are their members' name hashes (joaat_cs of the names);
     /// every other member is not a row.
@@ -1547,11 +1566,11 @@ mod tests {
         victory_settings_reverted();
         assert_eq!((shown(), chosen_window_mode(), display_settings::mode()), (0, None, Some(0)), "reverted: dropped");
         set(1);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!((shown(), chosen_window_mode(), display_settings::mode()), (1, None, Some(1)), "left: the layer applies it");
         set(9);
         assert_eq!(shown(), 2, "past the values: the last");
-        victory_settings_closed();
+        menu_closed();
         assert_eq!(display_settings::mode(), Some(2));
         assert_eq!(member, 7, "the member is never written");
     }
@@ -1590,11 +1609,11 @@ mod tests {
         victory_settings_reverted();
         assert_eq!((shown(), chosen_vsync(), display_settings::vsync()), (0, None, Some(0)), "reverted: dropped");
         set(1);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!((shown(), chosen_vsync(), display_settings::vsync()), (1, None, Some(1)), "left: the layer presents with it");
         set(9);
         assert_eq!(shown(), 2, "past the values: the last");
-        victory_settings_closed();
+        menu_closed();
         assert_eq!(display_settings::vsync(), Some(2));
         assert_eq!(member, 7, "the member is never written");
     }
@@ -1633,11 +1652,11 @@ mod tests {
         victory_settings_reverted();
         assert_eq!((shown(), chosen_triple(), display_settings::triple_buffered()), (1, None, Some(1)), "reverted: dropped");
         set(0);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!((shown(), chosen_triple(), display_settings::triple_buffered()), (0, None, Some(0)), "left: the swap chain follows it");
         set(9);
         assert_eq!(shown(), 1, "past the values: the last");
-        victory_settings_closed();
+        menu_closed();
         assert_eq!(display_settings::triple_buffered(), Some(1));
         assert_eq!(member, 0, "the member is never written");
     }
@@ -1892,7 +1911,7 @@ mod tests {
         victory_settings_reverted();
         // Leaving the menu forgets the member: a live session then keeps
         // the choice for the next start.
-        victory_settings_closed();
+        menu_closed();
         LIVE.store(true, Ordering::Relaxed);
         set(X_PICTURE, 0);
         LIVE.store(false, Ordering::Relaxed);
@@ -1999,14 +2018,14 @@ mod tests {
         victory_settings_reverted();
         assert_eq!((shown(), chosen_refresh(), display_settings::refresh()), (sixty, None, Some(60)), "reverted: dropped");
         set(top);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!((shown(), chosen_refresh(), display_settings::refresh()), (top, None, Some(high)), "left: the layer applies it");
         set(sixty);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!(display_settings::refresh(), Some(60));
         set(u32::MAX);
         assert_eq!(shown(), top, "past the values: the last");
-        victory_settings_closed();
+        menu_closed();
         assert_eq!(display_settings::refresh(), Some(high));
         assert_eq!(member, [60_000, 1001], "the member is never written");
     }
@@ -2048,14 +2067,14 @@ mod tests {
         victory_settings_reverted();
         assert_eq!((shown(), chosen()), (session, None), "reverted: dropped");
         set(last);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!((shown(), chosen()), (last, None), "leaving the menu saves it: shown as the next start's");
         set(session);
         assert_eq!(chosen(), size(session), "the session's size is a change from the saved one");
         set(last);
         assert_eq!(chosen(), None, "back at the saved one");
         set(other);
-        victory_settings_closed();
+        menu_closed();
         assert_eq!((shown(), chosen()), (other, None), "leaving the menu saves it again");
         assert_eq!(member, [2560, 1440]);
     }
@@ -2110,45 +2129,80 @@ mod tests {
         assert_eq!(victory_row_text(TRIPLE_BUFFERED, 2), 0, "past the values");
         launcher_settings::set(launcher_settings::FG_TYPE, &was);
     }
-    /// The scene rows' pick at the menu's apply: the DLSS mode live below
-    /// 3840x2160, the next start's there and for DLAA past 2560x1440's
-    /// pixels or with FSR 3 frame generation; the title's own temporal
-    /// pass's 1080p-to-1440p likewise; Series S's size names its mode.
+    /// The scene rows' pick at the menu's apply. With
+    /// `VICTORY_LIVE_RESETS=1`: the DLSS mode live below 3840x2160, the next
+    /// start's there and for DLAA past 2560x1440's pixels or with FSR 3
+    /// frame generation; the title's own temporal pass's 1080p-to-1440p
+    /// likewise; Series S's size names its mode. Without it (the default):
+    /// every one of them the next start's, at every output.
     #[test]
     fn scene_pick_decides_live_next_start_or_none() {
-        let pick = |output, ffx, r1080, console, upscaler, dlss, s_res, x_res, fsr3| {
-            scene_pick_for(output, ffx, r1080, console, upscaler, dlss, s_res, x_res, fsr3).0
+        let pick = |output, ffx, r1080, console, upscaler, dlss, s_res, x_res, fsr3, live| {
+            scene_pick_for(output, ffx, r1080, console, upscaler, dlss, s_res, x_res, fsr3, live).0
         };
+        // The three scene rows as the launcher settings name them: DLSS
+        // Quality (the DLSS mode, DLSS upscaling), Series S Render
+        // Resolution (Series S's size) and Series X Picture's 1080p to
+        // 1440p (the title's own temporal pass).
+        fn scene_row(row: usize, output: (u32, u32), live: bool) -> ScenePick {
+            let pick = |ffx, r1080, console, upscaler, dlss, s_res, x_res| {
+                scene_pick_for(output, ffx, r1080, console, upscaler, dlss, s_res, x_res, false, live).0
+            };
+            match row {
+                0 => pick(true, false, "series-x", "auto", "balanced", "", ""),
+                1 => pick(true, false, "series-s", "auto", "quality", "540", ""),
+                _ => pick(false, false, "series-x", "title", "quality", "", "1080to1440"),
+            }
+        }
+        // Without the switch: the next start's at every output, 4K
+        // included.
+        for row in 0..3 {
+            for output in [(2560, 1600), (3840, 2160), (2560, 1440), (1920, 1080)] {
+                assert_eq!(scene_row(row, output, false), ScenePick::NextStart, "row {row} without the switch at {output:?}");
+            }
+            // With it: live below 4K, the next start's at 4K.
+            assert_eq!(scene_row(row, (2560, 1600), true), scene_row(row, (2560, 1440), true), "row {row} live at 2560x1600 as at 2560x1440");
+            assert_ne!(scene_row(row, (2560, 1600), true), ScenePick::NextStart, "row {row} live at 2560x1600");
+            assert_eq!(scene_row(row, (3840, 2160), true), ScenePick::NextStart, "row {row}: at 3840x2160 the same-size reset is the risky one, the next start's");
+        }
+
         // Series X, DLSS upscaling: the mode is live below 4K.
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "quality", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Quality)));
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "balanced", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Balanced)));
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "performance", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Performance)));
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "ultraperformance", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::UltraPerformance)));
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "dlss", "off", "", "", false), ScenePick::None, "DLSS off is the title's own path: no scene row's live change");
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "title", "quality", "", "", false), ScenePick::None, "the title's upscaler: no DLSS mode to take");
-        // At 3840x2160 the same-size reset is the risky one: the next start's.
-        assert_eq!(pick((3840, 2160), true, false, "series-x", "auto", "quality", "", "", false), ScenePick::NextStart);
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "quality", "", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::Quality)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "balanced", "", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::Balanced)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "performance", "", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::Performance)));
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "ultraperformance", "", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::UltraPerformance)));
+        // DLSS off is the title's own path, the title's upscaler has no DLSS
+        // mode to take: no scene row's change, live or not.
+        for live in [false, true] {
+            assert_eq!(pick((2560, 1440), true, false, "series-x", "dlss", "off", "", "", false, live), ScenePick::None);
+            assert_eq!(pick((2560, 1440), true, false, "series-x", "title", "quality", "", "", false, live), ScenePick::None);
+        }
         // DLAA: live up to 2560x1440's pixels, the next start's past them,
-        // and refused while FSR 3 frame generation runs.
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "dlaa", "", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Dlaa)));
-        assert_eq!(pick((3840, 2160), true, false, "series-x", "auto", "dlaa", "", "", false), ScenePick::NextStart, "4K's reset gate first");
-        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "dlaa", "", "", true), ScenePick::NextStart, "FSR 3 frame generation needs DLSS upscaling");
-        // A DLAA past 2560x1440's pixels that is not 4K: e.g. 2560x1600.
-        assert_eq!(pick((2560, 1600), true, false, "series-x", "auto", "dlaa", "", "", false), ScenePick::NextStart);
+        // and refused while FSR 3 frame generation runs (either way).
+        assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "dlaa", "", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::Dlaa)));
+        assert_eq!(pick((3840, 2160), true, false, "series-x", "auto", "dlaa", "", "", false, true), ScenePick::NextStart, "4K's reset gate first");
+        assert_eq!(pick((2560, 1600), true, false, "series-x", "auto", "dlaa", "", "", false, true), ScenePick::NextStart, "a DLAA past 2560x1440's pixels that is not 4K");
+        for live in [false, true] {
+            assert_eq!(pick((2560, 1440), true, false, "series-x", "auto", "dlaa", "", "", true, live), ScenePick::NextStart, "FSR 3 frame generation needs DLSS upscaling");
+        }
         // No FidelityFX path (the title's own temporal pass): the picture
-        // row's 1080p-to-1440p flips the scene to 1080 lines, live, when it
-        // differs from the session's; the FidelityFX path's own scene has
-        // no such flip.
-        assert_eq!(pick((2560, 1440), false, false, "series-x", "title", "quality", "", "1080to1440", false), ScenePick::Live(LiveScene::Temporal(true)));
-        assert_eq!(pick((2560, 1440), false, true, "series-x", "title", "quality", "", "1440", false), ScenePick::Live(LiveScene::Temporal(false)), "back from a 1080p scene");
-        assert_eq!(pick((2560, 1440), false, false, "series-x", "title", "quality", "", "1440", false), ScenePick::None, "already the session's scene");
-        assert_eq!(pick((2560, 1440), false, true, "series-x", "title", "quality", "", "1080to1440", false), ScenePick::None, "already the session's scene");
-        assert_eq!(pick((2560, 1440), true, true, "series-x", "title", "quality", "", "1080to1440", false), ScenePick::None, "the FidelityFX path's scene is not the temporal pass's");
-        // Series S: the size names the mode; the title upscaler or no
+        // row's 1080p-to-1440p flips the scene to 1080 lines when it differs
+        // from the session's — live with the switch, the next start's
+        // without —; the FidelityFX path's own scene has no such flip.
+        assert_eq!(pick((2560, 1440), false, false, "series-x", "title", "quality", "", "1080to1440", false, true), ScenePick::Live(LiveScene::Temporal(true)));
+        assert_eq!(pick((2560, 1440), false, true, "series-x", "title", "quality", "", "1440", false, true), ScenePick::Live(LiveScene::Temporal(false)), "back from a 1080p scene");
+        for live in [false, true] {
+            assert_eq!(pick((2560, 1440), false, false, "series-x", "title", "quality", "", "1440", false, live), ScenePick::None, "already the session's scene");
+            assert_eq!(pick((2560, 1440), false, true, "series-x", "title", "quality", "", "1080to1440", false, live), ScenePick::None, "already the session's scene");
+            assert_eq!(pick((2560, 1440), true, true, "series-x", "title", "quality", "", "1080to1440", false, live), ScenePick::None, "the FidelityFX path's scene is not the temporal pass's");
+        }
+        // Series S: the size names its mode; the title upscaler or no
         // FidelityFX path leaves it.
-        assert_eq!(pick((1920, 1080), true, false, "series-s", "auto", "quality", "540", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Performance)));
-        assert_eq!(pick((1920, 1080), true, false, "series-s", "auto", "", "720", "", false), ScenePick::Live(LiveScene::Ffx(Mode::Quality)), "720 with DLSS unset is quality's 2/3");
-        assert_eq!(pick((1920, 1080), true, false, "series-s", "title", "quality", "540", "", false), ScenePick::None);
-        assert_eq!(pick((1920, 1080), false, false, "series-s", "auto", "quality", "540", "", false), ScenePick::None);
+        assert_eq!(pick((1920, 1080), true, false, "series-s", "auto", "quality", "540", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::Performance)));
+        assert_eq!(pick((1920, 1080), true, false, "series-s", "auto", "", "720", "", false, true), ScenePick::Live(LiveScene::Ffx(Mode::Quality)), "720 with DLSS unset is quality's 2/3");
+        for live in [false, true] {
+            assert_eq!(pick((1920, 1080), true, false, "series-s", "title", "quality", "540", "", false, live), ScenePick::None);
+            assert_eq!(pick((1920, 1080), false, false, "series-s", "auto", "quality", "540", "", false, live), ScenePick::None);
+        }
     }
 }

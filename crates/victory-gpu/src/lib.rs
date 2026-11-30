@@ -114,6 +114,8 @@ pub mod object;
 pub mod pc_rows;
 #[cfg(windows)]
 pub mod pc_text;
+#[cfg(windows)]
+pub mod stock_rows;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;

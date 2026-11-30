@@ -875,6 +875,9 @@ pub fn run(
         rows: pc_settings.is_some(),
         native_output: native_output.map(|size| (size, scene)),
         scene_live,
+        // The stock Graphics rows' kept choices (`stock=`) are read from it
+        // and saved to it.
+        settings_file: pc_settings.clone(),
     };
     let rows = crate::pc_settings::apply(image.base(), size, parts)?;
     // The layer reads the game's settings collection and keeps the Display
