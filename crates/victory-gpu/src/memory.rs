@@ -300,12 +300,17 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// [`MEMORY`] locked, recovering a poisoned guard as the other users do.
+fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// [`MEMORY`] taken, timed.
 struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant);
 
 fn take() -> Taken {
     let asked = std::time::Instant::now();
-    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_memory();
     WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
     Taken(guard, std::time::Instant::now())
 }
