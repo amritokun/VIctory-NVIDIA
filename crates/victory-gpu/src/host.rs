@@ -13415,6 +13415,20 @@ impl Host {
         }
     }
 
+    /// A single speculative staging allocation, with no global spare purge or retry.
+    pub(crate) fn upload_buffer_speculative(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        match self.make_upload_buffer(size) {
+            Ok(made) => Some(made),
+            Err(e) => {
+                crate::residency::allocation_error(&e);
+                tracing::debug!(error = %e, size, "speculative staging allocation refused");
+                None
+            }
+        }
+    }
+
     /// [`Host::upload_buffer`]'s one try.
     fn make_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {

@@ -1166,6 +1166,7 @@ struct Bits {
 }
 
 impl Bits {
+    #[cfg(test)]
     #[inline(always)]
     fn put(&mut self, value: u64, n: u32) {
         if n > 0 {
@@ -1658,6 +1659,93 @@ const BC6_LAYOUT: [&[Run]; 15] = [
     ],
 ];
 
+/// A BC6H header field's source and destination within one output word.
+/// The public layout is fixed per mode, so the hot loop need not compute
+/// masks, advance a bit cursor, or branch on which word receives a run.
+#[derive(Clone, Copy)]
+struct Bc6PackOp {
+    field: u8,
+    first: u8,
+    shift: u8,
+    mask: u16,
+}
+
+const BC6_EMPTY_OP: Bc6PackOp = Bc6PackOp { field: 0, first: 0, shift: 0, mask: 0 };
+const BC6_PACK_CAPACITY: usize = 24;
+
+#[derive(Clone, Copy)]
+struct Bc6PackPlan {
+    lo: [Bc6PackOp; BC6_PACK_CAPACITY],
+    hi: [Bc6PackOp; BC6_PACK_CAPACITY],
+    lo_len: usize,
+    hi_len: usize,
+    index_at: u32,
+}
+
+const fn bc6_pack_plans() -> [Bc6PackPlan; 15] {
+    let empty = Bc6PackPlan {
+        lo: [BC6_EMPTY_OP; BC6_PACK_CAPACITY],
+        hi: [BC6_EMPTY_OP; BC6_PACK_CAPACITY],
+        lo_len: 0,
+        hi_len: 0,
+        index_at: 0,
+    };
+    let mut plans = [empty; 15];
+    let mut mode = 1;
+    while mode < plans.len() {
+        let mut plan = empty;
+        let mut at = BC6_CODE[mode].1;
+        let layout = BC6_LAYOUT[mode];
+        let mut i = 0;
+        while i < layout.len() {
+            let run = layout[i];
+            let field = if run.ch == 3 { 12 } else { run.ep * 3 + run.ch };
+            let mut first = run.first;
+            let mut left = run.len;
+            if at < 64 {
+                let space = (64 - at) as u8;
+                let n = if left < space { left } else { space };
+                plan.lo[plan.lo_len] = Bc6PackOp {
+                    field, first, shift: at as u8, mask: (1u16 << n) - 1,
+                };
+                plan.lo_len += 1;
+                at += n as u32;
+                first += n;
+                left -= n;
+            }
+            if left != 0 {
+                plan.hi[plan.hi_len] = Bc6PackOp {
+                    field, first, shift: (at - 64) as u8, mask: (1u16 << left) - 1,
+                };
+                plan.hi_len += 1;
+                at += left as u32;
+            }
+            i += 1;
+        }
+        assert!(at == if mode < 11 { 82 } else { 65 });
+        plan.index_at = at;
+        plans[mode] = plan;
+        mode += 1;
+    }
+    plans
+}
+
+const BC6_PACK_PLANS: [Bc6PackPlan; 15] = bc6_pack_plans();
+
+#[inline(always)]
+fn bc6_pack_header(mode: usize, fields: &[u64; 13]) -> Bits {
+    let plan = &BC6_PACK_PLANS[mode];
+    let mut lo = BC6_CODE[mode].0;
+    let mut hi = 0;
+    for op in &plan.lo[..plan.lo_len] {
+        lo |= ((fields[usize::from(op.field)] >> op.first) & u64::from(op.mask)) << op.shift;
+    }
+    for op in &plan.hi[..plan.hi_len] {
+        hi |= ((fields[usize::from(op.field)] >> op.first) & u64::from(op.mask)) << op.shift;
+    }
+    Bits { lo, hi, at: plan.index_at }
+}
+
 #[inline(always)]
 const fn bc6_index_bits(mode: u8) -> u8 {
     match mode {
@@ -1745,46 +1833,24 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
             );
             history[i & (HISTORY - 1)] = (ep, ix);
 
-            // Precompute shifted & unbiased endpoint fields.
-            let f = [
-                [
-                    u64::from((ep.e[0][0] ^ 0x8000) >> shift[0]),
-                    u64::from((ep.e[0][1] ^ 0x8000) >> shift[0]),
-                    u64::from((ep.e[0][2] ^ 0x8000) >> shift[0]),
-                ],
-                [
-                    u64::from((ep.e[1][0] ^ 0x8000) >> shift[1]),
-                    u64::from((ep.e[1][1] ^ 0x8000) >> shift[2]),
-                    u64::from((ep.e[1][2] ^ 0x8000) >> shift[3]),
-                ],
-                [
-                    u64::from((ep.e[2][0] ^ 0x8000) >> shift[1]),
-                    u64::from((ep.e[2][1] ^ 0x8000) >> shift[2]),
-                    u64::from((ep.e[2][2] ^ 0x8000) >> shift[3]),
-                ],
-                [
-                    u64::from((ep.e[3][0] ^ 0x8000) >> shift[1]),
-                    u64::from((ep.e[3][1] ^ 0x8000) >> shift[2]),
-                    u64::from((ep.e[3][2] ^ 0x8000) >> shift[3]),
-                ],
-            ];
-            let (code, code_len) = BC6_CODE[usize::from(mode)];
-            let mut w = Bits {
-                lo: code,
-                hi: 0,
-                at: code_len,
-            };
+            // Shifted & unbiased endpoint fields, plus the partition field.
             let part = s[31] & 31;
-            for run in BC6_LAYOUT[usize::from(mode)] {
-                if run.ch == 3 {
-                    w.put_unmasked(u64::from(part), 5);
-                } else {
-                    w.put(
-                        f[usize::from(run.ep)][usize::from(run.ch)] >> run.first,
-                        u32::from(run.len),
-                    );
-                }
-            }
+            let f = [
+                u64::from((ep.e[0][0] ^ 0x8000) >> shift[0]),
+                u64::from((ep.e[0][1] ^ 0x8000) >> shift[0]),
+                u64::from((ep.e[0][2] ^ 0x8000) >> shift[0]),
+                u64::from((ep.e[1][0] ^ 0x8000) >> shift[1]),
+                u64::from((ep.e[1][1] ^ 0x8000) >> shift[2]),
+                u64::from((ep.e[1][2] ^ 0x8000) >> shift[3]),
+                u64::from((ep.e[2][0] ^ 0x8000) >> shift[1]),
+                u64::from((ep.e[2][1] ^ 0x8000) >> shift[2]),
+                u64::from((ep.e[2][2] ^ 0x8000) >> shift[3]),
+                u64::from((ep.e[3][0] ^ 0x8000) >> shift[1]),
+                u64::from((ep.e[3][1] ^ 0x8000) >> shift[2]),
+                u64::from((ep.e[3][2] ^ 0x8000) >> shift[3]),
+                u64::from(part),
+            ];
+            let mut w = bc6_pack_header(usize::from(mode), &f);
             // In all BC6H modes 1..=14, `w.at` is 82 (two-subset) or 65 (one-subset),
             // so every index lands strictly in `w.hi`.
             let anchor_mask = if two {
@@ -1814,7 +1880,8 @@ fn decode_bc6(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    // Original reference implementation kept verbatim as a bit-exact test oracle.
+    // Original reference implementation kept as a bit-exact test oracle, with
+    // format corrections applied to both decoders.
     mod ref_oracle {
         use super::*;
 
@@ -1940,8 +2007,9 @@ mod tests {
                             bits: [r.u8(), r.u8()],
                             ..Default::default()
                         };
-                        r.u16();
-                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        // Match the BC7 dictionary layout corrected in f9de61c5:
+                        // the word immediately after the widths is index 0.
+                        for v in ix.ix.as_flattened_mut() {
                             *v = r.u16() as i16;
                         }
                         (ep, ix)
@@ -3468,6 +3536,29 @@ mod tests {
         assert_eq!(got_b, want_b);
     }
 
+    /// The precomputed header plan must match the bit cursor for every mode,
+    /// including runs crossing bit 64 and values with bits outside their fields.
+    #[test]
+    fn bc6_header_plan_matches_bit_writer() {
+        let mut seed = 1u64;
+        for (mode, layout) in BC6_LAYOUT.iter().enumerate().skip(1) {
+            for _ in 0..256 {
+                let fields: [u64; 13] = std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    seed >> 32
+                });
+                let (code, n) = BC6_CODE[mode];
+                let mut want = Bits { lo: code, hi: 0, at: n };
+                for run in *layout {
+                    let field = if run.ch == 3 { 12 } else { usize::from(run.ep) * 3 + usize::from(run.ch) };
+                    want.put(fields[field] >> run.first, u32::from(run.len));
+                }
+                let got = bc6_pack_header(mode, &fields);
+                assert_eq!((got.lo, got.hi, got.at), (want.lo, want.hi, want.at), "mode {mode}");
+            }
+        }
+    }
+
     /// Bit-exact oracle parity for ALL BC6H modes (1..=14) and all 32 partitions,
     /// across both `Tables::builtin()` and synthetic tables.
     #[test]
@@ -3702,6 +3793,30 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    /// A synthetic dictionary entry distinguishes the widths-adjacent word
+    /// from the next index, and checks that all 32 words are consumed in order.
+    #[test]
+    fn bc7_oracle_dictionary_word_order() {
+        const ENTRY: usize = 50 + 66;
+        let mut raw = tables();
+        let start = TABLES_SIZE - DICTIONARY * ENTRY + ENTRY;
+        raw[start + 50] = 3;
+        let expected: [i16; 32] = std::array::from_fn(|i| (i + 3) as i16);
+        for (i, value) in expected.iter().enumerate() {
+            let at = start + 52 + i * 2;
+            raw[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let t = Tables::parse(&raw).unwrap();
+        let rt = ref_oracle::RefTables::parse(&raw).unwrap();
+        for ix in [&t.bc7[1].1, &rt.bc7[1].1] {
+            assert_eq!(ix.bits, [3, 0]);
+            assert_eq!(ix.ix.as_flattened(), &expected);
+        }
+        assert_eq!(t.bc7[2].1.ix, [[0; 16]; 2]);
+        assert_eq!(rt.bc7[2].1.ix, [[0; 16]; 2]);
     }
 
     /// Dictionary entries as Microsoft's decoder reads them (checked against

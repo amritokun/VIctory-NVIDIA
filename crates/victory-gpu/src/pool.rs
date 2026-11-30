@@ -238,12 +238,17 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// Find a fitting range without changing the free list.
+    fn fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        })
+    }
+
+    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = self.fit(len, align)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -374,22 +379,21 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
-        }
+        // The fullest ripe block with room first, else the first with room.
+        // Select without allocating or sorting while the pool lock is held.
+        let mut found = if fullest_first() {
+            self.fullest_ripe_block(len, align, ripe).and_then(|i| {
+                Some((i, self.blocks[i].as_mut()?.free.take(len, align)?))
+            })
+        } else {
+            self.blocks.iter_mut().enumerate().find_map(|(i, b)| {
+                let block = b.as_mut()?;
+                if !ripe.is(block) {
+                    return None;
+                }
+                Some((i, block.free.take(len, align)?))
+            })
+        };
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -401,6 +405,22 @@ impl<B: Clone> Pool<B> {
             self.free_bytes -= len;
         }
         Some(found)
+    }
+
+    /// Same preference as a stable descending sort by `held`: when two
+    /// fitting blocks are equally full, the lower slot wins.
+    fn fullest_ripe_block(&self, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            if !ripe.is(block) || best.is_some_and(|(_, held)| block.held <= held) {
+                continue;
+            }
+            if block.free.fit(len, align).is_some() {
+                best = Some((i, block.held));
+            }
+        }
+        best.map(|(i, _)| i)
     }
 
     /// Whether a block may be made now: a failed 64 MiB block must not
@@ -610,6 +630,69 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Test-only timings for the calling thread. The worker that creates
+// competing blocks does not record anything unless explicitly armed.
+#[cfg(test)]
+mod staging_profile {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Phase {
+        Lock,
+        Cut,
+        Required,
+        Ahead,
+        Zero,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct Sample {
+        pub(super) ns: [u64; 5],
+        pub(super) calls: [u32; 5],
+    }
+
+    thread_local! {
+        static ACTIVE: Cell<Option<Sample>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn begin() {
+        ACTIVE.with(|slot| slot.set(Some(Sample::default())));
+    }
+
+    pub(super) fn end() -> Sample {
+        ACTIVE.with(|slot| slot.take().expect("profile was armed"))
+    }
+
+    pub(super) fn measure<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
+        // Temporarily disarm to avoid counting nested pool calls twice.
+        let Some(mut sample) = ACTIVE.with(Cell::take) else {
+            return work();
+        };
+        let start = Instant::now();
+        let result = work();
+        let i = phase as usize;
+        sample.ns[i] += start.elapsed().as_nanos() as u64;
+        sample.calls[i] += 1;
+        ACTIVE.with(|slot| slot.set(Some(sample)));
+        result
+    }
+}
+
+#[cfg(test)]
+macro_rules! staging_phase {
+    ($phase:ident, $work:expr) => {
+        staging_profile::measure(staging_profile::Phase::$phase, || $work)
+    };
+}
+
+#[cfg(not(test))]
+macro_rules! staging_phase {
+    ($phase:ident, $work:expr) => {
+        $work
+    };
+}
+
 /// A growth callback can defer before making a driver allocation. Only
 /// an allocation actually tried and refused starts the growth backoff.
 enum BlockGrowth<B> {
@@ -649,17 +732,17 @@ fn take_from_with_growth<B: Clone + 'static>(
     mut make: impl FnMut() -> BlockGrowth<B>,
 ) -> Option<(Piece, B, bool)> {
     let first = ripe();
-    let mut p = lock(pool);
-    let (i, start) = match p.cut(len, align, now(), first)? {
+    let mut p = staging_phase!(Lock, lock(pool));
+    let (i, start) = match staging_phase!(Cut, p.cut(len, align, now(), first))? {
         Some(found) => found,
         None => {
             if !p.may_grow(now()) {
                 return None;
             }
             drop(p);
-            let made = make();
+            let made = staging_phase!(Required, make());
             let mark = ripe().started;
-            p = lock(pool);
+            p = staging_phase!(Lock, lock(pool));
             let memory = match made {
                 BlockGrowth::Deferred => return None,
                 BlockGrowth::Attempted(Some(memory)) => memory,
@@ -668,7 +751,7 @@ fn take_from_with_growth<B: Clone + 'static>(
                     return None;
                 }
             };
-            p.add_and_cut(memory, mark, len, align)?
+            staging_phase!(Cut, p.add_and_cut(memory, mark, len, align))?
         }
     };
     let ahead = p.short_ahead(now(), first);
@@ -687,9 +770,9 @@ fn take_from_with_growth<B: Clone + 'static>(
             }
         }
         let making = Making(pool);
-        let made = make();
+        let made = staging_phase!(Ahead, make());
         let mark = ripe().started;
-        let mut p = lock(pool);
+        let mut p = staging_phase!(Lock, lock(pool));
         // Counted off under the same lock the block is added under.
         std::mem::forget(making);
         p.making_ahead = p.making_ahead.saturating_sub(1);
@@ -842,6 +925,99 @@ impl Drop for StagingPiece {
     }
 }
 
+/// Opt-in staging refill; never changes the required allocation fallback.
+fn staging_refill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_REFILL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+static STAGING_REFILL_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static STAGING_REFILL_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// A coalesced notification: after worker startup, no waiting for a driver call.
+fn request_staging_refill(host: &crate::host::Host) {
+    if !staging_refill_on() || STAGING_SPARES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // Do not start a worker for a device other than the process host.
+    let Some(process_host) = crate::host::host_made() else { return };
+    if !std::ptr::eq(host, process_host) {
+        return;
+    }
+    if !STAGING.try_lock().ok().is_some_and(|p| p.free_bytes < BLOCK / 2 && p.may_grow(now())) {
+        return;
+    }
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        match std::thread::Builder::new().name("victory-staging-refill".into()).spawn(move || staging_refill(process_host, rx)) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                tracing::warn!(error = %e, "no staging refill thread; required allocations remain available");
+                None
+            }
+        }
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
+fn staging_refill_allowed() -> bool {
+    STAGING_SPARES.load(Ordering::Relaxed) > 0
+        && !crate::residency::pressured()
+        && !crate::residency::host_room_low()
+        && !crate::residency::critical_commit()
+        && crate::residency::allow_staging_growth(false)
+}
+
+fn staging_refill(host: &'static crate::host::Host, requests: std::sync::mpsc::Receiver<()>) {
+    crate::cores::keep_off_the_frames_cores("victory-staging-refill");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+    let mut retry_at = std::time::Instant::now();
+    while requests.recv().is_ok() {
+        if std::time::Instant::now() < retry_at || !staging_refill_allowed() {
+            continue;
+        }
+        let needed = {
+            let p = lock(&STAGING);
+            p.free_bytes < BLOCK / 2 && p.may_grow(now())
+        };
+        if !needed {
+            continue;
+        }
+        #[cfg(test)]
+        STAGING_REFILL_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        // The driver call is outside the pool lock. Do not run the global
+        // spare-purge/retry path for a speculative allocation.
+        let Some((buffer, data)) = host.upload_buffer_speculative(BLOCK) else {
+            retry_at = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            continue;
+        };
+        crate::host::name(&buffer, || "staging of textures (a block)".into());
+        let mut made = Some(Upload(buffer, data));
+        if staging_refill_allowed() {
+            let mut p = lock(&STAGING);
+            // A required allocation may have won the race. Only keep the
+            // new block if reserve is still low, and obey the current idle cap.
+            if STAGING_SPARES.load(Ordering::Relaxed) > 0 && p.free_bytes < BLOCK / 2 {
+                p.add(made.take().expect("new staging block"), Ripe::ALL.started);
+                #[cfg(test)]
+                STAGING_REFILL_MADE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Release an unnecessary resource outside the lock.
+        drop(made);
+    }
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
@@ -871,8 +1047,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // What is not detiled into it (an unmapped texture) uploads zeros,
         // as from a buffer of its own.
         // SAFETY: the piece is ours alone.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        staging_phase!(Zero, unsafe { std::ptr::write_bytes(data, 0, bytes as usize) });
     }
+    request_staging_refill(host);
     Some((owned, memory.0, piece.start, data))
 }
 
@@ -1579,6 +1756,113 @@ mod tests {
         assert!(r.whole(1024));
     }
 
+    // The old stable sort, with a read-only fit check rather than consuming
+    // the selected range, so both selectors can inspect the same pool.
+    fn sorted_ripe_block(pool: &Pool<u32>, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
+        let mut order: Vec<usize> = (0..pool.blocks.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(pool.blocks[i].as_ref().map_or(0, |b| b.held)));
+        order.into_iter().find(|&i| {
+            pool.blocks[i].as_ref().is_some_and(|block| {
+                ripe.is(block) && block.free.fit(len, align).is_some()
+            })
+        })
+    }
+
+    fn selection_fixture(n: usize, seed: u64) -> Pool<u32> {
+        let mut pool = Pool::new(SPARE_KEPT);
+        for i in 0..n {
+            pool.add(i as u32, (i as u64 + seed) % 7);
+        }
+        for (i, slot) in pool.blocks.iter_mut().enumerate() {
+            let x = i as u64 + seed;
+            if x.is_multiple_of(11) {
+                *slot = None;
+                pool.free_bytes -= BLOCK;
+                continue;
+            }
+            let block = slot.as_mut().unwrap();
+            // Four free/occupied pairs, with ties and alignment padding.
+            let size = BLOCK / 4;
+            let mut ranges = BTreeMap::new();
+            let mut free = 0;
+            for part in 0..4u64 {
+                let len = ((x + part * 3) % 16) * (size / 16);
+                let start = part * size + (size - len);
+                if len != 0 {
+                    ranges.insert(start, len);
+                    free += len;
+                }
+            }
+            block.free = Ranges(ranges);
+            block.held = BLOCK - free;
+            block.used_to = BLOCK;
+            pool.free_bytes -= block.held;
+        }
+        pool
+    }
+
+    #[test]
+    fn linear_ripe_selection_matches_stable_sort() {
+        for n in [0, 1, 8, 32, 128] {
+            for seed in 0..13 {
+                let pool = selection_fixture(n, seed);
+                for len in [512, 64 << 10, 2 << 20, 9 << 20, 32 << 20] {
+                    for align in [512, 64 << 10, 4 << 20] {
+                        for ripe in [Ripe::ALL, Ripe { started: 8, finished: 2, ahead: 2 }] {
+                            assert_eq!(
+                                pool.fullest_ripe_block(len, align, ripe),
+                                sorted_ripe_block(&pool, len, align, ripe),
+                                "n={n} seed={seed} len={len} align={align}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic pool selection benchmark"]
+    fn bench_pool_ripe_selection() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for n in [8, 32, 128] {
+            let pool = selection_fixture(n, 3);
+            let mut sorted = Vec::new();
+            let mut linear = Vec::new();
+            let run = |old: bool| {
+                let began = Instant::now();
+                for i in 0..20_000u64 {
+                    let len = black_box([512, 64 << 10, 2 << 20, 9 << 20, 32 << 20][i as usize % 5]);
+                    let align = black_box(64 << 10);
+                    let ripe = black_box(Ripe { started: 8, finished: i % 7, ahead: 2 });
+                    let p = black_box(&pool);
+                    let _ = black_box(if old {
+                        sorted_ripe_block(p, len, align, ripe)
+                    } else {
+                        p.fullest_ripe_block(len, align, ripe)
+                    });
+                }
+                began.elapsed().as_secs_f64() * 1e9 / 20_000.0
+            };
+            black_box(run(true));
+            black_box(run(false));
+            for i in 0..7 {
+                if i % 2 == 0 {
+                    sorted.push(run(true));
+                    linear.push(run(false));
+                } else {
+                    linear.push(run(false));
+                    sorted.push(run(true));
+                }
+            }
+            sorted.sort_by(f64::total_cmp);
+            linear.sort_by(f64::total_cmp);
+            eprintln!("pool selection {n} slots: sorted {:.2} ns, linear {:.2} ns, speedup {:.2}x; samples {sorted:?} / {linear:?}",
+                sorted[3], linear[3], sorted[3] / linear[3]);
+        }
+    }
+
     /// A piece is cut from the fullest block with room, so that a sparse
     /// block empties as its pieces go and is let go.
     #[test]
@@ -2059,6 +2343,240 @@ mod tests {
             "staging of 64 KiB while another thread makes staging blocks: {}",
             spread(ms)
         );
+    }
+
+    /// Diagnostic counterpart to the staging contention benchmark. Timings
+    /// are wall time on the requesting thread, not GPU timestamps.
+    #[test]
+    #[ignore = "diagnostic timing on the host GPU"]
+    fn profile_staging_latency() {
+        let host = crate::host::host().expect("a host GPU for staging profiling");
+        assert!(staging_on(), "staging pool must be enabled");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // A bounded, paced workload for the refill experiment; the original
+        // burst remains the default. All measured pieces stay live.
+        let paced = std::env::var_os("VICTORY_PROFILE_STAGING_PACED").is_some_and(|v| v == "1");
+        let calls = if paced { 4000 } else { 1000 };
+        let mut keep = Vec::with_capacity(calls + 1);
+        keep.push(staging(host, 64 << 10).expect("initial staging piece"));
+        let mut samples = Vec::with_capacity(calls);
+        let mut failed = 0;
+        // Experimental reserve only: keep the production staging path unchanged.
+        let reserve: usize = std::env::var("VICTORY_PROFILE_STAGING_PREWARM")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .expect("prewarm block count");
+        assert!(reserve <= 2, "diagnostic reserve capped at 128 MiB");
+        let mut prewarmed = 0;
+        let mut prewarm_ms = 0.0;
+        let mut initial = (0, 0, 0);
+        let mut producer_attempts = 0;
+        let mut producer_successes = 0;
+        let mut wall_ms = 0.0;
+        let mut sampled_peak_blocks = 0;
+        let mut end_blocks = 0;
+        let mut end_free = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut held = std::collections::VecDeque::new();
+                while !stop.load(Ordering::Relaxed) {
+                    // Cap and pace the competing workload in the longer test.
+                    if !paced || producer_attempts < 160 {
+                        let staged = staging(host, 8 << 20);
+                        producer_successes += usize::from(staged.is_some());
+                        held.extend(staged);
+                        producer_attempts += 1;
+                        if held.len() > 64 {
+                            held.pop_front();
+                        }
+                    }
+                    if paced {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let began = std::time::Instant::now();
+            for _ in 0..reserve {
+                // Same resource creation as staging(); no piece is issued yet.
+                // Do not hold the pool lock during the driver allocation.
+                let Some((buffer, data)) = host.upload_buffer(BLOCK) else { break };
+                crate::host::name(&buffer, || "staging of textures (a block)".into());
+                lock(&STAGING).add(Upload(buffer, data), Ripe::ALL.started);
+                prewarmed += 1;
+            }
+            prewarm_ms = began.elapsed().as_secs_f64() * 1e3;
+            {
+                let pool = lock(&STAGING);
+                let c = pool.census();
+                initial = (c.blocks, c.free, c.largest);
+                sampled_peak_blocks = c.blocks;
+            }
+            let measured_began = std::time::Instant::now();
+            for i in 0..calls {
+                if paced && i > 0 && i % 64 == 0 {
+                    // Sample outside the individual call timer. This is not
+                    // an exact high-water mark: blocks can come and go between samples.
+                    let blocks = lock(&STAGING).blocks.iter().flatten().count() as u64;
+                    sampled_peak_blocks = sampled_peak_blocks.max(blocks);
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+                staging_profile::begin();
+                let began = std::time::Instant::now();
+                let staged = staging(host, 64 << 10);
+                let total = began.elapsed().as_nanos() as u64;
+                let sample = staging_profile::end();
+                failed += usize::from(staged.is_none());
+                samples.push((i, total, sample));
+                keep.extend(staged);
+            }
+            wall_ms = measured_began.elapsed().as_secs_f64() * 1e3;
+            stop.store(true, Ordering::Relaxed);
+            {
+                let pool = lock(&STAGING);
+                end_blocks = pool.blocks.iter().flatten().count() as u64;
+                end_free = pool.free_bytes;
+                sampled_peak_blocks = sampled_peak_blocks.max(end_blocks);
+            }
+        });
+        let slow = samples.iter().filter(|(_, total, _)| *total >= 1_000_000).count();
+        let required_calls = samples.iter().filter(|(_, _, sample)| sample.calls[2] > 0).count();
+        let required_ns: u64 = samples.iter().map(|(_, _, sample)| sample.ns[2]).sum();
+        let total_ns: u64 = samples.iter().map(|(_, total, _)| total).sum();
+        eprintln!(
+            "prewarm: requested={reserve}, made={prewarmed}, setup_ms={prewarm_ms:.6}, initial_blocks={}, initial_free_bytes={}, initial_largest_bytes={}, required_calls={required_calls}, required_ms={:.6}, measured_ms={:.6}",
+            initial.0, initial.1, initial.2, required_ns as f64 / 1e6, total_ns as f64 / 1e6
+        );
+        eprintln!(
+            "paced: {paced}, producer_attempts={producer_attempts}, producer_successes={producer_successes}, wall_ms={wall_ms:.6}"
+        );
+        eprintln!(
+            "pool samples: sampled_peak_blocks={sampled_peak_blocks}, end_blocks={end_blocks}, end_free_bytes={end_free}"
+        );
+        eprintln!(
+            "runtime refill: enabled={}, attempts={}, made={} (sampled, a driver call may still be in flight)",
+            staging_refill_on(),
+            STAGING_REFILL_ATTEMPTS.load(Ordering::Relaxed),
+            STAGING_REFILL_MADE.load(Ordering::Relaxed),
+        );
+        samples.sort_by_key(|&(_, total, _)| std::cmp::Reverse(total));
+        eprintln!("staging profile: {} calls, {failed} failures, {slow} >= 1 ms", samples.len());
+        eprintln!("call,total_ms,lock_ms,cut_ms,required_growth_ms,ahead_growth_ms,zero_ms,other_ms,lock_n,cut_n,required_n,ahead_n,zero_n");
+        for (i, total, sample) in samples.iter().take(10) {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let other = total.saturating_sub(sample.ns.iter().sum::<u64>());
+            eprintln!(
+                "{i},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{},{},{},{},{}",
+                ms(*total), ms(sample.ns[0]), ms(sample.ns[1]), ms(sample.ns[2]),
+                ms(sample.ns[3]), ms(sample.ns[4]), ms(other),
+                sample.calls[0], sample.calls[1], sample.calls[2], sample.calls[3], sample.calls[4]
+            );
+        }
+        assert_eq!(prewarmed, reserve, "all diagnostic prewarm allocations must succeed");
+        assert_eq!(failed, 0, "all measured staging requests must succeed");
+    }
+
+    /// Exercise the real refill worker under the same synthetic physical-RAM
+    /// pressure used by the host memory benchmarks, then allow it to recover.
+    #[test]
+    #[ignore = "process-global memory pressure and GPU; run alone with VICTORY_STAGING_REFILL=1"]
+    fn staging_runtime_refill_pressure_and_recovery() {
+        use std::time::{Duration, Instant};
+        assert!(staging_refill_on(), "enable VICTORY_STAGING_REFILL=1");
+        assert!(staging_on());
+        struct RestorePressure(u64);
+        impl Drop for RestorePressure {
+            fn drop(&mut self) {
+                crate::host::FREE_RAM_SAID.store(self.0, Ordering::Relaxed);
+                crate::residency::refresh();
+            }
+        }
+        let previous = crate::host::FREE_RAM_SAID.swap((1u64 << 30) + 1, Ordering::Relaxed);
+        let _restore = RestorePressure(previous);
+        crate::residency::refresh();
+        let host = crate::host::host().expect("host GPU required");
+        crate::residency::refresh();
+        room(None);
+        assert!(crate::residency::pressured());
+        assert!(!staging_refill_allowed());
+        assert_eq!(STAGING_REFILL_ATTEMPTS.load(Ordering::Relaxed), 0);
+
+        const BYTES: u64 = 8 << 20;
+        let mut pieces: Vec<_> = (0..24)
+            .map(|_| staging(host, BYTES).expect("required staging must remain available"))
+            .collect();
+        let live = pieces.pop().unwrap();
+        // SAFETY: this piece remains owned by the test through the trim.
+        unsafe {
+            *live.3 = 0x35;
+            *live.3.add(BYTES as usize - 1) = 0xA7;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(STAGING_REFILL_ATTEMPTS.load(Ordering::Relaxed), 0,
+            "speculative refill attempted during synthetic pressure");
+        drop(pieces);
+        std::thread::sleep(Duration::from_millis(REST + 100));
+        room(None);
+        let pressed = {
+            let mut p = lock(&STAGING);
+            p.reclaim(now(), STAGING_SPARES.load(Ordering::Relaxed), true);
+            p.census()
+        };
+        assert_eq!(pressed.resting, 0);
+        assert!(pressed.empty <= STAGING_SPARES.load(Ordering::Relaxed) as u64);
+        assert!(pressed.empty <= 1, "idle blocks retained under pressure");
+        // SAFETY: live was never released, and the trim must preserve it.
+        unsafe {
+            assert_eq!(*live.3, 0x35);
+            assert_eq!(*live.3.add(BYTES as usize - 1), 0xA7);
+        }
+        eprintln!("pressure: attempts=0, blocks={}, empty={}, resting_bytes={}, live bytes intact",
+            pressed.blocks, pressed.empty, pressed.resting);
+
+        crate::host::FREE_RAM_SAID.store(previous, Ordering::Relaxed);
+        crate::residency::refresh();
+        room(None);
+        assert!(staging_refill_allowed(),
+            "recovery needs actual host RAM and commit headroom; close other applications");
+        let mut recovered = Vec::new();
+        let began = Instant::now();
+        // Exercise ordinary staging requests; retain a bounded number of pieces.
+        for _ in 0..24 {
+            let piece = staging(host, BYTES).expect("staging after pressure");
+            // SAFETY: newly issued piece, ours alone.
+            unsafe {
+                assert_eq!(*piece.3, 0, "reused staging was not zeroed");
+                assert_eq!(*piece.3.add(BYTES as usize - 1), 0);
+            }
+            recovered.push(piece);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        // If the last required allocation supplied more than the low-water
+        // mark, consume its spare range before asking the worker to refill.
+        for _ in 0..8 {
+            if STAGING_REFILL_MADE.load(Ordering::Relaxed) > 0
+                || lock(&STAGING).free_bytes < BLOCK / 2
+            {
+                break;
+            }
+            recovered.push(staging(host, BYTES).expect("staging low-water mark"));
+        }
+        while STAGING_REFILL_MADE.load(Ordering::Relaxed) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(5),
+                "refill did not recover (check host headroom and driver latency)");
+            request_staging_refill(host);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: live still belongs to the test, even after new growth.
+        unsafe {
+            assert_eq!(*live.3, 0x35);
+            assert_eq!(*live.3.add(BYTES as usize - 1), 0xA7);
+        }
+        eprintln!("recovery: attempts={}, made={}, live bytes intact",
+            STAGING_REFILL_ATTEMPTS.load(Ordering::Relaxed),
+            STAGING_REFILL_MADE.load(Ordering::Relaxed));
+        drop(recovered);
+        drop(live);
     }
 
     /// Threads that place textures at once, some of them making new blocks

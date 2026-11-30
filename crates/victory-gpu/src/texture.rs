@@ -2903,6 +2903,59 @@ fn a_committed_middle_page_is_not_wholly_unmapped() {
     assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
 }
 
+// Opt in until the host fallback has been measured in actual title workloads.
+fn mapped_block_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BLOCK_BATCH").is_some_and(|v| v == "1"))
+}
+
+/// Sample one page per console block, retaining the one-byte fallback.
+/// Like the single-query path, this is a best-effort estimate, not a
+/// guarantee that the sampled memory is still mapped when it is read.
+fn mapped_blocks_batched(start: usize, end: usize) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const BLOCK: usize = 64 << 10;
+    const PAGE: usize = 4096;
+    if start >= end {
+        return 0;
+    }
+    // SAFETY: plain data, as in readable.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let mut block = start & !(BLOCK - 1);
+    let mut there = 0u64;
+    while block < end {
+        let first = block;
+        let mut n = 0;
+        while n < info.len() && block < end {
+            let lo = block.max(start);
+            info[n].VirtualAddress = (lo & !(PAGE - 1)) as *mut _;
+            block = block.saturating_add(BLOCK);
+            n += 1;
+        }
+        // SAFETY: n initialized entries, queried for this process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr().cast(),
+                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        for (i, entry) in info[..n].iter().enumerate() {
+            let block = first + i * BLOCK;
+            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+            // SAFETY: plain data filled by the query; keep the same
+            // one-byte fallback for nonresident pages or a failed query.
+            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            let mut byte = [0u8];
+            if valid || crate::host::read_into((lo & !(PAGE - 1)) as *const u8, &mut byte) {
+                there += (hi - lo) as u64;
+            }
+        }
+    }
+    there
+}
+
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
@@ -2943,6 +2996,9 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // for each of its missing pages, every frame it stayed due: 1,663
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
+        if mapped_block_batch_on() {
+            return mapped_blocks_batched(start, end);
+        }
         const BLOCK: usize = 64 << 10;
         let mut there = 0u64;
         let mut block = start & !(BLOCK - 1);
@@ -3441,6 +3497,124 @@ mod allocation_costs {
                 std::hint::black_box(super::fingerprint(at as u64, len as u64));
             }
             println!("{mb} MB: a fingerprint, {:.1} us", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
+        }
+    }
+
+    // Reference for the existing per-block query.
+    fn mapped_blocks_single(start: usize, end: usize) -> u64 {
+        const BLOCK: usize = 64 << 10;
+        let mut there = 0u64;
+        let mut block = start & !(BLOCK - 1);
+        while block < end {
+            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+            if super::readable(lo, 1, true).0 == 1 {
+                there += (hi - lo) as u64;
+            }
+            block = block.saturating_add(BLOCK);
+        }
+        there
+    }
+
+    // The reservation is private to this test. Touch all committed pages
+    // so unaligned starts also have a known, resident sample page.
+    fn with_sampled_blocks(blocks: usize, present: impl Fn(usize) -> bool, check: impl FnOnce(usize)) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: reserve and commit memory belonging exclusively to this test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!base.is_null());
+            for i in 0..blocks {
+                if present(i) {
+                    let at = base.cast::<u8>().add(i * BLOCK);
+                    assert_eq!(VirtualAlloc(at.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                    std::ptr::write_bytes(at, 1, BLOCK);
+                }
+            }
+            check(base as usize);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn sampled_block_batch_matches_single_queries() {
+        const BLOCK: usize = 64 << 10;
+        const BLOCKS: usize = 350;
+        for pattern in 0..4 {
+            let present = |i: usize| match pattern {
+                0 => true,
+                1 => i < 16,
+                2 => i % 3 == 0,
+                _ => false,
+            };
+            with_sampled_blocks(BLOCKS, present, |base| {
+                for (offset, len) in [
+                    (0, BLOCKS * BLOCK),
+                    (8192 + 17, BLOCKS * BLOCK - 8192 - 34),
+                    (BLOCK - 3, 9),
+                    (255 * BLOCK + 7, 3 * BLOCK - 19),
+                    (0, 1),
+                ] {
+                    let (start, end) = (base + offset, base + offset + len);
+                    let expected: u64 = (0..BLOCKS)
+                        .filter(|&i| present(i))
+                        .map(|i| {
+                            let lo = (base + i * BLOCK).max(start);
+                            let hi = (base + (i + 1) * BLOCK).min(end);
+                            hi.saturating_sub(lo) as u64
+                        })
+                        .sum();
+                    assert_eq!(mapped_blocks_single(start, end), expected);
+                    assert_eq!(super::mapped_blocks_batched(start, end), expected);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn mapped_block_batch_runtime_path() {
+        const BLOCK: usize = 64 << 10;
+        const BLOCKS: usize = 350;
+        if let Some(mode) = std::env::var_os("VICTORY_MAPPED_BLOCK_BATCH") {
+            assert_eq!(super::mapped_block_batch_on(), mode == "1");
+        }
+        println!("mapped block batch enabled={}", super::mapped_block_batch_on());
+        with_sampled_blocks(BLOCKS, |i| i < 16, |base| {
+            assert_eq!(super::mapped_bytes(base as *const u8, BLOCKS * BLOCK), (16 * BLOCK) as u64);
+            assert_eq!(super::mapped_bytes((base + 17) as *const u8, BLOCKS * BLOCK - 34), (16 * BLOCK - 17) as u64);
+            assert_eq!(super::mapped_bytes((base + 32 * BLOCK) as *const u8, BLOCK), 0);
+            assert_eq!(super::mapped_bytes(base as *const u8, 0), 0);
+        });
+        with_sampled_blocks(BLOCKS, |_| true, |base| {
+            assert_eq!(super::mapped_bytes(base as *const u8, BLOCKS * BLOCK), (BLOCKS * BLOCK) as u64);
+            assert_eq!(super::mapped_bytes((base + BLOCK - 3) as *const u8, 9), 9);
+        });
+    }
+
+    #[test]
+    #[ignore = "hardware and OS timing benchmark"]
+    fn bench_sampled_block_batch_ab() {
+        const BLOCK: usize = 64 << 10;
+        for (blocks, present_count) in [(6usize, 6usize), (350, 350), (350, 16)] {
+            with_sampled_blocks(blocks, |i| i < present_count, |base| {
+                let end = base + blocks * BLOCK;
+                let expected = (present_count * BLOCK) as u64;
+                for round in 0..7 {
+                    let mut times = [0.0f64; 2];
+                    for mode in [round % 2, 1 - round % 2] {
+                        let read = if mode == 0 { mapped_blocks_single } else { super::mapped_blocks_batched };
+                        assert_eq!(read(base, end), expected);
+                        let began = std::time::Instant::now();
+                        for _ in 0..200 {
+                            assert_eq!(std::hint::black_box(read(base, end)), expected);
+                        }
+                        times[mode] = began.elapsed().as_secs_f64() * 1e6 / 200.0;
+                    }
+                    println!("sampled blocks: blocks={blocks}, present={present_count}, round={round}, single_us={:.3}, batched_us={:.3}", times[0], times[1]);
+                }
+            });
         }
     }
 
