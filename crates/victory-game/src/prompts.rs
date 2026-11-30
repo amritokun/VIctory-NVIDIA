@@ -5,8 +5,9 @@
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`hook`] hands the redrawn movie to
 //! the title. The movie is recognised by its structure, and nothing of it is
-//! kept here. Prompts do not follow rebinding or a device change, and the
-//! title's animated prompts keep their own pictures.
+//! kept here. In native mouse mode the keys come from [`set_key_map`], read
+//! once at the start; prompts do not follow a rebinding during a run or a
+//! device change, and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 
@@ -147,6 +148,18 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        0x01 => "LMB",
+        0x02 => "RMB",
+        0x04 => "MMB",
+        0x20 => "Space",
+        0x10 | 0xA0 | 0xA1 => "Shift",
+        0x11 | 0xA2 | 0xA3 => "Ctrl",
+        0x12 | 0xA4 | 0xA5 => "Alt",
+        b'0'..=b'9' => {
+            const DIGITS: &str = "0123456789";
+            let at = usize::from(virtual_key - b'0');
+            DIGITS.get(at..=at)?
+        }
         b'A'..=b'Z' => {
             let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
@@ -155,8 +168,25 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
     })
 }
 
+/// The keys drawn instead of the fixed ones (native mouse mode, run.rs): a control without
+/// an entry has no key, so its icon keeps the picture. Unset: the fixed map.
+static KEY_MAP: std::sync::OnceLock<Vec<(PadControl, u8)>> = std::sync::OnceLock::new();
+
+/// Draw the keys of `map` instead of the fixed ones. Set once, before the first movie is
+/// drawn; a second call does nothing.
+pub fn set_key_map(map: Vec<(PadControl, u8)>) {
+    let _ = KEY_MAP.set(map);
+}
+
+fn key_of(control: PadControl) -> Option<u8> {
+    match KEY_MAP.get() {
+        Some(map) => map.iter().find(|&&(c, _)| c == control).map(|&(_, vk)| vk),
+        None => Some(fallback_key(control)),
+    }
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    controls.iter().map(|&control| key_label(fallback_key(control))).collect()
+    controls.iter().map(|&control| key_label(key_of(control)?)).collect()
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -570,6 +600,20 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    #[test]
+    fn digits_modifiers_and_mouse_buttons_have_labels() {
+        assert_eq!(key_label(b'1'), Some("1"));
+        assert_eq!(key_label(b'2'), Some("2"));
+        assert_eq!(key_label(0xA0), Some("Shift"));
+        assert_eq!(key_label(0x10), Some("Shift"));
+        assert_eq!(key_label(0xA3), Some("Ctrl"));
+        assert_eq!(key_label(0x20), Some("Space"));
+        assert_eq!(key_label(1), Some("LMB"));
+        assert_eq!(key_label(2), Some("RMB"));
+        assert_eq!(key_label(4), Some("MMB"));
+        assert_eq!(key_label(0xFE), None);
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {

@@ -150,6 +150,17 @@ impl NativeButtons {
     }
 }
 
+/// The `Native.<Button>` keys of the bindings file at `path`, in file order, for the prompts
+/// (`super::native_prompt_key_map`); none when the file does not read, as the input then
+/// keeps the fixed layout too.
+pub(super) fn native_keys_in(path: &std::ffi::OsStr) -> Vec<(u8, u32)> {
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| parse(&file))
+        .map(|b| b.native.keys)
+        .unwrap_or_default()
+}
+
 pub(super) fn native_buttons(keys: &[KeyState], driving: bool) -> Option<u32> {
     let bindings = config()?;
     (bindings.native.remapped != 0).then(|| bindings.native.sample(keys, driving))
@@ -447,6 +458,18 @@ pub(super) fn sample() -> Option<PadState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_lines_reach_the_prompts_in_file_order() {
+        use victory_core::pad::PadControl as C;
+        let config = parse("Y = F\nNative.Y = F\nNative.A = 1, Space\n").unwrap();
+        assert_eq!(config.native.keys, [(b'F', Y), (b'1', A), (0x20, A)]);
+        let map = super::super::native_prompt_keys(&config.native.keys);
+        let of = |control| map.iter().find(|&&(c, _)| c == control).map(|&(_, vk)| vk);
+        assert_eq!(of(C::Y), Some(b'F'));
+        assert_eq!(of(C::A), Some(b'1'));
+        assert_eq!(of(C::X), Some(b'X'));
+    }
 
     #[test]
     fn native_vehicle_binding_replaces_y_and_takes_f_from_the_horn() {

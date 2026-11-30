@@ -191,6 +191,75 @@ fn pad_key(key: &KeyState) -> u8 {
     }
 }
 
+/// Whether a bindings file's key `binding` is the key `vk`: the generic Shift, Ctrl and Alt
+/// of the file stand for either side, as `mnk::NativeButtons` reads them.
+fn binds(binding: u8, vk: u8) -> bool {
+    binding == vk
+        || matches!(
+            (binding, vk),
+            (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5)
+        )
+}
+
+/// The key the prompts draw for each control in native mouse mode (run.rs,
+/// `VICTORY_PROMPTS_FROM_BINDINGS`): the native layout (README) with the F1 `Native.<Button>`
+/// keys over it, as `mnk::NativeButtons` applies them. `native` is those keys in file order.
+/// A remapped button draws its first assigned key; any other button its first native key
+/// that no `Native.` line took for another action. The mouse buttons are drawn as the
+/// native mouse path has them on foot (RMB = LT, LMB = RT, MMB = R3). The right stick's
+/// directions get no key: the mouse looks around, so their icons keep the pad picture.
+fn native_prompt_keys(native: &[(u8, u32)]) -> Vec<(PadControl, u8)> {
+    use PadControl as C;
+    const LMB: u8 = 0x01;
+    const RMB: u8 = 0x02;
+    const MMB: u8 = 0x04;
+    let taken = |vk: u8| native.iter().any(|&(binding, _)| binds(binding, vk));
+    let remapped = native.iter().fold(0, |all, &(_, bit)| all | bit);
+    PadControl::ALL
+        .iter()
+        .filter_map(|&control| {
+            let key = match control {
+                C::LeftTrigger => Some(RMB),
+                C::RightTrigger => Some(LMB),
+                C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight => {
+                    None
+                }
+                C::LeftStickUp | C::LeftStickDown | C::LeftStickLeft | C::LeftStickRight => {
+                    Some(fallback_key(control))
+                }
+                _ => {
+                    let &(_, bit) =
+                        FALLBACK_BUTTONS.iter().find(|&&(vk, _)| vk == fallback_key(control))?;
+                    if remapped & bit != 0 {
+                        native.iter().find(|&&(_, b)| b == bit).map(|&(vk, _)| vk)
+                    } else {
+                        // The native layout's first key (README order), then the others.
+                        let first: &[u8] = match control {
+                            C::A => &[0x20],
+                            C::B => b"R",
+                            C::RightStick => &[MMB],
+                            _ => &[],
+                        };
+                        first
+                            .iter()
+                            .copied()
+                            .chain(FALLBACK_BUTTONS.iter().filter(|&&(_, b)| b == bit).map(|&(vk, _)| vk))
+                            .find(|&vk| vk == MMB || !taken(vk))
+                    }
+                }
+            };
+            key.map(|vk| (control, vk))
+        })
+        .collect()
+}
+
+/// [`native_prompt_keys`] for the bindings file at `path` (`VICTORY_MNK_BINDINGS`): no file,
+/// or one that does not read, gives the native layout alone, as the input then uses it.
+#[cfg(windows)]
+pub fn native_prompt_key_map(path: Option<&std::ffi::OsStr>) -> Vec<(PadControl, u8)> {
+    native_prompt_keys(&path.map(mnk::native_keys_in).unwrap_or_default())
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1921,6 +1990,25 @@ fn should_capture_mouse(enabled: bool, user_wants: bool, focused: bool, in_menu:
     enabled && user_wants && focused && !in_menu
 }
 
+/// In the driver seat, right mouse held across the radial wheel opening keeps the left
+/// shoulder pressed, so the wheel stays open until the button is let go (it opened and
+/// closed in a loop: the left shoulder dropped once the wheel was active). On by default;
+/// `VICTORY_WHEEL_HOLD=0` turns it off. Read once.
+static WHEEL_HOLD: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("VICTORY_WHEEL_HOLD").is_none_or(|v| v != "0"));
+static WHEEL_HOLD_LATCH: AtomicBool = AtomicBool::new(false);
+
+/// One step of [`WHEEL_HOLD`]: whether the left shoulder is still to be held. `latch` is set
+/// once the wheel is open with right mouse down and cleared when the button comes up.
+fn wheel_hold_step(latch: &mut bool, rmb: bool, wheel_active: bool) -> bool {
+    if !rmb {
+        *latch = false;
+    } else if wheel_active {
+        *latch = true;
+    }
+    *latch
+}
+
 pub use victory_core::pad::native_mouse_enabled;
 
 pub fn mouse_captured() -> bool {
@@ -2747,7 +2835,17 @@ mod host {
                 let lmb = lmb_down && !super::SWALLOW_LMB.load(Ordering::Relaxed);
                 let rmb = GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0;
                 let mmb = GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0;
-                super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb)
+                let (mut buttons, lt, rt) = super::overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                if *super::WHEEL_HOLD && seat == VehicleSeat::Driver {
+                    let mut latch = super::WHEEL_HOLD_LATCH.load(Ordering::Relaxed);
+                    if super::wheel_hold_step(&mut latch, rmb, wheel_active) {
+                        buttons |= super::LEFT_SHOULDER;
+                    }
+                    super::WHEEL_HOLD_LATCH.store(latch, Ordering::Relaxed);
+                } else {
+                    super::WHEEL_HOLD_LATCH.store(false, Ordering::Relaxed);
+                }
+                (buttons, lt, rt)
             };
             let wheel = {
                 let mut ws = super::lock(&super::WHEEL_STATE);
@@ -4143,6 +4241,33 @@ mod tests {
     }
 
     #[test]
+    fn native_prompts_draw_the_native_layout_with_the_native_lines_over_it() {
+        use PadControl as C;
+        let of = |map: &[(PadControl, u8)], control| {
+            map.iter().find(|&&(c, _)| c == control).map(|&(_, vk)| vk)
+        };
+        let stock = native_prompt_keys(&[]);
+        assert_eq!(of(&stock, C::A), Some(0x20));
+        assert_eq!(of(&stock, C::B), Some(b'R'));
+        assert_eq!(of(&stock, C::Y), Some(b'Y'));
+        assert_eq!(of(&stock, C::LeftStick), Some(b'F'));
+        assert_eq!(of(&stock, C::RightStick), Some(0x04));
+        assert_eq!(of(&stock, C::LeftTrigger), Some(0x02));
+        assert_eq!(of(&stock, C::RightTrigger), Some(0x01));
+        assert_eq!(of(&stock, C::LeftStickUp), Some(b'W'));
+        assert_eq!(of(&stock, C::RightStickUp), None);
+        // Native.Y = F, Native.A = 1, 2: Y draws F, A its first key, and L3, whose F now
+        // presses Y only, draws Shift. With F and Shift both taken L3 keeps its picture.
+        let remapped = native_prompt_keys(&[(b'F', Y), (b'1', A), (b'2', A)]);
+        assert_eq!(of(&remapped, C::Y), Some(b'F'));
+        assert_eq!(of(&remapped, C::A), Some(b'1'));
+        assert_eq!(of(&remapped, C::LeftStick), Some(0xA0));
+        let shift_taken = native_prompt_keys(&[(b'F', Y), (0x10, X)]);
+        assert_eq!(of(&shift_taken, C::X), Some(0x10));
+        assert_eq!(of(&shift_taken, C::LeftStick), None);
+    }
+
+    #[test]
     fn driver_vs_passenger_seat_remaps_throttle_pitch_and_mouse_buttons() {
         let keys = vec![key(b'W'), key(b'F'), key(0x20), key(0xA0), key(0xA2)];
         // On foot / passenger: W drives left_y, LShift/LCtrl press L3/R3.
@@ -4180,6 +4305,12 @@ mod tests {
             overlay_mouse_mapping(VehicleSeat::Driver, true, true, true, false),
             (0, 0.0, 0.0)
         );
+        // VICTORY_WHEEL_HOLD: right mouse held while the wheel goes closed -> open -> stays held
+        let mut latch = false;
+        let seq = [(true, false), (true, true), (true, true), (true, false), (false, false), (false, true)];
+        let out: Vec<bool> = seq.iter().map(|&(rmb, active)| wheel_hold_step(&mut latch, rmb, active)).collect();
+        assert_eq!(out, [false, true, true, true, false, false]);
+
         // Passenger / None / AircraftPilot keep RMB -> LT, LMB -> RT.
         assert_eq!(
             overlay_mouse_mapping(VehicleSeat::Passenger, false, true, true, false),
