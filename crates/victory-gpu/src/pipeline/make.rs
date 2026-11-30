@@ -455,6 +455,7 @@ impl Pending {
             tracing::warn!(
                 shaders = ?self.shaders,
                 so_far = n,
+                pipeline_key = %self.key,
                 "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
@@ -991,6 +992,19 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// A snapshot for the slow-wait log, not a scheduling decision. Claimed
+/// means a worker took the entry, not that it reached the driver compiler.
+fn wait_outcome(settled: Option<bool>, retrying: bool, queue_state: u8) -> &'static str {
+    match (settled, retrying, queue_state) {
+        (Some(true), _, _) => "ready",
+        (Some(false), _, _) => "unavailable",
+        (None, true, _) => "retry_cooldown",
+        (None, false, MAKING) => "claimed",
+        (None, false, EARLY | REQUESTED) => "queued",
+        _ => "unclaimed",
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
@@ -1063,9 +1077,14 @@ fn wait(p: &Pending, frame: u64) {
         );
     }
     if screen && waited > Duration::from_millis(500) {
+        // Keep the legacy meaning of `made`: the result was recorded,
+        // including a refusal. The key is shared with the dropped-draw log.
+        let settled = p.made.get().map(Option::is_some);
         tracing::info!(
             ms = waited.as_millis() as u64,
-            made = p.made.get().is_some(),
+            made = settled.is_some(),
+            outcome = wait_outcome(settled, p.retry_waits(), p.queue_state.load(Ordering::Relaxed)),
+            pipeline_key = %p.key,
             frame,
             formats = ?target_formats(p),
             character = p.character,
@@ -1112,6 +1131,7 @@ fn screen_drawn(p: &Pending) {
         tracing::info!(
             dropped_at = first,
             frame = crate::frame::current(),
+            pipeline_key = %p.key,
             formats = ?target_formats(p),
             shaders = ?p.shaders,
             "a pass over the screen dropped after its wait is drawn"
@@ -1765,6 +1785,22 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_wait_outcome_separates_settled_results_from_pending_work() {
+        let cases = [
+            (Some(true), true, MAKING, "ready"),
+            (Some(false), true, MAKING, "unavailable"),
+            (None, true, MAKING, "retry_cooldown"),
+            (None, false, MAKING, "claimed"),
+            (None, false, EARLY, "queued"),
+            (None, false, REQUESTED, "queued"),
+            (None, false, NOT_QUEUED, "unclaimed"),
+        ];
+        for (settled, retrying, queue_state, expected) in cases {
+            assert_eq!(wait_outcome(settled, retrying, queue_state), expected);
+        }
+    }
 
     /// The slow limit is lifted once a warm library serves the run, unless
     /// forced on (`VICTORY_PIPELINE_SLOW=1`).
