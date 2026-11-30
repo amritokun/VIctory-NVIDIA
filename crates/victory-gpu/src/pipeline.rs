@@ -194,23 +194,10 @@ impl Shader {
                     crate::pairmiss::name(&self.container, &self.hash);
                 }
                 match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        ms,
-                        "shader translated"
-                    ),
+                    Ok(t) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-pipeline-shader-translated", {}, stage = self.stage, hash = %self.hash, user_data = t.host.user_data.len(), samplers = t.host.samplers.len(), ms,),
                     Err(e) => {
                         refused::untranslated(&self.hash);
-                        tracing::warn!(
-                            stage = self.stage,
-                            hash = %self.hash,
-                            error = %e,
-                            ms,
-                            "shader does not translate; its pipelines' draws are dropped"
-                        )
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-shader-does-not-translate-its-pipelines-draws", {}, stage = self.stage, hash = %self.hash, error = %e, ms,)
                     }
                 }
                 done.ok()
@@ -391,7 +378,7 @@ pub(crate) fn builder_rests(why: &'static str) {
     b.rests = crate::frame::current() + 2;
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-        tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-the-ray-tracing-structure-builder-rests-for", {}, why,);
     }
 }
 
@@ -419,19 +406,16 @@ pub(crate) fn builder_runs() -> bool {
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-the-ray-tracing-structure-builder-stays-off",
+            {},
             missing = missing.len(),
             of = b.pipelines.len(),
             which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
         );
         return false;
     }
     b.off = 0;
-    tracing::info!(
-        pipelines = b.pipelines.len(),
-        "the ray-tracing structure builder runs: all of its programs have host pipelines"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-pipeline-the-ray-tracing-structure-builder-runs-all", {}, pipelines = b.pipelines.len(),);
     b.whole = true;
     true
 }
@@ -549,7 +533,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-pipeline-first-bind", {}, pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash,);
     }
     #[cfg(windows)]
     loose_trace::first_bind(this, p.trace_creation, &p.shaders);
@@ -633,10 +617,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Some(hash.to_ascii_lowercase())
             } else {
-                tracing::warn!(
-                    hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-victory-skip-pipelines-expects-16-digit-shader", {}, hash,);
                 None
             }
         })
@@ -718,7 +699,7 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::trace!(?shaders, "pipeline state");
+    victory_i18n::log!(tracing::Level::TRACE, "log-gpu-pipeline-pipeline-state", {}, ?shaders,);
     #[cfg(windows)]
     let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
@@ -1061,12 +1042,12 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
         Some(code_metadata),
     ] = parts
     else {
-        tracing::warn!("DeserializeComputePipelineStateX: a part is missing");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-deserializecomputepipelinestatex-a-part-is-missing", {});
         return E_INVALIDARG;
     };
     let container = fspx_container_parts([packet, metadata, code, code_metadata]);
     if let Err(e) = victory_shader::native::fspx_program(&container[0x2c..]) {
-        tracing::warn!(%e, "DeserializeComputePipelineStateX: the program does not read");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-deserializecomputepipelinestatex-the-program-does-not-read", {}, %e,);
         return E_INVALIDARG;
     }
     hand_out(
@@ -1143,21 +1124,11 @@ pub(crate) extern "system" fn create_stream(
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
-            tracing::warn!(
-                kind,
-                at,
-                "pipeline subobject of unknown size; the rest is ignored"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-pipeline-subobject-of-unknown-size-the-rest", {}, kind, at,);
             break;
         };
         if at.checked_add(size).is_none_or(|end| end > desc.size) {
-            tracing::warn!(
-                kind,
-                at,
-                size,
-                stream = desc.size,
-                "truncated pipeline subobject; the rest is ignored"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-pipeline-truncated-pipeline-subobject-the-rest-is-ignored", {}, kind, at, size, stream = desc.size,);
             break;
         }
         if let Some(stage) = stage {
@@ -1216,10 +1187,7 @@ extern "system" fn information_x(
         unsafe { out.write(std::ptr::null_mut()) };
     }
     if kind < 32 && ASKED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
-        tracing::info!(
-            kind,
-            "GetInformationX: the console shader's information is not known here"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-pipeline-getinformationx-the-console-shader-s-information-is", {}, kind,);
     }
     object::E_NOTIMPL
 }

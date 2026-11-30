@@ -106,11 +106,14 @@ struct Run {
 impl Run {
     fn line(&self) {
         let (median, p90) = summary(&self.frames);
-        tracing::info!(
-            "hot-ab: segment {} ({}) frames {} median {median:.1} ms p90 {p90:.1} ms",
-            self.segment,
-            self.settings,
-            self.frames.len()
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-hot-hot-ab-segment-frames-median-median-1",
+            {
+                "value1" => (self.segment).to_string(),
+                "value2" => (self.settings).to_string(),
+                "value3" => (self.frames.len()).to_string(),
+                "median" => format!("{:.1}", median),
+                "p90" => format!("{:.1}", p90),
+            },
         );
     }
 
@@ -129,7 +132,13 @@ impl Run {
         self.segment += 1;
         self.settings = describe(&table);
         *lock(&TABLE) = table;
-        tracing::info!("hot-ab: segment {} starts: {} (frame {})", self.segment, self.settings, self.frame);
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-hot-hot-ab-segment-starts-frame",
+            {
+                "value1" => (self.segment).to_string(),
+                "value2" => (self.settings).to_string(),
+                "value3" => (self.frame).to_string(),
+            },
+        );
         (self.began, self.logged) = (now, now);
         self.frames.clear();
         true
@@ -142,7 +151,7 @@ fn run() -> &'static Mutex<Option<Run>> {
         let run = std::env::var_os("VICTORY_HOT_AB").filter(|p| !p.is_empty()).map(|path| {
             let now = Instant::now();
             ACTIVE.store(true, Relaxed);
-            tracing::info!("hot-ab: following {}", PathBuf::from(&path).display());
+            victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-hot-hot-ab-following", {"value1" => (PathBuf::from(&path).display()).to_string()});
             Run {
                 path: path.into(),
                 seen: None,

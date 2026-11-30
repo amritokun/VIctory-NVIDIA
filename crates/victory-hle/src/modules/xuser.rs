@@ -118,7 +118,7 @@ static ADD: u8 = 0;
 
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
-    tracing::info!(options, "XUserAddAsync: the offline local user");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xuser-xuseraddasync-the-offline-local-user", {}, options,);
     xasync::XAsyncBegin(
         block,
         std::ptr::null_mut(),
@@ -228,10 +228,7 @@ extern "system" fn token_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xuser-token-and-signature-offline", {}, url = text(url).unwrap_or_default(),);
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
@@ -268,7 +265,7 @@ extern "system" fn token_utf16_async(
     _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!("token and signature (UTF-16): offline");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xuser-token-and-signature-utf-16-offline", {});
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 

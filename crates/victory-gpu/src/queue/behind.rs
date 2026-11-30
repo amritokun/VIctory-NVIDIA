@@ -350,10 +350,7 @@ impl<W: Work> Lane<W> {
         if since.elapsed() < most {
             return None;
         }
-        tracing::warn!(
-            ms = since.elapsed().as_millis() as u64,
-            "a present went past work whose parts are not known yet: the frame is shown without its draws"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-behind-a-present-went-past-work-whose-parts", {}, ms = since.elapsed().as_millis() as u64,);
         Some(present)
     }
 
@@ -717,7 +714,7 @@ impl Work for Job {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
+            ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-behind-a-queue-still-stood-at-a-wait", {}));
         }
         match self {
             // (A folded one is unfolded, never done.)
@@ -779,7 +776,7 @@ impl Work for Job {
         let elapsed_us = began.elapsed().as_micros() as u64;
         STATS[BUSY].fetch_add(elapsed_us, Relaxed);
         if elapsed_us >= 10_000 && crate::host::submission_timing() {
-            tracing::info!(operation, elapsed_us, queued = QUEUED.load(Relaxed), forced, "slow submission worker job");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-behind-slow-submission-worker-job", {}, operation, elapsed_us, queued = QUEUED.load(Relaxed), forced,);
         }
     }
 }
@@ -865,7 +862,7 @@ fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         if !crate::host::late_free_present() || !super::cuts() {
-            tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-behind-victory-async-submit-1-needs-the-relay", {});
             return false;
         }
         let worker = || {
@@ -883,15 +880,11 @@ fn started() -> bool {
         };
         match std::thread::Builder::new().name("victory-submit".into()).spawn(worker) {
             Ok(_) => {
-                tracing::info!(
-                    frames = frames_most(),
-                    runs = runs_most(),
-                    "submissions are prepared and sent by a thread of ours, not by the thread that submits (VICTORY_ASYNC_SUBMIT=1)"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-behind-submissions-are-prepared-and-sent-by-a", {}, frames = frames_most(), runs = runs_most(),);
                 true
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no thread to prepare submissions: the threads that make them do");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-behind-no-thread-to-prepare-submissions-the-threads", {}, error = %e,);
                 false
             }
         }
@@ -1034,25 +1027,7 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
-    tracing::info!(
-        "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
-         when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
-         line (under its lock); threads of the title waited {:.1} ms for room in the \
-         line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
-        s[RUNS] / frames,
-        s[PRESENTS] / frames,
-        s[DEPTH] / s[RUNS].max(1.0),
-        s[DEEPEST],
-        ms(BUSY),
-        ms(UNFOLDING),
-        ms(ROOM),
-        ms(AT_PRESENT),
-        ms(DRAINING),
-        s[DRAINS] / frames,
-        s[FORCED] / frames,
-        s[JOINED] / frames
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-behind-submissions-prepared-by-a-thread-of-ours", {"value1" => format!("{:.1}", s[RUNS] / frames), "value2" => format!("{:.1}", s[PRESENTS] / frames), "value3" => format!("{:.1}", s[DEPTH] / s[RUNS].max(1.0)), "value4" => format!("{:.0}", s[DEEPEST]), "value5" => format!("{:.1}", ms(BUSY)), "value6" => format!("{:.2}", ms(UNFOLDING)), "value7" => format!("{:.1}", ms(ROOM)), "value8" => format!("{:.1}", ms(AT_PRESENT)), "value9" => format!("{:.1}", ms(DRAINING)), "value10" => format!("{:.1}", s[DRAINS] / frames), "value11" => format!("{:.2}", s[FORCED] / frames), "value12" => format!("{:.1}", s[JOINED] / frames)});
 }
 
 #[cfg(test)]

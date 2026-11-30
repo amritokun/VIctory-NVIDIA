@@ -275,13 +275,17 @@ impl Combined {
 
     pub(super) fn check(&self, host: &crate::host::Host) -> Result<String, String> {
         let began = Instant::now();
-        tracing::info!(evaluations=self.evaluations, "combined SR readback beginning (outside measured presents)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-combined-combined-sr-readback-beginning-outside-measured-presents", {}, evaluations=self.evaluations,);
         let pixels = super::io::readback_from(&host.device, host, &self.out, SHADER_READ)?;
         let stats = if self.moving {
             inspect_moving(&pixels, self.camera.output, self.edge * self.camera.output[0] / self.camera.render[0])?
         } else { inspect(&pixels, self.camera.output)? };
-        tracing::info!(evaluations=self.evaluations, packed_bytes=pixels.len(), readback_check_ms=began.elapsed().as_secs_f64()*1000.0,
-            "combined SR readback complete (including CPU reference inspection)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-combined-combined-sr-readback-complete-including-cpu-reference",
+            {},
+            evaluations=self.evaluations,
+            packed_bytes=pixels.len(),
+            readback_check_ms=began.elapsed().as_secs_f64()*1000.0,
+        );
         Ok(format!("Combined SR readback PASS: render={:?} output={:?} evaluations={}; {stats}; blake3={}",
             self.camera.render, self.camera.output, self.evaluations, blake3::hash(&pixels)))
     }

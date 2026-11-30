@@ -1,0 +1,18 @@
+[package]
+name = "victory-steam"
+description = "Launch VIctory from Steam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "play-foxhound"
+path = "../../scripts/play-steam.rs"
+
+[dependencies]
+victory-i18n.workspace = true
+
+[lints]
+workspace = true

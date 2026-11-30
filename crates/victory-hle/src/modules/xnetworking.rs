@@ -93,10 +93,7 @@ extern "system" fn security_info_async(
     url: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "security information: offline"
-    );
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xnetworking-security-information-offline", {}, url = text(url).unwrap_or_default(),);
     xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
 }
 extern "system" fn security_info_utf16_async(
@@ -104,10 +101,7 @@ extern "system" fn security_info_utf16_async(
     url: *const u16,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = wide(url).unwrap_or_default(),
-        "security information (utf16): offline"
-    );
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xnetworking-security-information-utf16-offline", {}, url = wide(url).unwrap_or_default(),);
     xasync::finished(block, (&raw const SECURITY).cast(), UNREACHABLE)
 }
 extern "system" fn security_info_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

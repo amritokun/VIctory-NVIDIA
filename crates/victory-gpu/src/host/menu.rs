@@ -37,15 +37,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{colours, glyph};
-use super::{Host, HostList, transition};
+use victory_i18n::{LANGUAGE_SETTING, tr};
 
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
-const SELECTION_MARKER: [u8; GLYPH.1 as usize] = [
-    0b10000, 0b11000, 0b11110, 0b11111, 0b11110, 0b11000, 0b10000,
-];
-const COLUMNS: u32 = 60;
+use super::overlay::{Buffers, Geometry};
+use super::{Host, HostList};
+
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
 /// blank, what the line picked does (`ABOUT`, else blank), a note and the
 /// repository's link.
@@ -54,9 +50,9 @@ const LINES: u32 = ROWS as u32 + 9;
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 0;
 const ABOUT_PRELOAD: [&str; 3] = [
-    "MAKES EVERY SHADER AHEAD, THEN STARTS THE GAME AGAIN.",
-    "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
-    "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
+    "hud-menu-about-preload-1",
+    "hud-menu-about-preload-2",
+    "hud-menu-about-preload-3",
 ];
 /// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
 /// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
@@ -65,12 +61,12 @@ const CLEAR: usize = 1;
 // test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
 // install); the next start, or a preload, has them (#629).
 const ABOUT_CLEAR: [&str; 3] = [
-    "DELETES THE SHADERS AND PIPELINES MADE SO FAR AND RESTARTS.",
-    "THE FIRST START AFTER IT MAY MISS PARTS OF THE PICTURE:",
-    "START ONCE MORE, OR PRELOAD SHADERS. SAVES ARE KEPT.",
+    "hud-menu-about-clear-1",
+    "hud-menu-about-clear-2",
+    "hud-menu-about-clear-3",
 ];
 /// The note after the first Enter on it: the second one does it.
-const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
+const CONFIRM_CLEAR: &str = "hud-menu-confirm-clear";
 /// The line that sets every setting back to the play defaults.
 const RESET: usize = 2;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
@@ -78,68 +74,56 @@ const RESET: usize = 2;
 const EXPORT: usize = 3;
 const IMPORT: usize = 4;
 const ABOUT_EXPORT: [&str; 3] = [
-    "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
-    "YOUR SAVE STAYS AS IT IS. GAME SETTINGS ARE LEFT OUT.",
+    "hud-menu-about-export-1",
+    "hud-menu-about-export-2",
+    "hud-menu-about-export-3",
 ];
 const ABOUT_IMPORT: [&str; 3] = [
-    "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE, THEN PRESS ENTER HERE AND",
-    "PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.",
+    "hud-menu-about-import-1",
+    "hud-menu-about-import-2",
+    "hud-menu-about-import-3",
 ];
 /// The list IMPORT SAVE opens: the saves in `Saves`, then a line back to the settings.
-const PICK_TITLE: &str = "IMPORT SAVE                       ESC GOES BACK";
-const PICK_HELP: &str = "UP/DOWN PICK  ENTER TWICE IMPORTS IT";
-const PICK_NONE: &str = "  NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER";
-const PICK_BACK: &str = "BACK TO THE SETTINGS";
+const PICK_TITLE: &str = "hud-menu-pick-title";
+const PICK_HELP: &str = "hud-menu-pick-help";
+const PICK_NONE: &str = "hud-menu-pick-none";
+const PICK_BACK: &str = "hud-menu-pick-back";
 const ABOUT_PICK: [&str; 3] = [
-    "THE SAVE ZIPS IN SAVES, IN THE GAME FOLDER, NEWEST FIRST.",
-    "ENTER TWICE: THE GAME RESTARTS WITH THE SAVE PICKED.",
-    "YOUR OLD SAVE IS ZIPPED INTO SAVES FIRST, SO IT IS KEPT.",
+    "hud-menu-about-pick-1",
+    "hud-menu-about-pick-2",
+    "hud-menu-about-pick-3",
 ];
 /// The note after the first Enter on a save in the list: the second one imports it.
-const CONFIRM_IMPORT: &str = "ENTER AGAIN: IMPORT IT AND RESTART THE GAME";
-/// The longest save name shown in the list.
-const IMPORT_NAME: usize = 56;
-
-/// A save's file name as the menu's letters can show it.
-fn shown_name(name: &str) -> String {
-    name.chars()
-        .map(|c| c.to_ascii_uppercase())
-        .map(|c| if c.is_ascii() && glyph(c as u8) != glyph(b'#') { c } else { '-' })
-        .take(IMPORT_NAME)
-        .collect()
-}
-
+const CONFIRM_IMPORT: &str = "hud-menu-confirm-import";
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
 const MFG: &str = "VICTORY_MFG_UNLOCKER";
 /// The setting that forces 3x DLSS frame generation on an RTX 40 card through MFG Unlocker, and
 /// what is said of it while it is picked.
 const FORCE_MFG: &str = "VICTORY_FORCE_MFG_RTX40";
 const ABOUT_FORCE_MFG: [&str; 3] = [
-    "RTX 40: 3X DLSS FRAME GEN THROUGH MFG UNLOCKER (A MOD).",
-    "NO FLIP METERING ON RTX 40: PACING IS LESS EVEN THAN 2X.",
-    "IF THE CARD GIVES FEWER, 2X STAYS. APPLIES AT NEXT START.",
+    "hud-menu-about-force-mfg-1",
+    "hud-menu-about-force-mfg-2",
+    "hud-menu-about-force-mfg-3",
 ];
 const ABOUT_MFG: [&str; 3] = [
-    "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB, RUN WITH DLSS FRAME GEN.",
-    "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
+    "hud-menu-about-mfg-1",
+    "hud-menu-about-mfg-2",
+    "hud-menu-about-mfg-3",
 ];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
 const ABOUT_NO_DLSS: [&str; 3] = [
-    "NVIDIA DLSS FILES MISSING (ABOUT 70 MB FROM NVIDIA).",
-    "IN VICTORY PLAY, SAVE AND RESTART NOW TO DOWNLOAD.",
-    "FOR THE SCRIPT LAUNCHER, RUN GET-NVIDIA-DLSS.CMD.",
+    "hud-menu-about-no-dlss-1",
+    "hud-menu-about-no-dlss-2",
+    "hud-menu-about-no-dlss-3",
 ];
 /// Frame generation that this run did not start with: it is made ready only at a start with it
 /// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
 /// a restart; a run started with it on changes it, or turns it off, live.
 const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
-    "RESTART REQUIRED TO ENABLE FRAME GENERATION: THIS RUN",
-    "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
-    "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
+    "hud-menu-about-framegen-restart-1",
+    "hud-menu-about-framegen-restart-2",
+    "hud-menu-about-framegen-restart-3",
 ];
 const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The console, and the picture row of each: only the one of the console picked is shown.
@@ -153,16 +137,14 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 /// screens (`streamline::Mode::on_console`, #707, #710).
 const S_MODES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 const ABOUT_S_RES: [&str; 3] = [
-    "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
-    "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
+    "hud-menu-about-s-res-1",
+    "hud-menu-about-s-res-2",
+    "hud-menu-about-s-res-3",
 ];
 /// The note after the first Enter on it: the second one does it.
-const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
+const CONFIRM_PRELOAD: &str = "hud-menu-confirm-preload";
 /// The last line of the box: where this build comes from.
 const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
-const RIM: u32 = 4;
-const UPLOADS: usize = 4;
 
 /// A setting: the variable, its name in the menu, the values it takes
 /// (`""`: not set, the build's own default), and whether a change applies at once.
@@ -176,7 +158,16 @@ struct Item {
 impl Item {
     /// Its values: [`ADAPTER`]'s are the PC's cards, found at the first look.
     fn values(&self) -> &'static [(&'static str, &'static str)] {
-        if self.var == ADAPTER { adapters() } else { self.values }
+        match self.var {
+            ADAPTER => adapters(),
+            LANGUAGE_SETTING => {
+                static LANGUAGES: OnceLock<Vec<(&str, &str)>> = OnceLock::new();
+                LANGUAGES.get_or_init(|| std::iter::once(("auto", "locale-auto"))
+                    .chain(victory_i18n::available().iter().map(|locale| (locale.tag(), locale.name())))
+                    .collect())
+            }
+            _ => self.values,
+        }
     }
 }
 
@@ -189,7 +180,7 @@ const ADAPTER: &str = "VICTORY_ADAPTER";
 fn adapters() -> &'static [(&'static str, &'static str)] {
     static ALL: std::sync::OnceLock<&'static [(&'static str, &'static str)]> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let mut all: Vec<(&'static str, &'static str)> = vec![("", "AUTO")];
+        let mut all: Vec<(&'static str, &'static str)> = vec![("", "hud-menu-auto")];
         #[cfg(windows)]
         // SAFETY: a factory of our own, adapters only described.
         unsafe {
@@ -207,7 +198,7 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
                         continue;
                     }
                     let gb = (desc.DedicatedVideoMemory as u64 + (512 << 20)) >> 30;
-                    let shown = format!("{} {gb} GB", name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_ascii_uppercase());
+                    let shown = format!("{name} {gb} GB");
                     all.push((Box::leak(name.into_boxed_str()), Box::leak(shown.into_boxed_str())));
                 }
             }
@@ -216,293 +207,299 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
     })
 }
 
-const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
-const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
-const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
+const ON_UNSET: &[(&str, &str)] = &[("1", "hud-menu-on"), ("", "hud-menu-off")];
+const UNSET_ON: &[(&str, &str)] = &[("", "hud-menu-off"), ("1", "hud-menu-on")];
+const STAGES: &[(&str, &str)] = &[("2", "hud-menu-value-2"), ("1", "hud-menu-value-1"), ("0", "hud-menu-value-0-off")];
 const ABOUT_SHADOW_LIFT: [&str; 3] = [
-    "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
-    "0% IS OFF, 100% IS THE MAXIMUM GRAY LIFT.",
-    "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
+    "hud-menu-about-shadow-lift-1",
+    "hud-menu-about-shadow-lift-2",
+    "hud-menu-about-shadow-lift-3",
 ];
 
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
-    Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_ADVISOR", label: "hud-menu-what-limits-fps-f2", values: &[("0", "hud-menu-off"), ("1", "hud-menu-on")], live: true },
+    Item { var: LANGUAGE_SETTING, label: "locale-title", values: &[], live: true },
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
-    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_DLSS", label: "hud-menu-dlss", values: &[("quality", "hud-menu-quality"), ("balanced", "hud-menu-balanced"), ("performance", "hud-menu-performance"), ("ultraperformance", "hud-menu-ultra-performance"), ("dlaa", "hud-menu-dlaa-native"), ("off", "hud-menu-off")], live: false },
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "hud-menu-frame-generation", values: &[("0", "hud-menu-off"), ("2", "hud-menu-value-2x"), ("3", "hud-menu-value-3x"), ("4", "hud-menu-value-4x"), ("5", "hud-menu-value-5x"), ("6", "hud-menu-value-6x-most")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)"), ("fsr4", "FSR 4 (EXPERIMENTAL)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "hud-menu-frame-gen-type", values: &[("auto", "hud-menu-auto"), ("dlss", "hud-menu-dlss"), ("fsr", "hud-menu-fsr-3-older-cards"), ("fsr4", "hud-menu-fsr-4-experimental")], live: false },
     // Frame generation paused while the title works a Bink movie. In the world it does that
     // about every frame, so ON leaves frame generation off for the whole game (streamline.rs).
-    Item { var: "VICTORY_MOVIE_GATE", label: "FRAME GEN PAUSED IN MOVIES", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MOVIE_GATE", label: "hud-menu-frame-gen-paused-in-movies", values: UNSET_ON, live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
-    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
-    Item { var: FORCE_MFG, label: "FORCE 3X ON RTX 40 (MOD)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
-    Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
-    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: MFG, label: "hud-menu-mfg-unlocker-mod-rtx-20-30", values: UNSET_ON, live: false },
+    Item { var: FORCE_MFG, label: "hud-menu-force-3x-on-rtx-40-mod", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MENU_FPS", label: "hud-menu-frame-rate-cap", values: &[("1000", "hud-menu-none"), ("120", "hud-menu-value-120"), ("60", "hud-menu-value-60"), ("30", "hud-menu-value-30-the-game")], live: false },
+    Item { var: "VICTORY_FPS_LINE", label: "hud-menu-fps-at-the-top", values: &[("1", "hud-menu-on"), ("0", "hud-menu-off")], live: true },
+    Item { var: "VICTORY_PANEL", label: "hud-menu-stats-panel-f3", values: &[("0", "hud-menu-off"), ("1", "hud-menu-on")], live: true },
+    Item { var: "VICTORY_FULLSCREEN", label: "hud-menu-fullscreen-no-border", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_CONTROLS", label: "hud-menu-controls", values: &[("", "hud-menu-auto"), ("keyboard", "hud-menu-keyboard"), ("gamepad", "hud-menu-gamepad"), ("dualsense", "hud-menu-dualsense-native")], live: false },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "hud-menu-mouse-capture", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
-    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
-    Item { var: BINDS, label: "KEY BINDINGS", values: &[("", "ENTER OPENS")], live: false },
-    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "VEHICLE AUTO-CENTER", values: UNSET_ON, live: true },
-    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MNK", label: "hud-menu-mouse-and-keyboard", values: UNSET_ON, live: false },
+    Item { var: BINDS, label: "hud-menu-key-bindings", values: &[("", "hud-menu-enter-opens")], live: false },
+    Item { var: "VICTORY_VEHICLE_AUTO_CENTER", label: "hud-menu-vehicle-auto-center", values: UNSET_ON, live: true },
+    Item { var: "VICTORY_IME_ENGLISH", label: "hud-menu-english-keyboard", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
-    Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
+    Item { var: ADAPTER, label: "hud-menu-gpu", values: &[("", "hud-menu-auto")], live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "hud-menu-console", values: &[("series-x", "hud-menu-series-x"), ("series-s", "hud-menu-series-s-faster")], live: false },
+    Item { var: X_RES, label: "hud-menu-series-x-picture", values: &[("1440", "hud-menu-value-2560x1440"), ("1080to1440", "hud-menu-value-1080p-to-1440p"), ("4k", "hud-menu-value-3840x2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "hud-menu-series-s-picture", values: &[("720", "hud-menu-value-1280x720-the-game"), ("626", "hud-menu-value-1113x626"), ("540", "hud-menu-value-960x540"), ("360", "hud-menu-value-640x360-fastest")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
     // K for the rest); DEFAULT is the model the game ships with.
-    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("auto", "AUTO (BY MODE)"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_SHADOW_LIFT", label: "GRAY SHADOW LIFT", values: &[("0", "0% (OFF)"), ("0.03", "10%"), ("0.06", "20%"), ("0.09", "30%"), ("0.12", "40%"), ("0.15", "50%"), ("0.18", "60%"), ("0.21", "70%"), ("0.24", "80%"), ("0.27", "90%"), ("0.3", "100% (MAX)")], live: true },
-    Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
-    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_DLSS_PRESET", label: "hud-menu-dlss-model", values: &[("", "hud-menu-default"), ("auto", "hud-menu-auto-by-mode"), ("k", "hud-menu-k"), ("j", "hud-menu-j"), ("m", "hud-menu-m"), ("l", "hud-menu-l")], live: false },
+    Item { var: "VICTORY_AMBIENT", label: "hud-menu-light-estimate", values: &[("0.8", "hud-menu-value-0-8"), ("1", "hud-menu-value-1"), ("0.5", "hud-menu-value-0-5"), ("", "hud-menu-off")], live: false },
+    Item { var: "VICTORY_SHADOW_LIFT", label: "hud-menu-gray-shadow-lift", values: &[("0", "hud-menu-value-0-percent-off"), ("0.03", "hud-menu-value-10-percent"), ("0.06", "hud-menu-value-20-percent"), ("0.09", "hud-menu-value-30-percent"), ("0.12", "hud-menu-value-40-percent"), ("0.15", "hud-menu-value-50-percent"), ("0.18", "hud-menu-value-60-percent"), ("0.21", "hud-menu-value-70-percent"), ("0.24", "hud-menu-value-80-percent"), ("0.27", "hud-menu-value-90-percent"), ("0.3", "hud-menu-value-100-percent-max")], live: true },
+    Item { var: "VICTORY_PROBE_NEUTRAL", label: "hud-menu-neutral-probe-light", values: &[("0.3", "hud-menu-on"), ("0", "hud-menu-off")], live: false },
+    Item { var: "VICTORY_AMBIENT_SPECULAR", label: "hud-menu-reflection-estimate", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_AMBIENT_AIR", label: "hud-menu-fog-cap", values: &[("1", "hud-menu-value-1"), ("1.5", "hud-menu-value-1-5"), ("2", "hud-menu-value-2"), ("", "hud-menu-none")], live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "hud-menu-ray-tracing", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
-    Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
-    Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
-    Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
-    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
-    Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_STEPS", label: "CARD STEPS", values: STAGES, live: false },
-    Item { var: "VICTORY_PLACED_FILLS", label: "CONSTANTS AFTER PLACED COPIES", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_NARROW_BARRIERS", label: "NARROW GPU BARRIERS", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_INDIRECT_BATCH", label: "INDIRECT BATCH", values: STAGES, live: false },
-    Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
-    Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_WATER_LIGHT", label: "hud-menu-water-light", values: &[("", "hud-menu-on"), ("0", "hud-menu-off")], live: false },
+    Item { var: "VICTORY_LEAVE_OUT", label: "hud-menu-face-relocation-and-heat-haze", values: &[("02384a60fda6f2d0,731a39171b568298", "hud-menu-left-out"), ("", "hud-menu-run-slower-smears")], live: false },
+    Item { var: "VICTORY_EARLY_DEPTH", label: "hud-menu-early-depth-test", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_WC_NO_BACK", label: "hud-menu-skip-big-copy-backs", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_SOFT_VIEWS", label: "hud-menu-soft-views-no-cut-freezes", values: &[("copies", "hud-menu-on"), ("", "hud-menu-off")], live: false },
+    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "hud-menu-texture-no-wait", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_PAINTED_EVERY", label: "hud-menu-repainted-textures", values: &[("", "hud-menu-off"), ("1", "hud-menu-every-frame"), ("4", "hud-menu-every-4-frames")], live: false },
+    Item { var: "VICTORY_RELAY", label: "hud-menu-relay-speed-triangles", values: STAGES, live: false },
+    Item { var: "VICTORY_CARD_STEPS", label: "hud-menu-card-steps", values: STAGES, live: false },
+    Item { var: "VICTORY_PLACED_FILLS", label: "hud-menu-constants-after-placed-copies", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_NARROW_BARRIERS", label: "hud-menu-narrow-gpu-barriers", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_INDIRECT_BATCH", label: "hud-menu-indirect-batch", values: STAGES, live: false },
+    Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "hud-menu-card-compares-from-kb", values: &[("64", "hud-menu-value-64"), ("1024", "hud-menu-value-1024")], live: false },
+    Item { var: "VICTORY_PORT_CONSTANTS", label: "hud-menu-constants-heap-in-place", values: UNSET_ON, live: false },
     // THIN records the title's list calls on our threads: switches for it and for what goes with it.
     // Faces without skin come from the first start, before the pipelines are made, with THIN on or off
     // (PR 66: RTX 5070, 5070 Ti and 5080); on a Ryzen 5 9600X with an RTX 5080 THIN was the faster
     // (23.6 frames a second against 21.1, warm cache). Frame generation needs the line of submissions:
     // without THIN, ASYNC SUBMIT gives it.
-    Item { var: "VICTORY_THIN", label: "THIN LISTS", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
-    Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_THIN", label: "hud-menu-thin-lists", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_JOIN_PARTS", label: "hud-menu-join-parts", values: &[("8", "hud-menu-value-8"), ("", "hud-menu-value-1-off")], live: false },
+    Item { var: "VICTORY_ASYNC_SUBMIT", label: "hud-menu-async-submit-frame-gen-without-thin", values: UNSET_ON, live: false },
 ];
+fn about_text(ids: [&str; 3]) -> [String; 3] {
+    ids.map(|id| if id.is_empty() { String::new() } else { tr!(id) })
+}
+
 /// What the highlighted line does, in the three lines under the list (the more particular
 /// notes, such as [`ABOUT_NO_DLSS`], go first). Every setting has one
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        LANGUAGE_SETTING => ["hud-menu-language-help", "", ""],
         "VICTORY_ADVISOR" => [
-            "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
-            "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
-            "MAY HELP. F2 TURNS IT ON OR OFF WHILE YOU PLAY.",
+            "hud-menu-setting-advisor-1",
+            "hud-menu-setting-advisor-2",
+            "hud-menu-setting-advisor-3",
         ],
         DLSS => [
-            "NVIDIA DLSS: THE GAME DRAWS A SMALLER PICTURE AND DLSS",
-            "UPSCALES IT. QUALITY LOOKS BEST, PERFORMANCE IS FASTER.",
-            "NEEDS AN RTX CARD. OFF: THE PICTURE AS THE GAME DRAWS IT.",
+            "hud-menu-setting-dlss-1",
+            "hud-menu-setting-dlss-2",
+            "hud-menu-setting-dlss-3",
         ],
         FRAMEGEN => [
-            "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER",
-            "MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE",
-            "THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).",
+            "hud-menu-setting-framegen-1",
+            "hud-menu-setting-framegen-2",
+            "hud-menu-setting-framegen-3",
         ],
         "VICTORY_MENU_FG_TYPE" => [
-            "WHICH FRAME GENERATION: DLSS ON RTX 40 AND LATER, OR",
-            "AMD FSR 3 ON OLDER CARDS (2X ONLY). AUTO PICKS THE ONE",
-            "YOUR CARD RUNS.",
+            "hud-menu-setting-fg-type-1",
+            "hud-menu-setting-fg-type-2",
+            "hud-menu-setting-fg-type-3",
         ],
         "VICTORY_MOVIE_GATE" => [
-            "ON: FRAME GENERATION PAUSES WHILE THE GAME PLAYS A MOVIE.",
-            "IN THE WORLD THE GAME WORKS ON A MOVIE NEARLY EVERY FRAME,",
-            "SO ON MAY LEAVE FRAME GENERATION OFF THE WHOLE TIME.",
+            "hud-menu-setting-movie-gate-1",
+            "hud-menu-setting-movie-gate-2",
+            "hud-menu-setting-movie-gate-3",
         ],
         "VICTORY_MENU_FPS" => [
-            "THE MOST FRAMES A SECOND SHOWN. 30 IS WHAT THE GAME RUNS",
-            "AT ON THE CONSOLE. A CAP KEEPS FRAMES EVEN AND THE CARD",
-            "COOLER. NONE: AS MANY AS THE PC MAKES.",
+            "hud-menu-setting-fps-1",
+            "hud-menu-setting-fps-2",
+            "hud-menu-setting-fps-3",
         ],
         "VICTORY_FPS_LINE" => [
-            "THE LINE AT THE TOP OF THE SCREEN WITH THE FRAME RATE",
-            "AND THE TIME EACH FRAME TAKES.",
+            "hud-menu-setting-fps-line-1",
+            "hud-menu-setting-fps-line-2",
             "",
         ],
         "VICTORY_PANEL" => [
-            "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
-            "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
-            "OFF WHILE YOU PLAY.",
+            "hud-menu-setting-panel-1",
+            "hud-menu-setting-panel-2",
+            "hud-menu-setting-panel-3",
         ],
         "VICTORY_FULLSCREEN" => [
-            "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
-            "OFF: A NORMAL WINDOW YOU CAN MOVE AND RESIZE.",
+            "hud-menu-setting-fullscreen-1",
+            "hud-menu-setting-fullscreen-2",
             "",
         ],
         "VICTORY_CONTROLS" => [
-            "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
-            "KEYBOARD IS ON. GAMEPAD, DUALSENSE: CONTROLLERS ONLY.",
-            "KEYBOARD: THE GAME ALWAYS SEES THE KEYBOARD AND MOUSE.",
+            "hud-menu-setting-controls-1",
+            "hud-menu-setting-controls-2",
+            "hud-menu-setting-controls-3",
         ],
         "VICTORY_MOUSE_CAPTURE" => [
-            "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
-            "IS HIDDEN WHILE YOU PLAY. OFF: THE POINTER STAYS FREE.",
+            "hud-menu-setting-mouse-capture-1",
+            "hud-menu-setting-mouse-capture-2",
             "",
         ],
         "VICTORY_MNK" => [
-            "ON: PLAY WITH A KEYBOARD AND MOUSE (THE KEYS ARE IN KEY",
-            "BINDINGS), AND THE GAME SHOWS KEYBOARD PROMPTS.",
-            "OFF: CONTROLLERS ONLY, WITH CONTROLLER PROMPTS.",
+            "hud-menu-setting-mnk-1",
+            "hud-menu-setting-mnk-2",
+            "hud-menu-setting-mnk-3",
         ],
         BINDS => [
-            "ENTER OPENS THE LIST OF ACTIONS AND THEIR KEYS, TO PUT",
-            "ANOTHER KEY OR MOUSE BUTTON ON ONE. NEEDS MOUSE AND",
-            "KEYBOARD ON.",
+            "hud-menu-setting-binds-1",
+            "hud-menu-setting-binds-2",
+            "hud-menu-setting-binds-3",
         ],
         "VICTORY_VEHICLE_AUTO_CENTER" => [
-            "ON: THE GAME SWINGS THE CAMERA BACK BEHIND A VEHICLE",
-            "YOU DRIVE. OFF: THE CAMERA STAYS WHERE YOU TURNED IT.",
+            "hud-menu-setting-vehicle-auto-center-1",
+            "hud-menu-setting-vehicle-auto-center-2",
             "",
         ],
         "VICTORY_IME_ENGLISH" => [
-            "ON: AN ENGLISH KEYBOARD LAYOUT IS USED IN THE GAME",
-            "WINDOW, SO ANOTHER LANGUAGE INPUT DOES NOT TAKE THE KEYS.",
+            "hud-menu-setting-ime-english-1",
+            "hud-menu-setting-ime-english-2",
             "",
         ],
         ADAPTER => [
-            "WHICH GRAPHICS CARD RUNS THE GAME, ON A PC WITH MORE",
-            "THAN ONE. AUTO LETS WINDOWS AND THE GAME PICK.",
+            "hud-menu-setting-adapter-1",
+            "hud-menu-setting-adapter-2",
             "",
         ],
         "VICTORY_MENU_CONSOLE" => [
-            "WHICH CONSOLE THE GAME RUNS AS. SERIES X: MORE DETAIL AT",
-            "A BIGGER SIZE. SERIES S: LESS DETAIL, SMALLER, FASTER ON",
-            "SMALLER CARDS.",
+            "hud-menu-setting-console-1",
+            "hud-menu-setting-console-2",
+            "hud-menu-setting-console-3",
         ],
         X_RES => [
-            "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
-            "FASTER. 1080P TO 1440P: DRAWN AT 1080P, SHOWN AT 1440P.",
+            "hud-menu-setting-x-res-1",
+            "hud-menu-setting-x-res-2",
             "",
         ],
         S_RES => ABOUT_S_RES,
         "VICTORY_DLSS_PRESET" => [
-            "THE DLSS MODEL THAT UPSCALES. DEFAULT: THE ONE THE GAME",
-            "SHIPS WITH. AUTO: WHAT NVIDIA ADVISES FOR THE DLSS MODE.",
-            "OR PICK ONE YOURSELF.",
+            "hud-menu-setting-dlss-preset-1",
+            "hud-menu-setting-dlss-preset-2",
+            "hud-menu-setting-dlss-preset-3",
         ],
         "VICTORY_AMBIENT" => [
-            "LIGHT FOR PLACES THE GAME LIGHTS WITH ITS RAY TRACING,",
-            "MADE WITHOUT IT. HIGHER IS BRIGHTER IN SHADE.",
-            "OFF: NONE, SO ROOMS AND SHADOWS ARE DARKER.",
+            "hud-menu-setting-ambient-1",
+            "hud-menu-setting-ambient-2",
+            "hud-menu-setting-ambient-3",
         ],
         "VICTORY_PROBE_NEUTRAL" => [
-            "ON: PLAIN GRAY LIGHT WHERE THE LIGHT ESTIMATE HAS NONE,",
-            "IN PLACE OF A COLOURED CAST. NO EFFECT WITH RAY TRACING",
-            "ON OR LIGHT ESTIMATE OFF.",
+            "hud-menu-setting-probe-neutral-1",
+            "hud-menu-setting-probe-neutral-2",
+            "hud-menu-setting-probe-neutral-3",
         ],
         "VICTORY_AMBIENT_SPECULAR" => [
-            "ON: REFLECTIONS GET A STAND-IN FOR WHAT THEY WOULD SHOW,",
-            "IN PLACE OF THE SKY. IT CAN TAKE ODD COLOURS: OFF IF",
-            "REFLECTIONS LOOK WRONG.",
+            "hud-menu-setting-ambient-specular-1",
+            "hud-menu-setting-ambient-specular-2",
+            "hud-menu-setting-ambient-specular-3",
         ],
         "VICTORY_AMBIENT_AIR" => [
-            "THE MOST LIGHT THE FOG AND HAZE MAY HAVE. LOWER KEEPS",
-            "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
+            "hud-menu-setting-ambient-air-1",
+            "hud-menu-setting-ambient-air-2",
             "",
         ],
         "VICTORY_BVH_BUILDER" => [
-            "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
-            "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
-            "OFF: LIGHT ESTIMATE STANDS IN.",
+            "hud-menu-setting-bvh-builder-1",
+            "hud-menu-setting-bvh-builder-2",
+            "hud-menu-setting-bvh-builder-3",
         ],
         "VICTORY_WATER_LIGHT" => [
-            "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
-            "WATER IS DARKER AND BLUER, A LITTLE FASTER.",
+            "hud-menu-setting-water-light-1",
+            "hud-menu-setting-water-light-2",
             "",
         ],
         "VICTORY_LEAVE_OUT" => [
-            "LEFT OUT: TWO STEPS OF THE GAME ARE SKIPPED, THE FACE",
-            "RELOCATION AND THE HEAT HAZE. FASTER, AND THEY BROKE THE",
-            "PICTURE ON SOME CARDS. RUN: THE GAME DOES BOTH.",
+            "hud-menu-setting-leave-out-1",
+            "hud-menu-setting-leave-out-2",
+            "hud-menu-setting-leave-out-3",
         ],
         "VICTORY_EARLY_DEPTH" => [
-            "ON: PIXELS HIDDEN BEHIND OTHERS ARE DROPPED BEFORE THEY",
-            "ARE COLOURED, AS ON THE CONSOLE. FASTER. OFF IS FOR",
-            "TESTS.",
+            "hud-menu-setting-early-depth-1",
+            "hud-menu-setting-early-depth-2",
+            "hud-menu-setting-early-depth-3",
         ],
         "VICTORY_WC_NO_BACK" => [
-            "ON: WHAT SHADERS WRITE INTO BIG BUFFERS STAYS ON THE",
-            "CARD, NOT COPIED BACK TO THE PC EACH FRAME. FASTER.",
-            "OFF ONLY TO TEST A MISSING PART OF THE PICTURE.",
+            "hud-menu-setting-wc-no-back-1",
+            "hud-menu-setting-wc-no-back-2",
+            "hud-menu-setting-wc-no-back-3",
         ],
         "VICTORY_SOFT_VIEWS" => [
-            "ON: MEMORY THE GAME MAPS TWICE IS KEPT AS COPIES, NOT",
-            "AS WINDOWS VIEWS, WHICH FROZE THE GAME AT CUTS.",
+            "hud-menu-setting-soft-views-1",
+            "hud-menu-setting-soft-views-2",
             "",
         ],
         "VICTORY_TEXTURE_NO_WAIT" => [
-            "ON: A TEXTURE STILL LOADING IS SHOWN WITH WHAT IS THERE,",
-            "NOT WAITED FOR. FEWER STALLS, A BLURRY TEXTURE FOR A",
-            "MOMENT.",
+            "hud-menu-setting-texture-no-wait-1",
+            "hud-menu-setting-texture-no-wait-2",
+            "hud-menu-setting-texture-no-wait-3",
         ],
         "VICTORY_PAINTED_EVERY" => [
-            "TEXTURES THE GAME PAINTS AGAIN WITHOUT SAYING SO ARE",
-            "LOOKED AT THIS OFTEN. OFTENER SHOWS CHANGES SOONER,",
-            "BUT COSTS TIME. OFF: THE USUAL CHECKS.",
+            "hud-menu-setting-painted-every-1",
+            "hud-menu-setting-painted-every-2",
+            "hud-menu-setting-painted-every-3",
         ],
         "VICTORY_RELAY" => [
-            "SENDS THE DRAWING OF THE GAME TO THE CARD FROM A THREAD",
-            "OF OURS. HIGHER STAGES ARE FASTER, AND MAY SHOW BROKEN",
-            "TRIANGLES ON SOME PCS: LOWER IT IF THEY DO.",
+            "hud-menu-setting-relay-1",
+            "hud-menu-setting-relay-2",
+            "hud-menu-setting-relay-3",
         ],
         "VICTORY_CARD_STEPS" => [
-            "STEPS THAT WAITED FOR THE CARD ON THE CPU ARE DONE ON THE",
-            "CARD IN ORDER. HIGHER STAGES ARE FASTER: LOWER IT IF",
-            "THE PICTURE BREAKS.",
+            "hud-menu-setting-card-steps-1",
+            "hud-menu-setting-card-steps-2",
+            "hud-menu-setting-card-steps-3",
         ],
         "VICTORY_PLACED_FILLS" => [
-            "ON: A FILL THAT READS WHAT A COPY JUST WROTE TAKES IT",
-            "FROM THE CARD, NOT AFTER A WAIT. FASTER ON SOME PCS.",
+            "hud-menu-setting-placed-fills-1",
+            "hud-menu-setting-placed-fills-2",
             "",
         ],
         "VICTORY_NARROW_BARRIERS" => [
-            "ON: THE WAITS BETWEEN GPU WORK COVER ONLY WHAT IS USED,",
-            "NOT EVERYTHING. CAN BE FASTER. A TEST: OFF IF THE",
-            "PICTURE BREAKS.",
+            "hud-menu-setting-narrow-barriers-1",
+            "hud-menu-setting-narrow-barriers-2",
+            "hud-menu-setting-narrow-barriers-3",
         ],
         "VICTORY_INDIRECT_BATCH" => [
-            "DRAWS THE GAME HAS THE CARD WORK OUT ARE SENT IN BATCHES.",
-            "HIGHER STAGES BATCH MORE: FASTER. LOWER IT IF PARTS OF",
-            "THE PICTURE GO MISSING.",
+            "hud-menu-setting-indirect-batch-1",
+            "hud-menu-setting-indirect-batch-2",
+            "hud-menu-setting-indirect-batch-3",
         ],
         "VICTORY_CARD_BUFFERS_MIN_KB" => [
-            "THE SMALLEST GAME BUFFER CHECKED FOR CHANGES ON THE CARD",
-            "IN PLACE OF THE CPU. 64 CHECKS MORE OF THEM THERE: LESS",
-            "CPU TIME, MORE CARD MEMORY.",
+            "hud-menu-setting-card-buffers-min-kb-1",
+            "hud-menu-setting-card-buffers-min-kb-2",
+            "hud-menu-setting-card-buffers-min-kb-3",
         ],
         "VICTORY_PORT_CONSTANTS" => [
-            "ON: THE SMALL GRAPHICS HEAP OF THE GAME LIVES IN CARD",
-            "MEMORY IN PLACE, NOT AS COPIES. A TEST: OFF IF THE",
-            "PICTURE BREAKS.",
+            "hud-menu-setting-port-constants-1",
+            "hud-menu-setting-port-constants-2",
+            "hud-menu-setting-port-constants-3",
         ],
         "VICTORY_THIN" => [
-            "ON: THE DRAWING CALLS OF THE GAME ARE RECORDED ON OUR",
-            "THREADS. USUALLY FASTER. FRAME GENERATION NEEDS IT, OR",
-            "ASYNC SUBMIT.",
+            "hud-menu-setting-thin-1",
+            "hud-menu-setting-thin-2",
+            "hud-menu-setting-thin-3",
         ],
         "VICTORY_JOIN_PARTS" => [
-            "HOW MANY PARTS OF THE GAME WORK ARE SENT TO THE CARD AS",
-            "ONE. 8 SENDS FEWER, BIGGER PIECES: LESS CPU TIME.",
+            "hud-menu-setting-join-parts-1",
+            "hud-menu-setting-join-parts-2",
             "",
         ],
         "VICTORY_ASYNC_SUBMIT" => [
-            "ON: WORK FOR THE CARD IS SENT FROM A THREAD OF OURS, IN",
-            "ORDER. LETS FRAME GENERATION RUN WITH THIN LISTS OFF.",
+            "hud-menu-setting-async-submit-1",
+            "hud-menu-setting-async-submit-2",
             "",
         ],
         MFG => ABOUT_MFG,
@@ -514,41 +511,41 @@ fn about_item(var: &str) -> [&'static str; 3] {
 
 /// What the action lines without a note of their own do.
 const ABOUT_SAVE_RESTART: [&str; 3] = [
-    "SAVES THESE SETTINGS AND STARTS THE GAME AGAIN WITH THEM.",
-    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "hud-menu-about-save-restart-1",
+    "hud-menu-about-save-restart-2",
     "",
 ];
 const ABOUT_SAVE_NEXT: [&str; 3] = [
-    "SAVES THESE SETTINGS FOR THE NEXT START. EACH CHANGE IS",
-    "SAVED AS YOU MAKE IT TOO: THIS ONLY MAKES SURE.",
+    "hud-menu-about-save-next-1",
+    "hud-menu-about-save-next-2",
     "",
 ];
 const ABOUT_RESET: [&str; 3] = [
-    "DELETES YOUR SAVED SETTINGS: THE LAUNCHER DEFAULTS COME",
-    "BACK AT THE NEXT START. YOUR GAME SAVES ARE KEPT.",
+    "hud-menu-about-reset-1",
+    "hud-menu-about-reset-2",
     "",
 ];
 const ABOUT_CLOSE: [&str; 3] = [
-    "CLOSES THIS MENU. CHANGES ARE SAVED AS YOU MAKE THEM.",
+    "hud-menu-about-close-1",
     "",
     "",
 ];
 const ABOUT_SAVE_QUIT: [&str; 3] = [
-    "SAVES THESE SETTINGS AND CLOSES THE GAME.",
-    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "hud-menu-about-save-quit-1",
+    "hud-menu-about-save-quit-2",
     "",
 ];
 /// The lines after the settings; the three that save are the last.
 const ACTIONS: [&str; 9] = [
-    "PRELOAD SHADERS (RESTARTS THE GAME)",
-    "CLEAR SHADER CACHE (RESTARTS THE GAME)",
-    "RESET ALL TO PLAY DEFAULTS",
-    "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
-    "IMPORT SAVE (PICK FROM SAVES)",
-    "CLOSE",
-    "SAVE AND CLOSE GAME",
-    "SAVE AND RESTART NOW",
-    "SAVE FOR NEXT START",
+    "hud-menu-preload-shaders-restarts-the-game",
+    "hud-menu-clear-shader-cache-restarts-the-game",
+    "hud-menu-reset-all-to-play-defaults",
+    "hud-menu-export-save-to-saves-in-the-game-folder",
+    "hud-menu-import-save-pick-from-saves",
+    "hud-menu-close",
+    "hud-menu-save-and-close-game",
+    "hud-menu-save-and-restart-now",
+    "hud-menu-save-for-next-start",
 ];
 /// The line that closes the menu, and the lines that save: and close the game, and start it
 /// again, and no more.
@@ -559,14 +556,14 @@ const SAVE_NEXT: usize = 8;
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
-const BINDS_TITLE: &str = "KEY BINDINGS                      ESC GOES BACK";
-const BINDS_HELP: &str = "UP/DOWN PICK  ENTER, THEN A KEY OR MOUSE BUTTON";
-const BINDS_BACK: &str = "BACK TO THE SETTINGS";
-const BINDS_OFF: &str = "TURN ON MOUSE AND KEYBOARD AND RESTART FIRST";
+const BINDS_TITLE: &str = "hud-menu-binds-title";
+const BINDS_HELP: &str = "hud-menu-binds-help";
+const BINDS_BACK: &str = "hud-menu-binds-back";
+const BINDS_OFF: &str = "hud-menu-binds-off";
 const ABOUT_BINDS: [&str; 3] = [
-    "THE KEY OR MOUSE BUTTON PRESSED REPLACES THE LINE KEYS.",
-    "ESC CANCELS. LEFT/RIGHT CHANGES THE SENSITIVITY.",
-    "SAVED TO BINDINGS.INI AND USED AT ONCE.",
+    "hud-menu-about-binds-1",
+    "hud-menu-about-binds-2",
+    "hud-menu-about-binds-3",
 ];
 
 /// What the start a restart asks for does before the game.
@@ -636,11 +633,11 @@ fn mark_written(mark: &std::path::Path) -> bool {
 /// The start's notice lines for the warm-up start ([`warmup_seconds`]).
 pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     vec![
-        "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP".to_owned(),
-        format!("THE GAME RESTARTS BY ITSELF {seconds} SECONDS AFTER IT"),
-        "LOADS INTO THE GAME (PRESS A AT THE TITLE SCREEN)".to_owned(),
-        "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:".to_owned(),
-        "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS".to_owned(),
+        tr!("hud-warmup-first"),
+        tr!("hud-warmup-restart", "seconds" => seconds),
+        tr!("hud-warmup-load"),
+        tr!("hud-warmup-once"),
+        tr!("hud-warmup-why"),
         String::new(),
     ]
 }
@@ -699,8 +696,10 @@ fn fps_line_on() -> &'static AtomicBool {
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
 }
 
-/// That line: the frames rendered a second and, while frame generation shows more, those shown.
-fn fps_line() -> Option<String> {
+type FpsKey = (u64, u32, u32);
+
+/// The rendered FPS in tenths and the displayed frame multiplier.
+fn fps_line() -> Option<(u32, u32)> {
     if !fps_line_on().load(Ordering::Relaxed) {
         return None;
     }
@@ -708,14 +707,17 @@ fn fps_line() -> Option<String> {
     if super::panel::shown().load(Ordering::Relaxed) {
         return None;
     }
-    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
-    if fps <= 0.0 {
-        return None;
+    let fps = super::METER_FPS_TENTHS.load(Ordering::Relaxed);
+    (fps > 0).then(|| (fps, crate::streamline::shown_per_frame()))
+}
+
+fn fps_text((tenths, per): (u32, u32)) -> String {
+    let fps = f64::from(tenths) / 10.0;
+    if per == 1 {
+        tr!("hud-fps", "fps" => format!("{fps:.1}"))
+    } else {
+        tr!("hud-fps-generated", "fps" => format!("{fps:.1}"), "shown" => format!("{:.1}", fps * f64::from(per)))
     }
-    Some(match crate::streamline::shown_per_frame() {
-        1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
-    })
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -732,9 +734,10 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     match index_of(item, value) {
-        Some(i) => item.values()[i].1.to_owned(),
-        None if value.is_empty() => "NOT SET".to_owned(),
-        None => value.to_ascii_uppercase(),
+        Some(i) if i > 0 && matches!(item.var, ADAPTER | LANGUAGE_SETTING) => item.values()[i].1.to_owned(),
+        Some(i) => tr!(item.values()[i].1),
+        None if value.is_empty() => tr!("hud-menu-not-set"),
+        None => value.to_owned(),
     }
 }
 
@@ -813,99 +816,6 @@ fn watch_keys() {
     });
 }
 
-/// The box's size in pixels.
-const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
-}
-
-fn lit(lines: &[String], x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
-    };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    // Only the leading `>` is a selection marker. The value brackets keep their normal glyphs.
-    let bitmap = if x < CELL.0 && c == b'>' { SELECTION_MARKER } else { glyph(c.to_ascii_uppercase()) };
-    (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
-}
-
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
-    let bytes = colours[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
-            }
-        }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
-        }
-    }
-    out
-}
-
-struct Buffers {
-    format: DXGI_FORMAT,
-    scale: u32,
-    pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
-    card: ID3D12Resource,
-    turn: usize,
-    fresh: bool,
-    /// The card's buffer was copied into before (it is in the copy-source state;
-    /// at first it is in the common state, promoted by the first copy).
-    used: bool,
-}
-
-// SAFETY: free-threaded resources, and memory only written under the presenter's lock.
-unsafe impl Send for Buffers {}
-
-impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
-        let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
-        }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
-    }
-
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
-        self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
-        self.fresh = true;
-    }
-}
-
 /// The menu of a presenter.
 pub(super) struct Menu {
     /// The values chosen, by item (as at start until changed).
@@ -916,8 +826,9 @@ pub(super) struct Menu {
     at: usize,
     note: String,
     changed: bool,
-    /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
-    painted: Option<String>,
+    /// The last FPS sample rendered, with its measured bounds.
+    painted: Option<(FpsKey, (u32, u32))>,
+    fps_buffers: Option<Buffers>,
     buffers: Option<Buffers>,
     failed: bool,
     /// The saves in `Saves` that can be imported (read when the menu opens), and the line
@@ -941,14 +852,16 @@ impl Menu {
             .iter()
             .map(|i| {
                 let v = get(i.var);
-                if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
+                if i.var == LANGUAGE_SETTING {
+                    victory_i18n::selection().to_owned()
+                } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
                 } else {
                     v
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -996,24 +909,29 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
-        let pad_help = "D-PAD/ARROWS PICK OR CHANGE   A/CROSS OR ENTER SELECTS";
+        let pad_help = "hud-menu-pad-help";
         let (title, help) = match crate::settings_pad_mode() {
-            crate::SettingsPadMode::StickShortcut => ("SETTINGS       F1/ESC OR L3+R3 OR B/CIRCLE CLOSES", pad_help),
-            crate::SettingsPadMode::MenuOnly => ("SETTINGS       F1/ESC OR B/CIRCLE CLOSES", pad_help),
-            crate::SettingsPadMode::Off => ("SETTINGS                       F1 OR ESC CLOSES", "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT"),
+            crate::SettingsPadMode::StickShortcut => ("hud-menu-title-pad-shortcut", pad_help),
+            crate::SettingsPadMode::MenuOnly => ("hud-menu-title-pad", pad_help),
+            crate::SettingsPadMode::Off => ("hud-menu-title", "hud-menu-keyboard-help"),
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![tr!(title), tr!(help), String::new()];
         for &row in &rows[first..(first + ROWS).min(total)] {
             let cursor = if row == self.at { '>' } else { ' ' };
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
-                format!("{cursor} {:<27} < {shown} >{mark}", item.label)
+                let mark = match (*value != self.started[row], live(item)) {
+                    (true, true) => tr!("hud-menu-changed-live"),
+                    (true, false) => "*".to_owned(),
+                    (false, true) => tr!("hud-menu-live"),
+                    (false, false) => String::new(),
+                };
+                tr!("hud-menu-row", "cursor" => cursor.to_string(), "label" => tr!(item.label), "value" => shown, "mark" => mark)
             } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
+                format!("{cursor} {}", tr!(ACTIONS[row - ITEMS.len()]))
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(line);
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
@@ -1057,15 +975,15 @@ impl Menu {
         } else {
             ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
         };
-        out.extend(about.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(about_text(about));
+        out.push(if self.note.is_empty() { tr!("hud-menu-change-notice") } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
 
     /// The list KEY BINDINGS opens, in the box's lines.
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
-        let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
+        let mut out = vec![tr!(BINDS_TITLE), tr!(BINDS_HELP), String::new()];
         let total = binds::ROWS.len() + 1;
         let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         for row in first..(first + ROWS).min(total) {
@@ -1073,18 +991,18 @@ impl Menu {
             let line = match binds::ROWS.get(row) {
                 Some((name, label)) => {
                     let value = b.value(name);
-                    format!("{cursor} {label:<27} {}", if value.is_empty() { "NONE" } else { &value })
+                    format!("{cursor} {}  {}", tr!(label), if value.is_empty() { tr!("hud-menu-none") } else { value })
                 }
-                None => format!("{cursor} {BINDS_BACK}"),
+                None => format!("{cursor} {}", tr!(BINDS_BACK)),
             };
-            out.push(line.chars().take(COLUMNS as usize).collect());
+            out.push(line);
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_BINDS.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
+        out.extend(about_text(ABOUT_BINDS));
+        out.push(if self.note.is_empty() { tr!("hud-menu-change-notice") } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
@@ -1095,36 +1013,35 @@ impl Menu {
         let Some(vk) = b.heard() else { return };
         let (name, label) = binds::ROWS[b.at];
         let key = binds::name(vk);
-        self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
-        self.note = self.note.chars().take(COLUMNS as usize).collect();
+        self.note = if b.set(name, &key) { tr!("hud-menu-binding-set", "label" => tr!(label), "value" => key.to_ascii_uppercase()) } else { tr!("hud-menu-binding-save-error") };
         self.changed = true;
     }
 
     /// The list IMPORT SAVE opens, in the box's lines.
     fn pick_lines(&self) -> Vec<String> {
         let (title, help) = if crate::settings_pad_mode() != crate::SettingsPadMode::Off {
-            ("IMPORT SAVE                 ESC OR B/CIRCLE GOES BACK", "UP/DOWN PICK   ENTER OR A/CROSS TWICE TO IMPORT")
+            ("hud-menu-pick-title-pad", "hud-menu-pick-help-pad")
         } else {
             (PICK_TITLE, PICK_HELP)
         };
-        let mut out = vec![title.to_owned(), help.to_owned(), String::new()];
+        let mut out = vec![tr!(title), tr!(help), String::new()];
         if self.imports.is_empty() {
-            out.push(PICK_NONE.to_owned());
+            out.push(tr!(PICK_NONE));
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
         let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
-            let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
-            out.push(format!("{cursor} {name}").chars().take(COLUMNS as usize).collect());
+            let name = self.imports.get(row).cloned().unwrap_or_else(|| tr!(PICK_BACK));
+            out.push(format!("{cursor} {name}"));
         }
         while out.len() < 3 + ROWS {
             out.push(String::new());
         }
         out.push(String::new());
-        out.extend(ABOUT_PICK.iter().map(|l| (*l).to_owned()));
-        out.push(if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() });
+        out.extend(about_text(ABOUT_PICK));
+        out.push(if self.note.is_empty() { tr!("hud-menu-save-count", "count" => self.imports.len()) } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
     }
@@ -1145,7 +1062,7 @@ impl Menu {
         }
         self.note.clear();
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
-            "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
+            self.note = tr!("hud-menu-fg-needs-restart");
         }
         self.match_series_s(item.var);
     }
@@ -1180,6 +1097,10 @@ impl Menu {
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
         let (var, value) = (ITEMS[i].var, &self.values[i]);
+        if var == LANGUAGE_SETTING {
+            victory_i18n::select(value);
+            return;
+        }
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
         // the process heap's routines, and std holds its own lock.
@@ -1203,7 +1124,7 @@ impl Menu {
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
         let Some(path) = settings_file() else {
-            self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
+            self.note = tr!("hud-menu-no-settings-folder");
             return false;
         };
         if let Some(dir) = path.parent() {
@@ -1228,21 +1149,20 @@ impl Menu {
         }
         match std::fs::write(&path, text) {
             Ok(()) => {
-                tracing::info!(path = %path.display(), "settings menu: saved");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-menu-settings-menu-saved", {}, path = %path.display(),);
                 self.started = self.values.clone();
                 self.note = if std::env::var_os("VICTORY_MENU_FILE").is_some() {
-                    "SAVED. APPLIES AT THE NEXT START"
+                    tr!("hud-menu-saved-next-run")
                 } else {
                     // Started some other way (a script, another launcher): the file `victory play`
                     // reads at every start, which this start did not.
-                    "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME"
-                }
-                .to_owned();
+                    tr!("hud-menu-saved-when-launched")
+                };
                 true
             }
             Err(e) => {
-                tracing::warn!(error = %e, "settings menu: not saved");
-                self.note = "COULD NOT SAVE THE SETTINGS FILE".to_owned();
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-menu-settings-menu-not-saved", {}, error = %e,);
+                self.note = tr!("hud-menu-settings-save-error");
                 false
             }
         }
@@ -1265,7 +1185,7 @@ impl Menu {
             Some(_) => ("$env:VICTORY_MENU_PLAY".to_owned(), get("VICTORY_MENU_ARGS")),
             None => {
                 let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
-                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+                    self.note = tr!("hud-menu-saved-manual-restart");
                     return;
                 };
                 let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
@@ -1277,8 +1197,12 @@ impl Menu {
         // preload is `--preload`, the script's `-Preload`: the script's flag given to victory.exe
         // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
         // fails keeps its window until Enter.
+        // Pass the translated prompt as UTF-16 units so punctuation cannot
+        // be interpreted as PowerShell syntax by the new console.
+        let prompt = tr!("hud-menu-restart-console-error").encode_utf16()
+            .map(|unit| unit.to_string()).collect::<Vec<_>>().join(",");
         let command = format!(
-            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host (-join [char[]] @({prompt})) }}",
             then.switch()
         );
         let shell = format!(
@@ -1287,7 +1211,7 @@ impl Menu {
         );
         match new_console(&shell, cwd.as_deref()) {
             Ok(()) => {
-                tracing::info!(command, ?then, "settings menu: restarting");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-menu-settings-menu-restarting", {}, command, ?then,);
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -1298,8 +1222,8 @@ impl Menu {
                 std::process::exit(0);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "settings menu: restart failed");
-                self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-menu-settings-menu-restart-failed", {}, error = %e,);
+                self.note = tr!("hud-menu-saved-restart-error");
             }
         }
     }
@@ -1331,14 +1255,14 @@ impl Menu {
         let mark = std::path::PathBuf::from(get("VICTORY_WARMUP_MARK"));
         let marked = mark.as_os_str().is_empty() || mark_written(&mark);
         if marked {
-            tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-menu-first-start-of-this-victory-exe-warmed", {}, seconds, mark = %mark.display(),);
             self.restart(Then::Play);
         } else {
             // The launcher arms a warm-up whenever no mark exists: one the
             // host could not write would have the game come back here for
             // ever, so this start goes on at its slow pace instead.
-            tracing::warn!(mark = %mark.display(), "first start: the warmed mark could not be written; the game goes on, no restart");
-            self.note = "WARMED UP, BUT THE MARK WOULD NOT WRITE: THIS RUN GOES ON".to_owned();
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-menu-first-start-the-warmed-mark-could-not", {}, mark = %mark.display(),);
+            self.note = tr!("hud-menu-warmup-mark-error");
         }
     }
 
@@ -1352,24 +1276,23 @@ impl Menu {
     /// Writes the game's save into a new zip in `Saves`.
     fn export_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
-            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+            self.note = tr!("hud-menu-unknown-save-folder");
             return;
         };
         let name = format!("save {}", crate::save_share::stamp());
         match crate::save_share::export(&data, &share, &name) {
             Ok(to) => {
-                tracing::info!(to = %to.display(), "settings menu: save exported");
-                self.note = format!("EXPORTED TO SAVES: {}.ZIP", shown_name(&name));
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-menu-settings-menu-save-exported", {}, to = %to.display(),);
+                self.note = tr!("hud-menu-exported", "name" => name);
                 self.read_imports();
             }
             Err(e) => {
-                tracing::warn!(error = %e, share = %share.display(), "settings menu: save not exported");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-menu-settings-menu-save-not-exported", {}, error = %e, share = %share.display(),);
                 self.note = if e.kind() == std::io::ErrorKind::NotFound {
-                    "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET"
+                    tr!("hud-menu-nothing-to-export")
                 } else {
-                    "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN"
-                }
-                .to_owned();
+                    tr!("hud-menu-export-error")
+                };
             }
         }
     }
@@ -1377,30 +1300,29 @@ impl Menu {
     /// Stages the save picked to be put in place at the next start, and starts the game again.
     fn import_save(&mut self) {
         let (Some(data), Some(share)) = (crate::save_share::data(), crate::save_share::share()) else {
-            self.note = "SAVE FOLDERS NOT KNOWN IN THIS START".to_owned();
+            self.note = tr!("hud-menu-unknown-save-folder");
             return;
         };
         let Some(name) = self.imports.get(self.import_at).cloned() else {
-            self.note = "NO SAVE TO IMPORT: PUT ONE IN SAVES FIRST".to_owned();
+            self.note = tr!("hud-menu-no-save-to-import");
             return;
         };
         if let Err(e) = crate::save_share::stage(&data, &share, &name) {
-            tracing::warn!(error = %e, name, "settings menu: save import not staged");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-menu-settings-menu-save-import-not-staged", {}, error = %e, name,);
             self.note = if e.kind() == std::io::ErrorKind::NotFound {
-                "IMPORT FAILED: NO SAVE IN THAT ZIP"
+                tr!("hud-menu-zip-no-save")
             } else {
-                "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"
-            }
-            .to_owned();
+                tr!("hud-menu-zip-damaged")
+            };
             return;
         }
-        tracing::info!(name, "settings menu: save import staged; put in place at the next start");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-menu-settings-menu-save-import-staged-put-in", {}, name,);
         // At once, before an autosave of this run (the staged save replaces the live one at
         // the start, so the import itself is safe either way). Back here only if it failed.
         self.note.clear();
         self.restart_as(Then::Play, true);
         if !self.note.is_empty() {
-            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
+            self.note = tr!("hud-menu-imported-restart-error");
         }
     }
 
@@ -1409,7 +1331,7 @@ impl Menu {
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
         }
-        self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
+        self.note = tr!("hud-menu-reset");
     }
 
     /// Changes a setting and saves it at once: many players changed settings and closed the
@@ -1417,7 +1339,7 @@ impl Menu {
     fn change_and_save(&mut self, i: usize, step: isize) {
         self.change(i, step);
         if self.save() && live(&ITEMS[i]) {
-            self.note = "SAVED. ON NOW".to_owned();
+            self.note = tr!("hud-menu-saved-live");
         }
     }
 
@@ -1475,7 +1397,7 @@ impl Menu {
             }
             // Only an Enter right after the first one starts a preload, a clearing or an import
             // (any other key clears the note, so the line picked is the one the note is about).
-            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
+            let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].into_iter().any(|id| self.note == tr!(id));
             if confirmed {
                 self.note.clear();
             }
@@ -1485,7 +1407,7 @@ impl Menu {
                     VK_UP => self.import_at = (self.import_at + n - 1) % n,
                     VK_DOWN => self.import_at = (self.import_at + 1) % n,
                     VK_RETURN if back => self.picking = false,
-                    VK_RETURN if !confirmed => self.note = CONFIRM_IMPORT.to_owned(),
+                    VK_RETURN if !confirmed => self.note = tr!(CONFIRM_IMPORT),
                     VK_RETURN => self.import_save(),
                     _ => {}
                 }
@@ -1502,14 +1424,14 @@ impl Menu {
                         VK_RETURN if b.at == binds::ROWS.len() => self.binds = None,
                         VK_LEFT | VK_RIGHT if sensitivity => {
                             self.note = match b.sensitivity(if vk == VK_LEFT { -1 } else { 1 }) {
-                                Some(v) => format!("MOUSE SENSITIVITY: {v}"),
-                                None => "COULD NOT SAVE BINDINGS.INI".to_owned(),
+                                Some(v) => tr!("hud-menu-mouse-sensitivity-value", "value" => v),
+                                None => tr!("hud-menu-binding-save-error"),
                             };
                         }
                         VK_RETURN if !sensitivity => {
                             let label = binds::ROWS[b.at].1;
                             b.listen();
-                            self.note = format!("PRESS A KEY OR MOUSE BUTTON: {label}").chars().take(COLUMNS as usize).collect();
+                            self.note = tr!("hud-menu-binding-press", "label" => tr!(label));
                         }
                         _ => {}
                     }
@@ -1527,7 +1449,7 @@ impl Menu {
                         self.binds = Some(b);
                         self.note.clear();
                     }
-                    None => BINDS_OFF.clone_into(&mut self.note),
+                    None => self.note = tr!(BINDS_OFF),
                 },
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
@@ -1541,7 +1463,7 @@ impl Menu {
                     }
                     SAVE_QUIT => {
                         if self.save() {
-                            tracing::info!("settings menu: saved, closing the game");
+                            victory_i18n::log!(tracing::Level::INFO, "log-gpu-menu-settings-menu-saved-closing-game", {});
                             // Ended at once, as a restart ends it (`restart_as` says why).
                             // SAFETY: this process, with nothing of its own left to save.
                             #[cfg(windows)]
@@ -1552,13 +1474,13 @@ impl Menu {
                             std::process::exit(0);
                         }
                     }
-                    PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
+                    PRELOAD if !confirmed => self.note = tr!(CONFIRM_PRELOAD),
                     PRELOAD => {
                         if self.save() {
                             self.restart(Then::Preload);
                         }
                     }
-                    CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
+                    CLEAR if !confirmed => self.note = tr!(CONFIRM_CLEAR),
                     CLEAR => {
                         if self.save() {
                             self.restart(Then::ClearShaders);
@@ -1583,72 +1505,49 @@ impl Menu {
         self.hear_binding();
     }
 
-    /// Records the copy of the box onto `back` (in the copy-destination state).
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+    /// Records the copy of the settings menu or the compact FPS line onto the back buffer.
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
+        let (width, height) = size;
         if self.failed {
             return;
         }
-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
         let open = Self::open();
         let line = if open { None } else { fps_line() };
         if !open && line.is_none() {
             return;
         }
-        // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
+        if let Some(line) = line {
+            let geometry = Geometry::new(size, 1, 23, 55, 0);
+            if self.fps_buffers.as_ref().is_none_or(|b| !b.matches(geometry, format)) {
+                self.fps_buffers = Buffers::new(host, geometry, format);
+                self.painted = None;
+            }
+            let Some(buffers) = &mut self.fps_buffers else { return };
+            let key = (victory_i18n::generation(), line.0, line.1);
+            if self.painted.is_none_or(|(k, _)| k != key) {
+                self.painted = Some((key, buffers.write(&[fps_text(line)], false, |_| {})));
+            }
+            if let Some((_, bounds)) = self.painted {
+                buffers.copy(list, back, (0, 0), bounds);
+            }
+            return;
+        }
+        let geometry = Geometry::new(size, LINES, 43, 47, 0);
+        if self.buffers.as_ref().is_none_or(|b| !b.matches(geometry, format)) {
+            self.buffers = Buffers::new(host, geometry, format);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        if self.painted != line {
-            self.painted = line.clone();
-            self.changed = true;
-        }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        let lines = self.changed.then(|| self.lines());
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
-            buffers.write(&lines);
+            buffers.write(&lines, false, |_| {});
         }
-        // The whole box in the middle, or of it the first line's part in the corner.
-        let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
-            None => size(scale),
-        };
-        let (w, h) = (w.min(width), h.min(height));
-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
-        let list = &list.list;
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if std::mem::replace(&mut buffers.used, true) {
-                    crate::barstat::rb(list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                crate::barstat::rb(list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: size(scale).0, Height: size(scale).1, Depth: 1, RowPitch: buffers.pitch },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-            list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
-        }
+        let at = (width.saturating_sub(geometry.width) / 2, height.saturating_sub(geometry.height) / 2);
+        buffers.copy(list, back, at, (geometry.width, geometry.height));
     }
 }
 
@@ -1662,27 +1561,27 @@ mod binds {
     pub(super) const SENSITIVITY: &str = "Sensitivity";
     /// The name in the file, and on the line.
     pub(super) const ROWS: [(&str, &str); 21] = [
-        ("MoveUp", "MOVE FORWARD"),
-        ("MoveDown", "MOVE BACK"),
-        ("MoveLeft", "MOVE LEFT"),
-        ("MoveRight", "MOVE RIGHT"),
-        ("RT", "RT (SHOOT, ACCELERATE)"),
-        ("LT", "LT (AIM, BRAKE)"),
-        ("A", "A (CONFIRM)"),
-        ("B", "B (BACK)"),
-        ("X", "X"),
-        ("Y", "Y (CAR IN OR OUT)"),
-        ("LB", "LB"),
-        ("RB", "RB"),
-        ("LS", "LEFT STICK CLICK"),
-        ("RS", "RIGHT STICK CLICK"),
-        ("Menu", "MENU"),
-        ("View", "VIEW"),
-        ("DpadUp", "D-PAD UP"),
-        ("DpadDown", "D-PAD DOWN"),
-        ("DpadLeft", "D-PAD LEFT"),
-        ("DpadRight", "D-PAD RIGHT"),
-        (SENSITIVITY, "MOUSE SENSITIVITY"),
+        ("MoveUp", "hud-menu-move-forward"),
+        ("MoveDown", "hud-menu-move-back"),
+        ("MoveLeft", "hud-menu-move-left"),
+        ("MoveRight", "hud-menu-move-right"),
+        ("RT", "hud-menu-rt-shoot-accelerate"),
+        ("LT", "hud-menu-lt-aim-brake"),
+        ("A", "hud-menu-a-confirm"),
+        ("B", "hud-menu-b-back"),
+        ("X", "hud-menu-x"),
+        ("Y", "hud-menu-y-car-in-or-out"),
+        ("LB", "hud-menu-lb"),
+        ("RB", "hud-menu-rb"),
+        ("LS", "hud-menu-left-stick-click"),
+        ("RS", "hud-menu-right-stick-click"),
+        ("Menu", "hud-menu-menu"),
+        ("View", "hud-menu-view"),
+        ("DpadUp", "hud-menu-d-pad-up"),
+        ("DpadDown", "hud-menu-d-pad-down"),
+        ("DpadLeft", "hud-menu-d-pad-left"),
+        ("DpadRight", "hud-menu-d-pad-right"),
+        (SENSITIVITY, "hud-menu-mouse-sensitivity"),
     ];
 
     pub(super) struct Binds {
@@ -1814,26 +1713,16 @@ mod binds {
 mod tests {
     use super::*;
 
-    /// Every setting says what it does under the list, in lines that fit the box and that the
-    /// menu's letters can draw.
     #[test]
     fn every_line_says_what_it_does() {
-        use super::{
-            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
-        };
-        let fits = |line: &str| {
-            assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
-            for c in line.chars() {
-                assert!(c == ' ' || (c.is_ascii() && glyph(c as u8) != glyph(b'#')), "{c:?} in {line}");
-            }
-        };
         for item in ITEMS {
             let about = about_item(item.var);
             assert!(!about[0].is_empty(), "{} ({}) says nothing", item.label, item.var);
-            about.iter().for_each(|l| fits(l));
-        }
-        for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
-            about.iter().for_each(|l| fits(l));
+            for (id, translated) in about.into_iter().zip(about_text(about)) {
+                if !id.is_empty() {
+                    assert!(!translated.is_empty() && translated != format!("[{id}]"), "{id}");
+                }
+            }
         }
     }
 
@@ -1863,18 +1752,18 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
-        assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
+        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        assert_eq!(shown_value(&ITEMS[row], ""), tr!("hud-menu-value-0-percent-off"));
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
             menu.change_and_save(row, 1);
             // The same value reader feeds every newly recorded composition.
             assert!((crate::compose::shadow_lift() - percent as f32 * 0.03).abs() < 0.000001);
-            assert_eq!(menu.note, "SAVED. ON NOW");
+            assert_eq!(menu.note, tr!("hud-menu-saved-live"));
             let saved = std::fs::read_to_string(&file).unwrap();
             assert!(saved.lines().any(|line| line == format!("VICTORY_SHADOW_LIFT={}", menu.values[row])));
         }
-        assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
+        assert!(menu.lines().iter().any(|line| line.contains(&tr!("hud-menu-value-100-percent-max")) && line.contains(&tr!("hud-menu-live"))));
         menu.change_and_save(row, 1);
         assert_eq!(crate::compose::shadow_lift(), 0.0);
         assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
@@ -1956,14 +1845,18 @@ mod tests {
     }
 
     #[test]
-    fn selection_marker_is_filled_without_changing_value_brackets() {
-        let lines = ["> >".to_owned(), "  >".to_owned()];
-        let center_y = RIM + GLYPH.1 / 2;
-        for x in 0..GLYPH.0 {
-            assert!(lit(&lines, RIM + x, center_y));
-            assert_eq!(lit(&lines, RIM + 2 * CELL.0 + x, center_y), x == GLYPH.0 - 1);
-            assert!(!lit(&lines, RIM + x, center_y + CELL.1));
-        }
+    fn directwrite_shapes_a_mixed_script_menu_row() {
+        use super::super::font::{self, Style};
+        let row = "▶ Save 雪　العربية • 30 FPS";
+        let style = Style::new(18, 400, 35, false);
+        let first = font::bitmap(row, style).unwrap();
+        let second = font::bitmap(row, style).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        assert!(first.alpha.iter().any(|&pixel| pixel != 0));
+        let text = format!("{} {row} \u{10FFFF} {row}", tr!("locale-title"));
+        let wrapped = font::bitmap(&text, Style::new(18, 120, 200, true)).unwrap();
+        assert!(wrapped.height > first.height);
+        assert!(wrapped.alpha.iter().any(|&pixel| pixel != 0));
     }
 
     #[test]
@@ -1975,13 +1868,13 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
         let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
-        assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
+        assert_eq!(menu.note, tr!("hud-menu-saved-when-launched"));
         // A later start may have no NVIDIA files. An unrelated F1 edit must merge with
         // the settings on disk, even if that launcher showed DLSS as off.
         menu.values[dlss] = "off".to_owned();
@@ -1993,32 +1886,12 @@ mod tests {
         assert!(text.lines().any(|line| line == "VICTORY_MENU_DLSS=quality"));
         assert!(text.lines().any(|line| line == "VICTORY_MENU_FPS=60"));
 
-        // Every note fits the box and has its letters.
-        for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
-            assert!(note.len() <= COLUMNS as usize, "{note}");
-            assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
-        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
-        menu.started = menu.values.clone();
-        for at in 0..ITEMS.len() + ACTIONS.len() {
-            menu.at = at;
-            for line in menu.lines() {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                for c in line.bytes() {
-                    assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -2027,59 +1900,43 @@ mod tests {
                 let lines = menu.lines();
                 assert_eq!(lines.len(), LINES as usize);
                 let n = lines.len();
-                assert!(lines[n - 2].starts_with("* = CHANGED") || lines[n - 2] == note, "{}", lines[n - 2]);
+                assert!(lines[n - 2] == tr!("hud-menu-change-notice") || lines[n - 2] == note, "{}", lines[n - 2]);
                 assert_eq!(lines[n - 1], REPO);
                 // What a preload costs, and what MFG Unlocker is, is said while it is picked, and only then.
                 let about = &lines[n - 5..n - 2];
                 if at == ITEMS.len() + PRELOAD {
-                    assert_eq!(about, ABOUT_PRELOAD);
+                    assert_eq!(about, about_text(ABOUT_PRELOAD));
                 } else if at == ITEMS.len() + CLEAR {
-                    assert_eq!(about, ABOUT_CLEAR);
+                    assert_eq!(about, about_text(ABOUT_CLEAR));
                 } else if at == ITEMS.len() + EXPORT {
-                    assert_eq!(about, ABOUT_EXPORT);
+                    assert_eq!(about, about_text(ABOUT_EXPORT));
                 } else if at == ITEMS.len() + IMPORT {
-                    assert_eq!(about, ABOUT_IMPORT);
+                    assert_eq!(about, about_text(ABOUT_IMPORT));
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
-                    assert_eq!(about, ABOUT_MFG);
+                    assert_eq!(about, about_text(ABOUT_MFG));
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
-                    assert_eq!(about, ABOUT_S_RES);
+                    assert_eq!(about, about_text(ABOUT_S_RES));
                 } else if at < ITEMS.len() && ITEMS[at].var == FORCE_MFG {
-                    assert_eq!(about, ABOUT_FORCE_MFG);
+                    assert_eq!(about, about_text(ABOUT_FORCE_MFG));
                 } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_SHADOW_LIFT" {
-                    assert_eq!(about, ABOUT_SHADOW_LIFT);
+                    assert_eq!(about, about_text(ABOUT_SHADOW_LIFT));
                 } else if at < ITEMS.len() {
                     // DLSS and FRAME GENERATION may show their own notes instead.
                     if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
-                        assert_eq!(about, about_item(ITEMS[at].var));
+                        assert_eq!(about, about_text(about_item(ITEMS[at].var)));
                     }
                 } else if at == ITEMS.len() + SAVE_RESTART {
-                    assert_eq!(about, ABOUT_SAVE_RESTART);
+                    assert_eq!(about, about_text(ABOUT_SAVE_RESTART));
                 } else if at == ITEMS.len() + SAVE_NEXT {
-                    assert_eq!(about, ABOUT_SAVE_NEXT);
+                    assert_eq!(about, about_text(ABOUT_SAVE_NEXT));
                 } else if at == ITEMS.len() + SAVE_QUIT {
-                    assert_eq!(about, ABOUT_SAVE_QUIT);
+                    assert_eq!(about, about_text(ABOUT_SAVE_QUIT));
                 } else if at == ITEMS.len() + RESET {
-                    assert_eq!(about, ABOUT_RESET);
+                    assert_eq!(about, about_text(ABOUT_RESET));
                 } else {
-                    assert_eq!(about, ABOUT_CLOSE);
+                    assert_eq!(about, about_text(ABOUT_CLOSE));
                 }
             }
-        }
-        assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
-        assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
-        assert_eq!(ACTIONS[CLEAR], "CLEAR SHADER CACHE (RESTARTS THE GAME)");
-        assert_eq!(ACTIONS[RESET], "RESET ALL TO PLAY DEFAULTS");
-        assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
-        assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
-        let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-            assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
-        }
-        assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
-        assert!(ABOUT_FORCE_MFG.iter().all(|l| l.len() <= COLUMNS as usize && l.bytes().all(|c| glyph(c) != glyph(b'#'))));
-        for line in ABOUT_NO_DLSS {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
         // DLSS download instructions must not depend on the test process environment.
         let dlss = ITEMS.iter().position(|i| i.var == DLSS).expect("in the menu");
@@ -2087,52 +1944,49 @@ mod tests {
         menu.values[dlss] = "quality".to_owned();
 
         let lines = menu.lines_with_streamline(false);
-        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_NO_DLSS);
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(ABOUT_NO_DLSS));
 
         // With the files there, or with DLSS off: what DLSS is.
         let lines = menu.lines_with_streamline(true);
-        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(about_item(DLSS)));
 
         menu.values[dlss] = "off".to_owned();
         for configured in [false, true] {
             let lines = menu.lines_with_streamline(configured);
-            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(DLSS));
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(about_item(DLSS)));
         }
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
         // Frame generation turned on in a run started without it (no Streamline in tests): a
         // restart is required, and the menu says so; OFF needs no word.
-        for line in ABOUT_FRAMEGEN_RESTART {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
-        }
         let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
         menu.at = fg;
         menu.values[fg] = "0".to_owned();
         menu.change(fg, 1);
         assert_eq!(menu.values[fg], "2");
-        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
+        assert_eq!(menu.note, tr!("hud-menu-fg-needs-restart"));
         let lines = menu.lines();
-        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(ABOUT_FRAMEGEN_RESTART));
         menu.change(fg, -1);
         assert!(menu.note.is_empty());
         let lines = menu.lines();
-        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(FRAMEGEN));
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(about_item(FRAMEGEN)));
     }
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
-        "series-x".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
-        // down from the console: the Series X line, never the hidden one
         menu.at = console;
+        "series-x".clone_into(&mut menu.values[console]);
+        assert!(shown(&menu, &tr!("hud-menu-series-x-picture")) && !shown(&menu, &tr!("hud-menu-series-s-picture")));
+        // down from the console: the Series X line, never the hidden one
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
+        assert!(shown(&menu, &tr!("hud-menu-series-s-picture")) && !shown(&menu, &tr!("hud-menu-series-x-picture")));
         assert_eq!(menu.step(1), s);
         assert_eq!(menu.step(-1), console - 1);
         // the size and DLSS's mode follow each other on Series S
@@ -2169,10 +2023,7 @@ mod tests {
         menu.change(s, 2);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
         menu.at = s;
-        assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
-        for line in ABOUT_S_RES {
-            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
-        }
+        assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], about_text(ABOUT_S_RES));
     }
 
     #[test]
@@ -2184,29 +2035,20 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
-        let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
-        fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
         for at in 0..=binds::ROWS.len() {
             menu.binds.as_mut().expect("shown").at = at;
             let lines = menu.lines();
             assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
-            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_BINDS);
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(ABOUT_BINDS));
             assert!(lines.iter().any(|l| l.starts_with('>')));
-            fixed.extend(lines);
-        }
-        for line in fixed.iter().map(String::as_str).chain(ABOUT_BINDS) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-            for c in line.bytes() {
-                assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
-            }
         }
     }
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values()[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, fps_buffers: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2220,8 +2062,8 @@ mod tests {
     #[test]
     fn vehicle_auto_center_zero_is_normalized_to_off() {
         let item = ITEMS.iter().find(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").expect("in the menu");
-        assert_eq!(shown_value(item, ""), "OFF");
-        assert_eq!(shown_value(item, "1"), "ON");
+        assert_eq!(shown_value(item, ""), tr!("hud-menu-off"));
+        assert_eq!(shown_value(item, "1"), tr!("hud-menu-on"));
         // SAFETY: isolated env var check inside menu unit tests.
         let prev = std::env::var_os("VICTORY_VEHICLE_AUTO_CENTER");
         unsafe { std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", "0") };
@@ -2229,7 +2071,7 @@ mod tests {
         let idx = ITEMS.iter().position(|i| i.var == "VICTORY_VEHICLE_AUTO_CENTER").unwrap();
         assert_eq!(menu.values[idx], "");
         assert_eq!(menu.started[idx], "");
-        assert_eq!(shown_value(item, &menu.values[idx]), "OFF");
+        assert_eq!(shown_value(item, &menu.values[idx]), tr!("hud-menu-off"));
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("VICTORY_VEHICLE_AUTO_CENTER", v),
@@ -2239,41 +2081,37 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
+    fn a_shared_save_name_preserves_unicode_and_case() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, fps_buffers: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();
             assert_eq!(lines.len(), LINES as usize);
             assert_eq!(lines[lines.len() - 1], REPO);
-            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_PICK);
-            for line in &lines {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                assert!(line.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{line}");
-            }
+            assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_text(ABOUT_PICK));
             lines
         };
         let lines = check(&menu);
-        assert!(lines.iter().any(|l| l == "> SAVE 2026-11-27 23-45-10.ZIP"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == &format!("  {PICK_BACK}")), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "> save 2026-11-27 23-45-10.zip"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == &format!("  {}", tr!(PICK_BACK))), "{lines:?}");
         menu.import_at = 1;
-        check(&menu);
+        assert!(check(&menu).iter().any(|l| l == &format!("> {}", menu.imports[1])));
         menu.import_at = 2;
-        assert!(check(&menu).iter().any(|l| l == &format!("> {PICK_BACK}")));
+        assert!(check(&menu).iter().any(|l| l == &format!("> {}", tr!(PICK_BACK))));
         // Many saves: the list scrolls and the box keeps its size.
         menu.imports = (0..50).map(|i| format!("save {i}.zip")).collect();
         for at in [0, 25, 49, 50] {
             menu.import_at = at;
             let lines = check(&menu);
-            let picked = if at == 50 { format!("> {PICK_BACK}") } else { format!("> SAVE {at}.ZIP") };
+            let picked = if at == 50 { format!("> {}", tr!(PICK_BACK)) } else { format!("> save {at}.zip") };
             assert!(lines.contains(&picked), "{at}: {lines:?}");
         }
         menu.imports.clear();
         menu.import_at = 0;
         let lines = check(&menu);
-        assert!(lines.iter().any(|l| l == PICK_NONE));
-        assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+        assert!(lines.iter().any(|l| l == &tr!(PICK_NONE)));
+        assert!(lines.iter().any(|l| l == &format!("> {}", tr!(PICK_BACK))));
     }
 
     #[test]

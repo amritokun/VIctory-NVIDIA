@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use victory_i18n::tr;
 
 // (The two largest files of source are the translator's lowering, `crates/victory-shader/src/emit/lower.rs`,
 // 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29; the first grew from 570 to
@@ -78,16 +79,14 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         }
     }
     if violations.is_empty() {
-        println!("asset policy: {} files ok", files.len());
+        println!("{}", tr!("xtask-policy-passed", "count" => files.len().to_string()));
         return Ok(());
     }
     for v in &violations {
-        eprintln!("POLICY: {v}");
+        eprintln!("{}", tr!("xtask-policy-violation", "detail" => v.as_str()));
     }
     bail!(
-        "{} asset-policy violation(s). Nothing from the game may be committed; \
-         see docs/asset-policy.md",
-        violations.len()
+        "{}", tr!("xtask-policy-failed", "count" => violations.len().to_string())
     )
 }
 
@@ -97,7 +96,7 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
             .args(args)
             .current_dir(root)
             .output()
-            .context("running git")?;
+            .with_context(|| tr!("xtask-running-git"))?;
         if !out.status.success() {
             return Ok(None);
         }
@@ -117,7 +116,7 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
             "--diff-filter=ACMR",
             "-z",
         ])?
-        .context("--staged needs a git repository");
+        .with_context(|| tr!("xtask-policy-staged-git"));
     }
     if let Some(mut tracked) = git(&[
         "ls-files",
@@ -152,36 +151,33 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     // The launcher ships the root bindings.ini as its default key bindings.
     let allowed = path == "bindings.ini"
+        || (path.starts_with("crates/victory-i18n/locales/") && ext.as_deref() == Some("ftl"))
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
     if !allowed {
-        problems.push("file type not on the allowlist".to_owned());
+        problems.push(tr!("xtask-policy-disallowed-type"));
     }
     if content.len() > MAX_FILE_SIZE {
-        problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
-            content.len()
-        ));
+        problems.push(tr!("xtask-policy-size", "bytes" => content.len().to_string(),
+            "limit" => MAX_FILE_SIZE.to_string()));
     }
     for (magic, what) in FORBIDDEN_MAGIC {
         if content.starts_with(magic) {
-            problems.push(format!("looks like a {what}"));
+            problems.push(tr!("xtask-policy-signature", "format" => *what));
         }
     }
     if content.contains(&0) {
-        problems.push("binary content (NUL bytes)".to_owned());
+        problems.push(tr!("xtask-policy-binary"));
     } else if let Some(run) = longest_encoded_run(content)
         && run > MAX_ENCODED_RUN
     {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        problems.push(tr!("xtask-policy-encoded-run", "count" => run.to_string()));
     } else {
         let digits = longest_hex_literal_run(content);
         if digits > MAX_ENCODED_RUN {
-            problems.push(format!(
-                "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
-            ));
+            problems.push(tr!("xtask-policy-hex-run", "count" => digits.to_string()));
         }
     }
     problems

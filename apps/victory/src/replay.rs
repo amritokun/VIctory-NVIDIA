@@ -4,22 +4,19 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
+use victory_core::i18n::tr;
 use victory_hle::replay::play::{self, Options};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Timing {
-    /// Each list.
     Lists,
-    /// Each command (adds some time of its own).
     Detailed,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Buffers {
     AsRecorded,
-    /// All in the card's memory.
     Vram,
-    /// All in the PC's memory.
     Sysmem,
 }
 
@@ -241,11 +238,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return Ok(());
     }
     if let Some(text) = &r.listing {
-        let lists = range(text).with_context(|| format!("--listing {text}"))?;
+        let lists = range(text).with_context(|| tr!("replay-invalid-range", "argument" => "--listing", "value" => text))?;
         return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.flow {
-        let lists = range(text).with_context(|| format!("--flow {text}"))?;
+        let lists = range(text).with_context(|| tr!("replay-invalid-range", "argument" => "--flow", "value" => text))?;
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
@@ -255,14 +252,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         Some(text) => Some(
             text.split_once(':')
                 .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
-                .with_context(|| format!("--until {text}: not <list>:<command>"))?,
+                .with_context(|| tr!("replay-invalid-command", "argument" => "--until", "value" => text))?,
         ),
         None => None,
     };
     let only = match &r.only {
         Some(text) => Some(
             range(text)
-                .with_context(|| format!("--only {text}: not a list or a range of lists (3..7)"))?,
+                .with_context(|| tr!("replay-invalid-range", "argument" => "--only", "value" => text))?,
         ),
         None => None,
     };
@@ -302,7 +299,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let (list, command) = text
             .split_once(':')
             .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
-            .with_context(|| format!("--slots {text}: not <list>:<command>"))?;
+            .with_context(|| tr!("replay-invalid-command", "argument" => "--slots", "value" => text))?;
         let player = play::Player::load(&r.folder, &options)?;
         return player.slots(list, command, &mut |line| println!("{line}"));
     }
@@ -310,7 +307,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let mut which = Vec::new();
         for text in &r.texture {
             let (id, sub) = text.split_once('.').unwrap_or((text, "0"));
-            let bad = || format!("--texture {text}");
+            let bad = || tr!("replay-invalid-texture", "value" => text);
             which.push((id.parse().with_context(bad)?, sub.parse().with_context(bad)?));
         }
         let images = play::look::Images {
@@ -331,14 +328,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             ..Default::default()
         };
         if let Some(text) = &r.lists {
-            pixels.lists = Some(range(text).with_context(|| format!("--lists {text}"))?);
+            pixels.lists = Some(range(text).with_context(|| tr!("replay-invalid-range", "argument" => "--lists", "value" => text))?);
         }
         let of = match &r.of {
-            Some(text) => Some(pair(text, 'x').with_context(|| format!("--of {text}"))?),
+            Some(text) => Some(pair(text, 'x').with_context(|| tr!("replay-invalid-of", "value" => text))?),
             None => None,
         };
         for text in &r.pixel {
-            let bad = || format!("--pixel {text}");
+            let bad = || tr!("replay-invalid-pixel", "value" => text);
             match text.split_once(':') {
                 Some((what, at)) => {
                     let (id, sub) = what.split_once('.').unwrap_or((what, "0"));
@@ -360,7 +357,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         for text in &r.split {
             pixels
                 .split
-                .push(pair(text, ':').with_context(|| format!("--split {text}"))?);
+                .push(pair(text, ':').with_context(|| tr!("replay-invalid-command", "argument" => "--split", "value" => text))?);
         }
         return player.pixel(&options, &pixels, &mut |line| println!("{line}"));
     }
@@ -380,13 +377,13 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let mut next = || {
             n.next()
                 .and_then(Result::ok)
-                .with_context(|| format!("--watch {text}"))
+                .with_context(|| tr!("replay-invalid-watch", "value" => text))
         };
         let id = text
             .split(':')
             .next()
             .and_then(|p| p.parse().ok())
-            .with_context(|| format!("--watch {text}"))?;
+            .with_context(|| tr!("replay-invalid-watch", "value" => text))?;
         let _ = next();
         watched.push((id, next()?, next()?));
     }
@@ -396,7 +393,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         .or((!watched.is_empty()).then_some(2))
     {
         let lists = match &r.lists {
-            Some(text) => Some(range(text).with_context(|| format!("--lists {text}"))?),
+            Some(text) => Some(range(text).with_context(|| tr!("replay-invalid-range", "argument" => "--lists", "value" => text))?),
             None => None,
         };
         let search = play::diverge::Search {
@@ -415,7 +412,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         }
         if r.diverge_picture.is_some() {
             let commands = match &r.commands {
-                Some(text) => Some(range(text).with_context(|| format!("--commands {text}"))?),
+                Some(text) => Some(range(text).with_context(|| tr!("replay-invalid-range", "argument" => "--commands", "value" => text))?),
                 None => None,
             };
             return player
@@ -446,7 +443,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
     if !missing.is_empty() {
-        println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
+        println!("{}", tr!("replay-lookup-containers", "missing" => missing.len(), "total" => wanted.len()));
         for root in crate::default_paths(Vec::new())? {
             for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
                 let size = entry.metadata().map_or(0, |m| m.len());
@@ -464,7 +461,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             }
         }
     }
-    println!("{} containers not found", missing.len());
+    println!("{}", tr!("replay-missing-containers", "count" => missing.len()));
     // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_RDNA=0`: not AMD's.)
     let wave = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
     victory_shader::emit::set_host_max_wave(wave);
@@ -491,7 +488,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
-    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    println!("{}", tr!("replay-translation-summary",
+        "done" => done.into_inner(), "total" => all.len(), "seconds" => format!("{:.1}", started.elapsed().as_secs_f64())));
     Ok(())
 }
 

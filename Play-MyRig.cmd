@@ -8,7 +8,7 @@ rem   Play-MyRig.cmd -Cores pcores       the title's threads on the fast cores a
 setlocal
 set "PS1=%~dp0scripts\play-rig.ps1"
 if not exist "%PS1%" (
-  echo Not found: %PS1%
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\victory-message.ps1" launcher-file-missing "%PS1%"
   pause
   exit /b 1
 )

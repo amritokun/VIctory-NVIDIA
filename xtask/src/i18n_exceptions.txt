@@ -1,0 +1,25 @@
+# Each entry is a repository-relative file, display entry point and JSON-quoted literal, separated by tabs.
+
+# Machine output. Legacy dlss-info keys are consumed by older launchers.
+apps/victory/src/main.rs	println	"card {card}"
+apps/victory/src/main.rs	println	"runtime {}"
+apps/victory/src/main.rs	println	"none"
+apps/victory/src/translate.rs	eprintln	"meet sites={} lds_reads={lds_reads} lds_writes={lds_writes}"
+scripts/get-nvidia-dlss.sh	echo	"\"sha256 $(sha256sum \"$work/sl.zip\" | cut -d' ' -f1)  streamline-sdk-$tag.zip\""
+tools/vn03e-recover.ps1	Write-Output	"\"ATTEMPT=$attempt PID=$($child.Id) EXIT=$($child.ExitCode) VALID=$valid TIMEOUT=$(!$finished)\""
+tools/vn03e-recover.ps1	Write-Output	"'PROCESS_RECOVERY=PASS'"
+tools/vn03e-recover.ps1	Write-Output	"'PROCESS_RECOVERY=EXHAUSTED'"
+
+# Technical terms, measurements, a product name and a literal command example.
+apps/victory/src/census.rs	println	"dll"
+apps/victory/src/census.rs	println	"hle"
+apps/victory/src/inspect.rs	println	"blake3         {}"
+apps/victory/src/inspect.rs	println	"  {:<8} rva {:#010x} vsize {:#010x} raw {:#010x} flags {:#010x}"
+apps/victory/src/replay.rs	println	"{:+.2} ms"
+apps/victory/src/run.rs	eprintln	"VIctory: title+{rva:#x} = {value:#x}"
+scripts/get-nvidia-sdks.ps1	Write-Host	"\"  {0}  {1:N1} MB\""
+scripts/play-rig.ps1	Write-Host	"\"  CPU      {0}: {1}\""
+scripts/play-rig.ps1	Write-Host	"\"  Windows  {0}\""
+scripts/play-rig.ps1	Write-Host	"\"           {0,-22} {1,5:N1} GB{2}\""
+scripts/preload-window.ps1	MessageBox.Show	"'Victory'"
+scripts/build-steam-launcher.cmd	echo	"\"D:\\Games\\MyDump\\game_scarlett_master.exe\""

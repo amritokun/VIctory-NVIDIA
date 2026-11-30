@@ -401,10 +401,12 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
-        tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
-            MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-new-card-memory-waited-for-until-it",
+            {
+                "n" => (n).to_string(),
+                "value1" => format!("{:.1}", MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0),
+                "value2" => format!("{:.1}", MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0),
+            },
         );
     }
     Ok(())
@@ -494,10 +496,12 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
-        tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
-            RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-new-memory-waited-for-victory-wait-resident",
+            {
+                "n" => (n).to_string(),
+                "value1" => format!("{:.1}", RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0),
+                "value2" => format!("{:.1}", RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0),
+            },
         );
     }
     made
@@ -533,9 +537,11 @@ pub(crate) fn hot(device: &ID3D12Device, object: &impl Interface) {
         HOT[1].fetch_add(1, Ordering::Relaxed);
     }
     if n == 1 || n.is_multiple_of(1000) {
-        tracing::info!(
-            "card memory shaders use every frame kept on the card before textures (VICTORY_RESIDENCY_HIGH), since the start: {n} allocations, {} refused",
-            HOT[1].load(Ordering::Relaxed)
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-card-memory-shaders-use-every-frame-kept",
+            {
+                "n" => (n).to_string(),
+                "value1" => (HOT[1].load(Ordering::Relaxed)).to_string(),
+            },
         );
     }
 }
@@ -575,7 +581,7 @@ pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map:
             .get_or_init(|| {
                 // SAFETY: plain creation.
                 let made = device.cast::<ID3D12Device3>().and_then(|d| Ok((d, unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })));
-                made.inspect_err(|e| tracing::warn!(error = %e, "no EnqueueMakeResident: new memory is waited for where it is made")).ok()
+                made.inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-enqueuemakeresident-new-memory-is-waited-for", {}, error = %e,)).ok()
             })
             .as_ref()
     {
@@ -635,7 +641,7 @@ fn wait_asked(asked: u64) {
     if let Ok(device) = asker.cast::<ID3D12Device>()
         && let Err(e) = mapped(&device)
     {
-        tracing::warn!(error = %e, "new memory not waited for until it is mapped");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-new-memory-not-waited-for-until-it", {}, error = %e,);
     }
     SETTLED.fetch_max(asked, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
@@ -644,13 +650,15 @@ fn wait_asked(asked: u64) {
     LATER_STATS[4].fetch_max(us, Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         let ms = |i: usize| LATER_STATS[i].load(Ordering::Relaxed) as f64 / 1000.0;
-        tracing::info!(
-            "new memory asked to be resident where it is made (VICTORY_RESIDENT_LATER=1), since the start: {} times, {:.1} ms asking; waited for before a descriptor slot {n} times, {:.1} ms with the mapping, the longest {:.1} ms; queues waited on the card {} times",
-            LATER_STATS[0].load(Ordering::Relaxed),
-            ms(1),
-            ms(3),
-            ms(4),
-            LATER_STATS[5].load(Ordering::Relaxed)
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-new-memory-asked-to-be-resident-where",
+            {
+                "value1" => (LATER_STATS[0].load(Ordering::Relaxed)).to_string(),
+                "value2" => format!("{:.1}", ms(1)),
+                "n" => (n).to_string(),
+                "value3" => format!("{:.1}", ms(3)),
+                "value4" => format!("{:.1}", ms(4)),
+                "value5" => (LATER_STATS[5].load(Ordering::Relaxed)).to_string(),
+            },
         );
     }
 }
@@ -802,12 +810,13 @@ fn memory_now(video: Option<[u64; 4]>) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     let [budget, used, _, shared] = video.unwrap_or_default();
-    tracing::info!(
-        "memory now: committed {} MB, the card's own {} MB in use of a budget of {} MB, the PC's shared with the card {} MB in use",
-        c.PagefileUsage >> 20,
-        used >> 20,
-        budget >> 20,
-        shared >> 20
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-memory-now-committed-mb-the-card-s",
+        {
+            "value1" => (c.PagefileUsage >> 20).to_string(),
+            "value2" => (used >> 20).to_string(),
+            "value3" => (budget >> 20).to_string(),
+            "value4" => (shared >> 20).to_string(),
+        },
     );
 }
 
@@ -893,7 +902,8 @@ fn bury(finished: u64) {
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slow-retirement",
+                {},
                 finished,
                 objects = count,
                 thread = std::thread::current().name().unwrap_or("unnamed"),
@@ -901,7 +911,6 @@ fn bury(finished: u64) {
                 lock_us = lock_time.as_micros() as u64,
                 drain_us = drained.duration_since(start).saturating_sub(lock_time).as_micros() as u64,
                 release_us = total.saturating_sub(drained.duration_since(start)).as_micros() as u64,
-                "slow retirement"
             );
         }
     }
@@ -1004,10 +1013,10 @@ pub(crate) fn log_removal_context() {
     if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
+    victory_i18n::log!(tracing::Level::ERROR, "log-gpu-host-when-the-host-device-went", {"value1" => (removal_context()).to_string()});
     if dred_any() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        victory_i18n::log!(tracing::Level::ERROR, "log-gpu-host-device-removed-data", {"value1" => (if data.is_empty() { "; none" } else { &data }).to_string()});
     }
 }
 
@@ -1118,10 +1127,13 @@ fn card_clock_watch(clock: &'static CardClock) {
 fn card_clock_line(frames: f64, ms: f64) {
     gaps::report();
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-    tracing::info!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-card-s-clock-per-frame-nothing",
+        {
+            "idle" => format!("{:.1}", idle),
+            "value1" => format!("{:.0}", if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }),
+            "behind" => format!("{:.1}", behind),
+            "stood" => format!("{:.1}", stood),
+        },
     );
 }
 
@@ -1258,7 +1270,7 @@ fn vram_budget_cap() -> Option<u64> {
     *CAP.get_or_init(|| {
         let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
         let mb = mb.max(2048);
-        tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-card-s-memory-no-more-than", {}, mb,);
         Some(mb << 20)
     })
 }
@@ -1272,7 +1284,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
-            tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-host-d3d12-device-command-lists-will", {}, error = %format_args!("{e:#}"),);
             None
         }
     })
@@ -1300,7 +1312,7 @@ pub(crate) fn made_aside<T: Send + Sync>(
         let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
             let began = std::time::Instant::now();
             cell.get_or_init(make);
-            tracing::info!(ms = began.elapsed().as_millis() as u64, name, "made aside");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-made-aside", {}, ms = began.elapsed().as_millis() as u64, name,);
         });
         if spawned.is_err() {
             let _ = cell.set(None);
@@ -1318,7 +1330,7 @@ fn create() -> anyhow::Result<Host> {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
                 Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
-                Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
+                Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-extra-gpu-host-no-d3d12-debug-layer", {}, error = %e,),
             }
             // GPU-based validation (`VICTORY_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
@@ -1335,7 +1347,7 @@ fn create() -> anyhow::Result<Host> {
                         D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
                     );
                 }
-                tracing::info!("GPU-based validation on");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-gpu-based-validation-on", {});
             }
         }
         // Diagnostics: device-removed data (the command that faulted, the
@@ -1349,13 +1361,9 @@ fn create() -> anyhow::Result<Host> {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!(
-                    breadcrumbs = dred_on() || dred_light(),
-                    markers = dred_on(),
-                    "crash tracing on (device-removed data)"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-crash-tracing-on-device-removed-data", {}, breadcrumbs = dred_on() || dred_light(), markers = dred_on(),);
             } else {
-                tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-crash-tracing-asked-for-and-not-there", {});
             }
         }
         let mut device: Option<ID3D12Device> = None;
@@ -1366,17 +1374,17 @@ fn create() -> anyhow::Result<Host> {
             let adapter = warp_adapter().context("selecting the WARP adapter")?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
                 .context("D3D12CreateDevice(WARP, FL 12_0, ID3D12Device)")?;
-            tracing::info!("host device on the software adapter (WARP)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-device-on-the-software-adapter-warp", {});
         } else {
             // The card the monitor is on, else the one with the most memory (or the one
             // VICTORY_ADAPTER names), not Windows' first adapter, which is
             // often an integrated GPU.
             if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter()
                 && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                    .inspect_err(|e| tracing::warn!(adapter = %name, error = %e, "D3D12CreateDevice(selected adapter, FL 12_0, ID3D12Device) failed"))
+                    .inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-d3d12createdevice-selected-adapter-fl-12-0-id3d12device", {}, adapter = %name, error = %e,))
                     .is_ok()
             {
-                tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-device-on-the-card-the-monitor", {}, adapter = %name, own_memory_mb = own >> 20,);
             }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
@@ -1415,7 +1423,7 @@ fn create() -> anyhow::Result<Host> {
                 None,
                 None,
             );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
+            victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-host-s-background-shader-work-is", {}, ok = set.is_ok(),);
         }
         // `VICTORY_DRIVER_CACHE=0`: the driver's own shader cache (and the
         // runtime's, for a driver without one) is not used by this run, so a
@@ -1430,8 +1438,8 @@ fn create() -> anyhow::Result<Host> {
                 )
             });
             match off {
-                Ok(()) => tracing::info!("the driver's shader cache is off for this run (VICTORY_DRIVER_CACHE=0)"),
-                Err(e) => tracing::warn!(error = %e, "the driver's shader cache could not be switched off"),
+                Ok(()) => victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-driver-s-shader-cache-is-off", {}),
+                Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-the-driver-s-shader-cache-could-not", {}, error = %e,),
             }
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
@@ -1441,7 +1449,7 @@ fn create() -> anyhow::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-wave-lanes", {}, min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax,);
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             // `VICTORY_HOST_RDNA=1` takes any card for one, to time `VICTORY_RDNA_FLOAT`'s
@@ -1455,14 +1463,12 @@ fn create() -> anyhow::Result<Host> {
         match crate::streamline::device_shader_model(&device) {
             Some(sm) if sm >= crate::streamline::SHADER_MODEL_NEEDED => {
                 let runtime = crate::streamline::d3d12_core_path().map(|p| p.display().to_string());
-                tracing::info!(model = %format!("{}.{}", sm.0, sm.1), ?runtime, "host shader model");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-shader-model", {}, model = %format!("{}.{}", sm.0, sm.1), ?runtime,);
             }
-            sm => tracing::error!(
-                model = %sm.map_or("unknown".to_owned(), |sm| format!("{}.{}", sm.0, sm.1)),
-                "host shader model below 6.6: no translated shader can run here. On Windows 10, \
-                 `victory play` fetches Microsoft's newer Direct3D 12 runtime (D3D12\\D3D12Core.dll \
-                 beside victory.exe); otherwise update the graphics driver"
-            ),
+            sm => victory_i18n::log!(tracing::Level::ERROR, "log-gpu-host-host-shader-model-below-6-6-no",
+                      {},
+                      model = %sm.map_or("unknown".to_owned(), |sm| format!("{}.{}", sm.0, sm.1)),
+                  ),
         }
         crate::pipeline::refused::read_caps(&device);
         let messages = debug
@@ -1505,7 +1511,7 @@ fn create() -> anyhow::Result<Host> {
             .ok();
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
-        tracing::info!("host D3D12 device ready");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-d3d12-device-ready", {});
         crate::upload::reserve_early();
         Ok(Host {
             device,
@@ -1549,10 +1555,10 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
         let adapter: IDXGIAdapter = factory.EnumWarpAdapter()?;
         let desc = adapter.cast::<IDXGIAdapter1>()?.GetDesc1()?;
         if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-            tracing::warn!(
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-dxgi-did-not-identify-the-warp-adapter",
+                {},
                 vendor = format_args!("{:#x}", desc.VendorId),
                 flags = format_args!("{:#x}", desc.Flags),
-                "DXGI did not identify the WARP adapter as software; refusing device"
             );
             return Err(windows::core::Error::from_hresult(
                 windows::Win32::Foundation::E_FAIL,
@@ -1988,9 +1994,12 @@ static FRESH_OPEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 fn fresh_open_line(frames: f64) {
     let [open, kept, closed] = [0, 1, 2].map(|i| FRESH_OPEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if open + kept + closed > 0.0 {
-        tracing::info!(
-            "new host lists for the title's lists left open per frame (VICTORY_FRESH_OPEN=0: closed at once): {open:.1}, \
-             {kept:.1} resets of the title found them so and had nothing to undo, {closed:.2} closed after all"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-new-host-lists-for-the-title-s",
+            {
+                "open" => format!("{:.1}", open),
+                "kept" => format!("{:.1}", kept),
+                "closed" => format!("{:.2}", closed),
+            },
         );
     }
 }
@@ -2269,12 +2278,7 @@ impl PlanePass {
         let pipeline = match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    steps,
-                    format = format.0,
-                    "no pipeline to draw a depth plane from its twin: such planes stay as they are"
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-pipeline-to-draw-a-depth-plane", {}, error = %e, steps, format = format.0,);
                 None
             }
         };
@@ -2367,7 +2371,7 @@ fn record_plane_pass(
             None => match plane_views(&host.device, plane, &twin, step) {
                 Ok(heap) => views.insert(heap).clone(),
                 Err(e) => {
-                    tracing::warn!(error = %e, "no descriptor heap for a depth-plane twin");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-descriptor-heap-for-a-depth-plane", {}, error = %e,);
                     return;
                 }
             },
@@ -3748,12 +3752,12 @@ impl CardPlan {
                 if crate::shadow::overlaps_gpu_readonly(at, len) {
                     let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
                     if n <= 16 || n.is_power_of_two() {
-                        tracing::warn!(
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-victory-gpu-ro-check-gpu-compare-saw",
+                            {},
                             hit = n,
                             piece = format_args!("{at:#x}..{:#x}", at + len),
                             declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
                             shadow = format_args!("{base:#x}+{shadow_len:#x}"),
-                            "VICTORY_GPU_RO_CHECK: GPU compare saw changed bytes inside a GPU-read-only region"
                         );
                     }
                 }
@@ -4565,7 +4569,7 @@ fn publish(handoff: Box<Handoff>) {
         if let Err(e) = std::thread::Builder::new().name("victory-send".into()).spawn(sender) {
             fail(format_args!("no thread to send prepared submissions (VICTORY_SUBMIT_SPLIT): {e}"));
         }
-        tracing::info!("submissions are sent by a thread of their own, the next one prepared meanwhile (VICTORY_SUBMIT_SPLIT)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-submissions-are-sent-by-a-thread-of", {});
     });
     EVER_PUBLISHED.store(true, Ordering::Relaxed);
     let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4986,16 +4990,22 @@ fn log_blame(frames: f64) {
         passes.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
         let passes: Vec<String> =
             passes.into_iter().take(5).map(|(shaders, n)| format!("{shaders} {:.1}x", n as f64 / frames)).collect();
-        tracing::info!(
-            "waited for flights, per frame: {:.1} ms in {:.2} waits for {kind} +{len:#x} (last at {at:#x}), in shader writes declared \
-             over {from:#x}+{size:#x} (declared per frame over a megabyte or more there, by shader: {}){}{why}",
-            us as f64 / 1e3 / frames,
-            n as f64 / frames,
-            passes.join(", "),
-            match (why.is_empty(), kind) {
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-waited-for-flights-per-frame-1-ms",
+            {
+                "value1" => format!("{:.1}", us as f64 / 1e3 / frames),
+                "value2" => format!("{:.2}", n as f64 / frames),
+                "kind" => (kind).to_string(),
+                "len" => format!("{:#x}", len),
+                "at" => format!("{:#x}", at),
+                "from" => format!("{:#x}", from),
+                "size" => format!("{:#x}", size),
+                "value3" => (passes.join(", ")).to_string(),
+                "value4" => (match (why.is_empty(), kind) {
                 (true, _) => "",
                 (_, "title memory changed under shader writes") => "; not put in under them: ",
                 _ => "; not done on the card: ",
+            }).to_string(),
+                "why" => (why).to_string(),
             },
         );
     }
@@ -5617,7 +5627,7 @@ fn late_helper() {
     };
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        tracing::warn!("no event for the thread that settles submissions sent ahead");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-event-for-the-thread-that-settles", {});
         return;
     };
     loop {
@@ -5669,22 +5679,15 @@ fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
-            tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-thread-to-settle-submissions-sent-ahead", {}, error = %e,);
         }
-        tracing::info!(
-            most = late_most(),
-            writes = late_writes(),
-            "submissions are sent to the card without a wait for each (VICTORY_LATE_WAIT=1)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-submissions-are-sent-to-the-card-without", {}, most = late_most(), writes = late_writes(),);
         if relay() {
             // Without it nothing would ever land.
             if let Err(e) = std::thread::Builder::new().name("victory-relay".into()).spawn(relay_worker) {
                 fail(format_args!("no thread to land submissions sent ahead (VICTORY_RELAY=1): {e}"));
             }
-            tracing::info!(
-                exact = relay_exact(),
-                "what shaders wrote is copied back by a thread of its own, beside the submitting thread (VICTORY_RELAY=1)"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-what-shaders-wrote-is-copied-back-by", {}, exact = relay_exact(),);
         }
     });
 }
@@ -5719,7 +5722,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             RELAY_IDLE_WAITS.fetch_add(1, Ordering::Relaxed);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(why, "a wait for landings found the line empty and its wait not met; given up (counted in idle waits)");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-a-wait-for-landings-found-the-line", {}, why,);
             }
             break;
         }
@@ -5799,7 +5802,7 @@ mod beside {
                 let fence: ID3D12Fence = match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
                     Ok(fence) => fence,
                     Err(e) => {
-                        tracing::warn!(error = %e, "no fence for fills beside submissions: they wait as before");
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-fence-for-fills-beside-submissions-they", {}, error = %e,);
                         return None;
                     }
                 };
@@ -5812,10 +5815,10 @@ mod beside {
                     }
                 });
                 if let Err(e) = spawned {
-                    tracing::warn!(error = %e, "no thread for fills beside submissions: they wait as before");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-thread-for-fills-beside-submissions-they", {}, error = %e,);
                     return None;
                 }
-                tracing::info!("fills of upload memory that wait for flights are made beside the submission (VICTORY_TEAM_FAST=1)");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-fills-of-upload-memory-that-wait-for", {});
                 Some(Beside {
                     fence,
                     jobs: Mutex::new(jobs),
@@ -5844,12 +5847,12 @@ mod beside {
         let fills = STATS[1].fetch_add(job.fills.len() as u64, Ordering::Relaxed) + job.fills.len() as u64;
         let waited = STATS[2].fetch_add(us, Ordering::Relaxed) + us;
         if jobs.is_power_of_two() || jobs.is_multiple_of(1000) {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-fills-made-beside-submissions",
+                {},
                 submissions = jobs,
                 fills,
                 waited_ms = waited / 1000,
                 last_ms = us / 1000,
-                "fills made beside submissions"
             );
         }
     }
@@ -6025,7 +6028,7 @@ fn relay_worker() {
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {
-                    tracing::info!(target, fence_us, "slow relay fence wait");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slow-relay-fence-wait", {}, target, fence_us,);
                 }
             }
         }
@@ -6134,129 +6137,123 @@ fn late_line(frames: f64) {
     }
     let sends: Vec<f64> = SEND_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if sends[0] > 0.0 || split_send() {
-        tracing::info!(
-            "the thread that sends prepared submissions, per frame (VICTORY_SUBMIT_SPLIT): {:.1} sent, it worked {:.1} ms, \
-             {:.1} of them waiting for landings; other submissions waited {:.1} ms for it",
-            sends[0],
-            sends[1] / 1000.0,
-            sends[2] / 1000.0,
-            sends[3] / 1000.0
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-thread-that-sends-prepared-submissions-per",
+            {
+                "value1" => format!("{:.1}", sends[0]),
+                "value2" => format!("{:.1}", sends[1] / 1000.0),
+                "value3" => format!("{:.1}", sends[2] / 1000.0),
+                "value4" => format!("{:.1}", sends[3] / 1000.0),
+            },
         );
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
-         settled for: a synchronous submission or present {:.1} (pages remapped under flights' writes {:.1}), the card had run them {:.1}, a wait for a memory value {:.1}, \
-         title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         a texture {:.1}), a step of ours {:.1}, {} lists in the air {:.1}, \
-         bottom-of-pipe writes (VICTORY_LATE_WAIT_WRITES=0) {:.1}, a blocking fence wait {:.1}; \
-         {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
-        s[0],
-        s[1],
-        if s[1] > 0.0 { s[11] / s[1] } else { 0.0 },
-        s[12] / 1000.0,
-        s[WHY_SYNC],
-        s[18],
-        s[WHY_CARD_DONE],
-        s[WHY_VALUE],
-        s[WHY_STALE],
-        s[WHY_READ],
-        s[15],
-        s[16],
-        s[17],
-        s[WHY_RUN],
-        late_most(),
-        s[WHY_MOST],
-        s[WHY_WRITES],
-        s[WHY_FENCE],
-        s[13],
-        s[14],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-submissions-sent-ahead-per-frame-1-in",
+        {
+            "value1" => format!("{:.1}", s[0]),
+            "value2" => format!("{:.1}", s[1]),
+            "value3" => format!("{:.1}", if s[1] > 0.0 { s[11] / s[1] } else { 0.0 }),
+            "value4" => format!("{:.1}", s[12] / 1000.0),
+            "value5" => format!("{:.1}", s[WHY_SYNC]),
+            "value6" => format!("{:.1}", s[18]),
+            "value7" => format!("{:.1}", s[WHY_CARD_DONE]),
+            "value8" => format!("{:.1}", s[WHY_VALUE]),
+            "value9" => format!("{:.1}", s[WHY_STALE]),
+            "value10" => format!("{:.1}", s[WHY_READ]),
+            "value11" => format!("{:.1}", s[15]),
+            "value12" => format!("{:.1}", s[16]),
+            "value13" => format!("{:.1}", s[17]),
+            "value14" => format!("{:.1}", s[WHY_RUN]),
+            "value15" => (late_most()).to_string(),
+            "value16" => format!("{:.1}", s[WHY_MOST]),
+            "value17" => format!("{:.1}", s[WHY_WRITES]),
+            "value18" => format!("{:.1}", s[WHY_FENCE]),
+            "value19" => format!("{:.1}", s[13]),
+            "value20" => format!("{:.1}", s[14]),
+        },
     );
     if send_free_first() {
         let f: Vec<f64> = FREE_FIRST.iter().map(|f| f.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-        tracing::info!(
-            "submissions cut in front of their first list that waits for flights, per frame (VICTORY_SEND_FREE_FIRST=1): {:.1},              {:.1} lists sent in front of {:.1}",
-            f[0],
-            f[1],
-            f[2]
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-submissions-cut-in-front-of-their-first",
+            {
+                "value1" => format!("{:.1}", f[0]),
+                "value2" => format!("{:.1}", f[1]),
+                "value3" => format!("{:.1}", f[2]),
+            },
         );
     }
     if cut_waiting_on() {
-        tracing::info!("joined submissions cut before a part that waits for flights, per frame (VICTORY_CUT_WAITING=1): {:.1}", s[19]);
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-joined-submissions-cut-before-a-part-that", {"value1" => format!("{:.1}", s[19])});
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
-        tracing::info!(
-            "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
-             the card had run them {:.1}, a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}, \
-             a reason with no place of its own: {:.1} and {:.1} (a wait that landed outside the WHY_ places above; \
-             they were counted in the total but never named until now)",
-            w[WHY_SYNC],
-            w[WHY_CARD_DONE],
-            w[WHY_VALUE],
-            w[WHY_STALE],
-            w[WHY_READ],
-            w[WHY_RUN],
-            w[WHY_MOST],
-            w[WHY_WRITES],
-            w[WHY_FENCE],
-            w[0],
-            w[1],
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-of-the-waiting-for-the-card-in",
+            {
+                "value1" => format!("{:.1}", w[WHY_SYNC]),
+                "value2" => format!("{:.1}", w[WHY_CARD_DONE]),
+                "value3" => format!("{:.1}", w[WHY_VALUE]),
+                "value4" => format!("{:.1}", w[WHY_STALE]),
+                "value5" => format!("{:.1}", w[WHY_READ]),
+                "value6" => format!("{:.1}", w[WHY_RUN]),
+                "value7" => format!("{:.1}", w[WHY_MOST]),
+                "value8" => format!("{:.1}", w[WHY_WRITES]),
+                "value9" => format!("{:.1}", w[WHY_FENCE]),
+                "value10" => format!("{:.1}", w[0]),
+                "value11" => format!("{:.1}", w[1]),
+            },
         );
         let reads: Vec<f64> = READ_WAITED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         let named: f64 = reads.iter().sum();
-        tracing::info!(
-            "of the title memory read wait, per frame, by what was read: {} ({} in all, against {:.1} ms for why read)",
-            READ_KINDS
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-of-the-title-memory-read-wait-per",
+            {
+                "value1" => (READ_KINDS
                 .iter()
                 .zip(&reads)
                 .map(|(name, ms)| format!("{name} {ms:.1} ms"))
                 .collect::<Vec<_>>()
-                .join(", "),
-            format!("{named:.1} ms"),
-            w[WHY_READ],
+                .join(", ")).to_string(),
+                "value2" => (format!("{named:.1} ms")).to_string(),
+                "value3" => format!("{:.1}", w[WHY_READ]),
+            },
         );
     }
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-        tracing::info!(
-            "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
-             beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
-             fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
-             \"settles\" above are waits of other threads for it)",
-            r[1],
-            r[0],
-            r[2] / 1000.0,
-            r[3] / 1000.0,
-            r[4] / 1000.0,
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-relay-per-frame-victory-relay-1",
+            {
+                "value1" => format!("{:.1}", r[1]),
+                "value2" => format!("{:.1}", r[0]),
+                "value3" => format!("{:.1}", r[2] / 1000.0),
+                "value4" => format!("{:.1}", r[3] / 1000.0),
+                "value5" => format!("{:.1}", r[4] / 1000.0),
+            },
         );
         let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
         if idle > 0 {
-            tracing::info!("waits for landings given up with nothing left to land: {idle} since the start");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-waits-for-landings-given-up-with-nothing", {"idle" => (idle).to_string()});
         }
         if send::own() {
             let private_mib = crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20;
             if private_mib != 0 {
-                tracing::info!(private_mib, "CPU mirrors in pageable process memory");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-cpu-mirrors-in-pageable-process-memory", {}, private_mib,);
             }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-            tracing::info!(
-                "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
-                 taking them out of the CPU sides",
-                t[0] / (1 << 20) as f64,
-                t[1],
-                t[2],
-                t[3] / 1000.0,
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-bytes-of-submissions-own-sent-up-per",
+                {
+                    "value1" => format!("{:.1}", t[0] / (1 << 20) as f64),
+                    "value2" => format!("{:.0}", t[1]),
+                    "value3" => format!("{:.0}", t[2]),
+                    "value4" => format!("{:.2}", t[3] / 1000.0),
+                },
             );
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
-            tracing::info!(
-                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
-                t[0],
-                t[1],
-                t[2],
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-fetched-pieces-checked-per-frame-victory-fetch",
+                {
+                    "value1" => format!("{:.1}", t[0]),
+                    "value2" => format!("{:.2}", t[1]),
+                    "value3" => format!("{:.2}", t[2]),
+                },
             );
         }
     }
@@ -6264,17 +6261,16 @@ fn late_line(frames: f64) {
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let constants = place::CONSTANTS.swap(0, Ordering::Relaxed) as f64 / frames;
-        tracing::info!(
-            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out \
-             of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} constants read in place; {:.2} fills \
-             that took a copy's bytes (VICTORY_FORWARD_PLACED={})",
-            t[0],
-            t[1] / 1024.0,
-            t[2],
-            t[3],
-            constants,
-            t[4],
-            u8::from(place::forward_on()),
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-title-buffer-copies-at-their-place-in",
+            {
+                "value1" => format!("{:.1}", t[0]),
+                "value2" => format!("{:.1}", t[1] / 1024.0),
+                "value3" => format!("{:.1}", t[2]),
+                "value4" => format!("{:.2}", t[3]),
+                "constants" => format!("{:.1}", constants),
+                "value6" => format!("{:.2}", t[4]),
+                "value7" => (u8::from(place::forward_on())).to_string(),
+            },
         );
     }
     place::log_narrow(frames);
@@ -6289,10 +6285,12 @@ fn late_line(frames: f64) {
     fill_wait::log(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
-        tracing::info!(
-            "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
-            bytes / (1 << 20) as f64
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-title-bytes-put-in-under-flights-shader",
+            {
+                "pages" => format!("{:.0}", pages),
+                "runs" => format!("{:.0}", runs),
+                "value1" => format!("{:.2}", bytes / (1 << 20) as f64),
+            },
         );
     }
 }
@@ -6313,6 +6311,7 @@ mod lazy;
 mod membench;
 pub(crate) mod gaps;
 mod menu;
+mod overlay;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
@@ -6542,12 +6541,12 @@ fn read_backs(list: &HostList) {
             if walls_trace() && *rows == 1 && *row <= 96 {
                 let mut values = [0f32; 24];
                 std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-walls-trace-a-read-back-lands-in",
+                    {},
                     frame = crate::frame::current(),
                     to = format_args!("{:#x}", *at),
                     bytes = *row,
                     values = ?&values[..*row / 4],
-                    "walls trace: a read-back lands in title memory"
                 );
             }
         }
@@ -6654,7 +6653,7 @@ impl Host {
             let mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(mesh, "host mesh shader support");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-mesh-shader-support", {}, mesh,);
             mesh
         })
     }
@@ -6675,7 +6674,7 @@ impl Host {
                     .is_ok()
             };
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
-            tracing::info!(supported, "host depth bounds support");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-depth-bounds-support", {}, supported,);
             supported
         })
     }
@@ -6722,7 +6721,7 @@ impl Host {
                 Some(prelude)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no host list for a prelude");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-host-list-for-a-prelude", {}, error = %e,);
                 None
             }
         }
@@ -6827,7 +6826,7 @@ impl Host {
             .as_ref()?;
         WATCH.call_once(|| {
             if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
-                tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-thread-for-the-card-s-clock", {}, error = %e,);
             }
         });
         Some(clock)
@@ -6871,7 +6870,7 @@ impl Host {
                 Some(())
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no host copies in the card's memory: the compare could not be made");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-host-copies-in-the-card-s", {}, error = %e,);
                 None
             }
         })
@@ -7561,7 +7560,7 @@ impl Host {
                     })()
                 };
                 made.inspect_err(|e| {
-                    tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-copy-queue-what-shaders-wrote-to", {}, error = %e,);
                 })
                 .ok()
             })
@@ -8111,7 +8110,8 @@ impl Host {
             let finished = Instant::now();
             let total = finished.duration_since(landing);
             if total >= Duration::from_millis(5) {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slow-relay-landing",
+                    {},
                     items = item_count,
                     last_flight = last,
                     total_us = total.as_micros() as u64,
@@ -8120,7 +8120,6 @@ impl Host {
                     publish_us = total.saturating_sub(copy_back_time).as_micros() as u64,
                     retire_us = retire_time.as_micros() as u64,
                     line_update_us = finished.duration_since(line_started).as_micros() as u64,
-                    "slow relay landing"
                 );
             }
         }
@@ -8604,7 +8603,7 @@ impl Host {
                             stood(waiting);
                             working(true);
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-submissions-sent-ahead-not-waited-for", {}, error = %e,),
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -9260,7 +9259,7 @@ impl Host {
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-host-submission-not-waited-for", {}, error = %e,),
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -9282,9 +9281,9 @@ impl Host {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
-                tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-slow-host-list", {}, ms = started.elapsed().as_millis(), commands,);
                 for (ms, op) in runs[i].slowest(frequency, 6) {
-                    tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-slow-list-command-ms-1-ms-op", {"ms" => format!("{:.1}", ms), "op" => (op).to_string()});
                 }
             }
             let _ = (i, started);
@@ -9310,7 +9309,7 @@ impl Host {
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
-            tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-slow-host-submission", {}, ms = gpu.as_millis(), lists = runs.len(), ?pipelines,);
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -9554,7 +9553,7 @@ impl Host {
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
-                    tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-d3d12-text", {"text" => (text).to_string()}, id = m.ID.0, severity = m.Severity.0,);
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -11805,7 +11804,7 @@ impl Drop for SubmissionTiming {
         let total_us = self.start.elapsed().as_micros() as u64;
         if total_us >= 10_000 {
             self.next("");
-            tracing::info!(lists = self.lists, parts = self.parts, total_us, phases_us = ?self.phases, "slow host submission");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slow-host-submission", {}, lists = self.lists, parts = self.parts, total_us, phases_us = ?self.phases,);
         }
     }
 }
@@ -11847,60 +11846,60 @@ fn submit_split_line(frames: f64) {
     if all + after <= 0.0 {
         return;
     }
-    tracing::info!(
-        "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
-         finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads, {:.1} one at a time in {:.0} \
-         before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
-         in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
-         submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
-         swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
-         reset and given back)",
-        ms[0],
-        ms[8],
-        ms[1],
-        ms[2],
-        ms[6],
-        f[0],
-        f[1],
-        f[2],
-        f[3],
-        ms[9],
-        ms[10] * 1e6,
-        ms[7],
-        ms[3],
-        ms[4],
-        ms[5],
-        if crate::watch::light() { "on" } else { "off" },
-        ms[11],
-        ms[12],
-        ms[13],
-        ms[14],
-        ms[15],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-preparing-per-frame-the-submitting-thread-all",
+        {
+            "all" => format!("{:.1}", all),
+            "value1" => format!("{:.1}", ms[0]),
+            "value2" => format!("{:.1}", ms[8]),
+            "value3" => format!("{:.1}", ms[1]),
+            "value4" => format!("{:.1}", ms[2]),
+            "value5" => format!("{:.1}", ms[6]),
+            "value6" => format!("{:.0}", f[0]),
+            "value7" => format!("{:.0}", f[1]),
+            "value8" => format!("{:.0}", f[2]),
+            "value9" => format!("{:.0}", f[3]),
+            "value10" => format!("{:.1}", ms[9]),
+            "value11" => format!("{:.0}", ms[10] * 1e6),
+            "value12" => format!("{:.1}", ms[7]),
+            "value13" => format!("{:.1}", ms[3]),
+            "value14" => format!("{:.1}", ms[4]),
+            "value15" => format!("{:.1}", ms[5]),
+            "value16" => (if crate::watch::light() { "on" } else { "off" }).to_string(),
+            "value17" => format!("{:.1}", ms[11]),
+            "value18" => format!("{:.1}", ms[12]),
+            "value19" => format!("{:.1}", ms[13]),
+            "value20" => format!("{:.1}", ms[14]),
+            "value21" => format!("{:.1}", ms[15]),
+            "after" => format!("{:.1}", after),
+        },
     );
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
-        tracing::info!(
-            "the submissions' asking begun beside their first steps, per frame (VICTORY_ASK_FIRST=1): {begun:.1}, {made_again:.1} \
-             made again after flights were waited for, {more:.1} asked for more where it was made before"
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-submissions-asking-begun-beside-their-first",
+            {
+                "begun" => format!("{:.1}", begun),
+                "made_again" => format!("{:.1}", made_again),
+                "more" => format!("{:.1}", more),
+            },
         );
     }
     let sent: Vec<f64> = SEND_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     if sent.iter().any(|&ms| ms > 0.0) {
-        tracing::info!(
-            "the sending thread's part of the preparing per frame (VICTORY_SUBMIT_SPLIT): {:.1} ms recording what goes up to copies in \
-             the card's memory, {:.1} ms until the heaps' records were made (and the slots after them), {:.1} ms putting the lists on \
-             the queue",
-            sent[4],
-            sent[15],
-            sent[5],
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-sending-thread-s-part-of-the",
+            {
+                "value1" => format!("{:.1}", sent[4]),
+                "value2" => format!("{:.1}", sent[15]),
+                "value3" => format!("{:.1}", sent[5]),
+            },
         );
     }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
-        tracing::info!(
-            "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=1): {first:.1}, and \
-             {again:.1} begun again after a wait for flights"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-heaps-records-begun-as-a-submission",
+            {
+                "first" => format!("{:.1}", first),
+                "again" => format!("{:.1}", again),
+            },
         );
     }
 }
@@ -11913,61 +11912,61 @@ fn split_line(frames: f64) {
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     if e[0] > 0.0 {
-        tracing::info!(
-            "asked early by a thread of its own per frame: {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
-            e[0],
-            e[1] / 1e3
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-asked-early-by-a-thread-of-its",
+            {
+                "value1" => format!("{:.0}", e[0]),
+                "value2" => format!("{:.1}", e[1] / 1e3),
+            },
         );
     }
     let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "refreshes in front of submissions per frame: {:.2} ms sifting, {:.2} asking the write watch ahead over {:.0} ranges, {:.2}          copying on the threads (VICTORY_FRONT_SIFT is {})",
-        r[0] / 1e6,
-        r[1] / 1e6,
-        r[3],
-        r[2] / 1e6,
-        if front_sift() { "on" } else { "off" },
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-refreshes-in-front-of-submissions-per-frame",
+        {
+            "value1" => format!("{:.2}", r[0] / 1e6),
+            "value2" => format!("{:.2}", r[1] / 1e6),
+            "value3" => format!("{:.0}", r[3]),
+            "value4" => format!("{:.2}", r[2] / 1e6),
+            "value5" => (if front_sift() { "on" } else { "off" }).to_string(),
+        },
     );
-    tracing::info!(
-        "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
-         written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
-         bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
-         waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
-        a[0],
-        a[1] / 1024.0,
-        a[11] / 1e6,
-        a[12],
-        a[10],
-        a[9],
-        a[2],
-        a[3],
-        a[4],
-        a[5],
-        a[6],
-        a[7] / 1e6,
-        a[8] / 1e6,
-        s[0] / 1048576.0,
-        s[1] / 1048576.0,
-        s[2] / 1048576.0,
-        s[3],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-asking-about-title-memory-per-frame-all",
+        {
+            "value1" => format!("{:.0}", a[0]),
+            "value2" => format!("{:.0}", a[1] / 1024.0),
+            "value3" => format!("{:.1}", a[11] / 1e6),
+            "value4" => format!("{:.0}", a[12]),
+            "value5" => format!("{:.0}", a[10]),
+            "value6" => format!("{:.0}", a[9]),
+            "value7" => format!("{:.0}", a[2]),
+            "value8" => format!("{:.0}", a[3]),
+            "value9" => format!("{:.0}", a[4]),
+            "value10" => format!("{:.0}", a[5]),
+            "value11" => format!("{:.0}", a[6]),
+            "value12" => format!("{:.1}", a[7] / 1e6),
+            "value13" => format!("{:.1}", a[8] / 1e6),
+            "value14" => format!("{:.1}", s[0] / 1048576.0),
+            "value15" => format!("{:.1}", s[1] / 1048576.0),
+            "value16" => format!("{:.1}", s[2] / 1048576.0),
+            "value17" => format!("{:.0}", s[3]),
+        },
     );
-    tracing::info!(
-        "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close (or submission)",
-        h[0],
-        h[1],
-        h[2],
-        aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-pass-over-the-heap-s-views",
+        {
+            "value1" => format!("{:.1}", h[0]),
+            "value2" => format!("{:.1}", h[1]),
+            "value3" => format!("{:.1}", h[2]),
+            "value4" => format!("{:.1}", aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames),
+        },
     );
     let r: Vec<f64> = AMONG.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "refreshes among the steps per frame, flushes of many: {:.2} ms sifting, {:.2} asking the write watch ahead over {:.0}          ranges, {:.2} copying on the threads (VICTORY_FLUSH_SIFT is {})",
-        r[0] / 1e6,
-        r[1] / 1e6,
-        r[3],
-        r[2] / 1e6,
-        if flush_sift() { "on" } else { "off" },
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-refreshes-among-the-steps-per-frame-flushes",
+        {
+            "value1" => format!("{:.2}", r[0] / 1e6),
+            "value2" => format!("{:.2}", r[1] / 1e6),
+            "value3" => format!("{:.0}", r[3]),
+            "value4" => format!("{:.2}", r[2] / 1e6),
+            "value5" => (if flush_sift() { "on" } else { "off" }).to_string(),
+        },
     );
 }
 
@@ -13367,7 +13366,7 @@ impl Host {
                 buffer
             }
             Err(e) => {
-                tracing::warn!(error = %e, size, "no read-back buffer");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-read-back-buffer", {}, error = %e, size,);
                 None
             }
         }
@@ -13397,19 +13396,14 @@ impl Host {
         if freed > 0 && made.is_ok() {
             let times = UPLOAD_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
             if times.is_power_of_two() {
-                tracing::warn!(
-                    size,
-                    freed_mb = freed >> 20,
-                    times,
-                    "an upload buffer refused for want of memory (0x8007000E) was made once the spares were freed"
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-an-upload-buffer-refused-for-want-of", {}, size, freed_mb = freed >> 20, times,);
             }
         }
         match made {
             Ok(made) => Some(made),
             Err(e) => {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-upload-buffer", {}, error = %e, size,);
                 None
             }
         }
@@ -13487,7 +13481,7 @@ impl Host {
                     .is_ok()
             };
             let discrete = ok && !arch.UMA.as_bool();
-            tracing::info!(discrete, "write-back scratch default");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-write-back-scratch-default", {}, discrete,);
             discrete
         })
     }
@@ -13546,7 +13540,7 @@ impl Host {
                 Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
             }
             Err(e) => {
-                tracing::debug!(error = %e, size, "write-back upload buffer failed; falling back to upload heap");
+                victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-host-write-back-upload-buffer-failed-falling-back", {}, error = %e, size,);
                 Err(e)
             }
         }
@@ -13561,7 +13555,7 @@ impl Host {
             match self.writeback_upload_buffer(size) {
                 Ok((buffer, data)) => return Some((buffer, data, true)),
                 Err(e) if matches!(e.code(), E_INVALIDARG | E_NOTIMPL | DXGI_ERROR_UNSUPPORTED) => {
-                    tracing::warn!(error = %e, "write-back upload memory unsupported; using upload heap");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-write-back-upload-memory-unsupported-using-upload", {}, error = %e,);
                     WB_OK.store(false, Ordering::Relaxed);
                 }
                 Err(_) => {}
@@ -13699,16 +13693,16 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
-    tracing::info!(
-        target: "victory_gpu::frame_times",
-        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
-        intervals.len(),
-        at(0.5),
-        at(0.95),
-        at(0.99),
-        intervals[intervals.len() - 1],
-        over(50.0),
-        over(100.0)
+    victory_i18n::log!(target: "victory_gpu::frame_times", tracing::Level::INFO, "log-gpu-host-frame-times-frames-median-1-ms-p95",
+        {
+            "value1" => (intervals.len()).to_string(),
+            "value2" => format!("{:.1}", at(0.5)),
+            "value3" => format!("{:.1}", at(0.95)),
+            "value4" => format!("{:.1}", at(0.99)),
+            "value5" => format!("{:.1}", intervals[intervals.len() - 1]),
+            "value6" => (over(50.0)).to_string(),
+            "value7" => (over(100.0)).to_string(),
+        },
     );
     intervals.clear();
 }
@@ -13785,14 +13779,16 @@ impl FrameTimes {
         sorted.sort_unstable();
         let tenth = |i: usize| f64::from(sorted[i]) / 10.0;
         let list: Vec<String> = each.iter().map(u32::to_string).collect();
-        tracing::info!(
-            target: "victory_gpu::framelog",
-            "frame times: {} frames in {seconds:.1} s ({lost} not kept): shortest {:.1} ms, median {:.1}, longest {:.1}; each (0.1 ms): {}",
-            each.len(),
-            tenth(0),
-            tenth(sorted.len() / 2),
-            tenth(sorted.len() - 1),
-            list.join(" ")
+        victory_i18n::log!(target: "victory_gpu::framelog", tracing::Level::INFO, "log-gpu-host-frame-times-frames-in-seconds-1-s",
+            {
+                "value1" => (each.len()).to_string(),
+                "seconds" => format!("{:.1}", seconds),
+                "lost" => (lost).to_string(),
+                "value2" => format!("{:.1}", tenth(0)),
+                "value3" => format!("{:.1}", tenth(sorted.len() / 2)),
+                "value4" => format!("{:.1}", tenth(sorted.len() - 1)),
+                "value5" => (list.join(" ")).to_string(),
+            },
         );
     }
 }
@@ -13831,11 +13827,28 @@ impl Meter {
         if w.attempts == 0 { return; }
         self.window += 1;
         let window = self.window;
-        tracing::info!("present budget: window={window} intervals={} elapsed_ns={} over_60hz={} over_30hz={} attempts={} refused_attempts={} retried={} accepted={} status={} failed={}",
-            w.intervals, w.elapsed_ns, w.over_60hz, w.over_30hz, w.attempts, w.refused_attempts,
-            w.retried, w.accepted, w.status, w.failed);
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-present-budget-window-window-intervals-elapsed-ns",
+            {
+                "window" => (window).to_string(),
+                "value1" => (w.intervals).to_string(),
+                "value2" => (w.elapsed_ns).to_string(),
+                "value3" => (w.over_60hz).to_string(),
+                "value4" => (w.over_30hz).to_string(),
+                "value5" => (w.attempts).to_string(),
+                "value6" => (w.refused_attempts).to_string(),
+                "value7" => (w.retried).to_string(),
+                "value8" => (w.accepted).to_string(),
+                "value9" => (w.status).to_string(),
+                "value10" => (w.failed).to_string(),
+            },
+        );
         if let Some(samples) = &mut self.samples {
-            tracing::info!("present intervals ns: window={window} {samples:?}");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-present-intervals-ns-window-window-samples",
+                {
+                    "window" => (window).to_string(),
+                    "samples" => format!("{:?}", samples),
+                },
+            );
             samples.clear();
         }
     }
@@ -13849,7 +13862,7 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>) {
         crate::pipeline::presented();
         #[cfg(feature = "diagnostics")]
-        tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
+        victory_i18n::log!(target: "victory_gpu::frame", tracing::Level::DEBUG, "log-gpu-host-present", {}, token = crate::frame::current(),);
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         // Launch time as the player sees it: from the process's creation,
@@ -13869,7 +13882,7 @@ impl Meter {
             let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
             if ok {
                 let ms = ticks(now).saturating_sub(ticks(created)) / 10_000;
-                tracing::info!(ms, "first frame presented");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-first-frame-presented", {}, ms,);
             }
         });
         self.frames += 1;
@@ -13883,7 +13896,7 @@ impl Meter {
         if let Some(log) = &mut self.frame_log
             && let Err(error) = log.present(now, crate::draw::drawn())
         {
-            tracing::warn!(%error, "stopped writing frame CSV");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-stopped-writing-frame-csv", {}, %error,);
             self.frame_log = None;
         }
         let elapsed_frame = now - self.last;
@@ -13909,11 +13922,11 @@ impl Meter {
         });
         if *TRACE_MEMORY {
             let (resident, committed) = panel::process_memory();
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-frame-memory-sample",
+                {},
                 process_resident_mib = resident >> 20,
                 process_commit_mib = committed >> 20,
                 physical_free_mib = crate::residency::physical_free() >> 20,
-                "frame memory sample"
             );
             if let Some(host) = host() {
                 host.log_video_memory("with the frame memory sample");
@@ -13944,8 +13957,13 @@ impl Meter {
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
-        tracing::info!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-indirect-mesh-dispatches-the-largest-group-count",
+            {
+                "mesh_largest" => (mesh_largest).to_string(),
+                "mesh_groups" => format!("{:.0}", mesh_groups),
+                "refused" => format!("{:.2}", refused),
+                "biggest" => (biggest).to_string(),
+            },
         );
         crate::indirect::merge::line(frames);
         upq::line(frames);
@@ -13972,12 +13990,15 @@ impl Meter {
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if passes + compares + wc_left + gpu_ro_left > 0.0 {
-                tracing::info!(
-                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
-                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
-                    if rehash_runs() { "on" } else { "off" }
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-our-passes-over-copies-in-the-card",
+                    {
+                        "passes" => format!("{:.0}", passes),
+                        "pieces" => format!("{:.0}", pieces),
+                        "value1" => (if rehash_runs() { "on" } else { "off" }).to_string(),
+                        "compares" => format!("{:.0}", compares),
+                        "wc_left" => format!("{:.1}", wc_left),
+                        "gpu_ro_left" => format!("{:.1}", gpu_ro_left),
+                    },
                 );
             }
         }
@@ -13985,10 +14006,13 @@ impl Meter {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             if all >= 1.0 {
-                tracing::info!(
-                    "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
-                     is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-texture-refreshes-per-frame-all-threads-all",
+                    {
+                        "all" => format!("{:.1}", all),
+                        "own" => format!("{:.1}", own),
+                        "asking" => format!("{:.1}", asking),
+                        "still" => format!("{:.1}", still),
+                    },
                 );
             }
             let [cpu_us, cpu_bytes, cpu_textures] =
@@ -14004,46 +14028,54 @@ impl Meter {
                 })
                 .collect();
             if cpu_bytes + card_bytes > 0.0 {
-                tracing::info!(
-                    "texture detiling per frame: on the PC {:.2} ms for {:.1} MB ({cpu_textures:.1} textures); on the card \
-                     (VICTORY_GPU_DETILE={}) {card_textures:.1} textures in {card_dispatches:.0} dispatches, the PC copying \
-                     {:.1} MB as laid out in {:.2} ms, {card_made:.1} stagings made for the card, {card_refused:.1} refused; \
-                     MB by swizzle mode: {}",
-                    cpu_us / 1e3,
-                    cpu_bytes / 1e6,
-                    std::env::var("VICTORY_GPU_DETILE").unwrap_or_else(|_| "0".into()),
-                    card_bytes / 1e6,
-                    card_us / 1e3,
-                    modes.join(", ")
+                victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-texture-detiling-per-frame-on-the-pc",
+                    {
+                        "value1" => format!("{:.2}", cpu_us / 1e3),
+                        "value2" => format!("{:.1}", cpu_bytes / 1e6),
+                        "cpu_textures" => format!("{:.1}", cpu_textures),
+                        "value3" => (std::env::var("VICTORY_GPU_DETILE").unwrap_or_else(|_| "0".into())).to_string(),
+                        "card_textures" => format!("{:.1}", card_textures),
+                        "card_dispatches" => format!("{:.0}", card_dispatches),
+                        "value4" => format!("{:.1}", card_bytes / 1e6),
+                        "value5" => format!("{:.2}", card_us / 1e3),
+                        "card_made" => format!("{:.1}", card_made),
+                        "card_refused" => format!("{:.1}", card_refused),
+                        "value6" => (modes.join(", ")).to_string(),
+                    },
                 );
             }
             let [through, left, filled, short] =
                 [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left + filled > 0.0 {
-                tracing::info!(
-                    "texture refreshes that did not wait for title memory to hold still, per frame (VICTORY_TEXTURE_NO_WAIT=1): \
-                     {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
-                     {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
-                     with less than was mapped (looked at again)"
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-texture-refreshes-that-did-not-wait-for",
+                    {
+                        "through" => format!("{:.1}", through),
+                        "left" => format!("{:.1}", left),
+                        "filled" => format!("{:.1}", filled),
+                        "short" => format!("{:.1}", short),
+                    },
                 );
             }
             let [read, waited] =
                 [0, 1].map(|i| crate::texture::EXACT_UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if read + waited > 0.0 {
-                tracing::info!(
-                    "exact texture refreshes (uploads before a bake) that found title memory being remapped, per frame: \
-                     {read:.1} read whole through the kernel without waiting, {waited:.1} waited (a page was not there) \
-                     (VICTORY_EXACT_NO_WAIT=0: all wait)"
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-exact-texture-refreshes-uploads-before-a-bake",
+                    {
+                        "read" => format!("{:.1}", read),
+                        "waited" => format!("{:.1}", waited),
+                    },
                 );
             }
         }
         {
             let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if copies > 0.0 {
-                tracing::info!(
-                    "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
-                     (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
-                    if join_copies() { "on" } else { "off" }
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-title-buffer-copies-recorded-per-frame-copies",
+                    {
+                        "copies" => format!("{:.0}", copies),
+                        "joined" => format!("{:.0}", joined),
+                        "value1" => (if join_copies() { "on" } else { "off" }).to_string(),
+                    },
                 );
             }
         }
@@ -14071,9 +14103,10 @@ impl Meter {
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
-            tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-placed-texture-views-writes-of-another-view",
+                {
+                    "value1" => (crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)).to_string(),
+                },
             );
             crate::tiles::status();
             {
@@ -14081,45 +14114,61 @@ impl Meter {
                     [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
-                tracing::info!(
-                    "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest not uploaded yet written \
-                     {oldest} frames ago), {away} waiting for their memory, {partly} uploaded in part, {again} uploaded whole and \
-                     waiting to be looked at again; since the start: {} slots found uploaded already by \
-                     the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
-                     as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
-                     {} ranges of memory mapped, unmapped or written under texture views ({} evicted from history), {} slots made due by them, \
-                     {} made slots found unmapped and made null",
-                    crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
-                    crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
-                    crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-textures-picked-by-index-the-queue-queued",
+                    {
+                        "queued" => (queued).to_string(),
+                        "due" => (due).to_string(),
+                        "oldest" => (oldest).to_string(),
+                        "away" => (away).to_string(),
+                        "partly" => (partly).to_string(),
+                        "again" => (again).to_string(),
+                        "value1" => (crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed)).to_string(),
+                        "value2" => (crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed)).to_string(),
+                        "value3" => (crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed)).to_string(),
+                        "parts" => (parts).to_string(),
+                        "tails" => (tails).to_string(),
+                        "same" => (same).to_string(),
+                        "value4" => (crate::descriptor::host::STALE[0].load(Ordering::Relaxed)).to_string(),
+                        "value5" => (crate::descriptor::host::STALE[1].load(Ordering::Relaxed)).to_string(),
+                        "value6" => (crate::descriptor::host::STALE[2].load(Ordering::Relaxed)).to_string(),
+                        "value7" => (crate::descriptor::host::STALE[3].load(Ordering::Relaxed)).to_string(),
+                        "value8" => (crate::descriptor::host::STALE[4].load(Ordering::Relaxed)).to_string(),
+                    },
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
-                    tracing::info!(
-                        "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
-                         card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB; {effective} MB after face headroom, {filled} MB in texture \
-                         copies): {}",
-                        line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < effective { "room" } else { "no room, new textures wait" }
+                    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-texture-queue-s-room-used-mb",
+                        {
+                            "used" => (used).to_string(),
+                            "blocks" => (blocks).to_string(),
+                            "buffers" => (buffers).to_string(),
+                            "targets" => (targets).to_string(),
+                            "weighed" => (weighed).to_string(),
+                            "line" => (line).to_string(),
+                            "value1" => format!("{:.1}", line as f64 * 100.0 / budget.max(1) as f64),
+                            "budget" => (budget).to_string(),
+                            "effective" => (effective).to_string(),
+                            "filled" => (filled).to_string(),
+                            "value2" => (if weighed < effective { "room" } else { "no room, new textures wait" }).to_string(),
+                        },
                     );
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
                 let [allow, explicit, no_memory, allowance_off, filled, whole] =
                     crate::resource::first_upload_reasons();
-                tracing::info!(
-                    "first host textures admitted just over the room line in the last 5 seconds: {first_full}; \
-                     first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
-                     {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-first-host-textures-admitted-just-over-the",
+                    {
+                        "first_full" => (first_full).to_string(),
+                        "allow" => (allow).to_string(),
+                        "explicit" => (explicit).to_string(),
+                        "no_memory" => (no_memory).to_string(),
+                        "allowance_off" => (allowance_off).to_string(),
+                        "filled" => (filled).to_string(),
+                        "whole" => (whole).to_string(),
+                    },
                 );
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
@@ -14129,64 +14178,71 @@ impl Meter {
                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if all > 0 {
-                    tracing::info!(
-                        "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \
-                         again at slots uploaded whole, {mapped} ms asking what of a texture's memory is mapped, {same} ms asking \
-                         whether a host copy holds what memory holds, {made} ms making host copies (creation and residency), \
-                         {views} ms making the slots' views, {staged} ms staging uploads, {} ms the rest; uploaded since the start: \
-                         {} textures, {} MB",
-                        all.saturating_sub(looks + mapped + same + staged + made + views),
-                        crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
-                        crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-pass-over-textures-picked-by-index",
+                        {
+                            "all" => (all).to_string(),
+                            "looks" => (looks).to_string(),
+                            "mapped" => (mapped).to_string(),
+                            "same" => (same).to_string(),
+                            "made" => (made).to_string(),
+                            "views" => (views).to_string(),
+                            "staged" => (staged).to_string(),
+                            "value1" => (all.saturating_sub(looks + mapped + same + staged + made + views)).to_string(),
+                            "value2" => (crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed)).to_string(),
+                            "value3" => (crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20).to_string(),
+                        },
                     );
                 }
                 let served = crate::descriptor::host::SERVED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if served[0] + served[3] > 0 {
-                    tracing::info!(
-                        "textures picked by index served for the first time in the last 5 seconds: {} at their first look, \
-                         {:.1} frames after they were due ({} at most: the pass's own lateness), {} after their memory was \
-                         found not there, {:.1} frames after their write ({} at most)",
-                        served[0],
-                        served[1] as f64 / served[0].max(1) as f64,
-                        served[2],
-                        served[3],
-                        served[4] as f64 / served[3].max(1) as f64,
-                        served[5]
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-textures-picked-by-index-served-for-the",
+                        {
+                            "value1" => (served[0]).to_string(),
+                            "value2" => format!("{:.1}", served[1] as f64 / served[0].max(1) as f64),
+                            "value3" => (served[2]).to_string(),
+                            "value4" => (served[3]).to_string(),
+                            "value5" => format!("{:.1}", served[4] as f64 / served[3].max(1) as f64),
+                            "value6" => (served[5]).to_string(),
+                        },
                     );
                 }
                 if all > 0 || parts[7] > 0 {
                     let [queue, records, prints, ahead, shown, whole, checks, before] = parts;
                     let [n_frame, n_early, n_bake, t_frame, t_early, t_bake, at_time, at_bytes] = passes;
-                    tracing::info!(
-                        "the pass over textures picked by index, its rest in the last 5 seconds: {queue} ms telling the queue \
-                         what came of each slot, {records} ms reading the slots' records, {prints} ms fingerprints after uploads \
-                         and looks that found the host copy the same, {ahead} ms handing first uploads to the copy queue ahead, \
-                         {shown} ms slots shown after their upload, flipped or made at once, {whole} ms asking whether a staged \
-                         texture's memory is all there, {checks} ms other checks, {} ms not told apart; waited for locks: the \
-                         queue's {} ms by the pass ({} ms by other threads), the views' {} ms by the pass ({} ms by other threads); \
-                         {before} ms before the passes' loops (not in the line above); passes: {n_frame} the frame's ({} ms), \
-                         {n_early} early ({} ms), {n_bake} before bakes ({} ms), {at_time} stopped at their time, {at_bytes} at their \
-                         bytes; slots taken {}: {} looked at again and unchanged, {} memory not there, {} no more of it there, \
-                         {} nothing to bring up to date, {} held back for room, {} the same as their host copy, {} uploaded \
-                         ahead, {} uploaded in the pass's list, {} read through tables",
-                        rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks),
-                        waits[0],
-                        waits[1],
-                        waits[2],
-                        waits[3],
-                        t_frame / 1_000_000,
-                        t_early / 1_000_000,
-                        t_bake / 1_000_000,
-                        slots[0],
-                        slots[1],
-                        slots[2],
-                        slots[3],
-                        slots[4],
-                        slots[5],
-                        slots[6],
-                        slots[7],
-                        slots[8],
-                        slots[9],
+                    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-pass-over-textures-picked-by-index",
+                        {
+                            "queue" => (queue).to_string(),
+                            "records" => (records).to_string(),
+                            "prints" => (prints).to_string(),
+                            "ahead" => (ahead).to_string(),
+                            "shown" => (shown).to_string(),
+                            "whole" => (whole).to_string(),
+                            "checks" => (checks).to_string(),
+                            "value1" => (rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks)).to_string(),
+                            "value2" => (waits[0]).to_string(),
+                            "value3" => (waits[1]).to_string(),
+                            "value4" => (waits[2]).to_string(),
+                            "value5" => (waits[3]).to_string(),
+                            "before" => (before).to_string(),
+                            "n_frame" => (n_frame).to_string(),
+                            "value6" => (t_frame / 1_000_000).to_string(),
+                            "n_early" => (n_early).to_string(),
+                            "value7" => (t_early / 1_000_000).to_string(),
+                            "n_bake" => (n_bake).to_string(),
+                            "value8" => (t_bake / 1_000_000).to_string(),
+                            "at_time" => (at_time).to_string(),
+                            "at_bytes" => (at_bytes).to_string(),
+                            "value9" => (slots[0]).to_string(),
+                            "value10" => (slots[1]).to_string(),
+                            "value11" => (slots[2]).to_string(),
+                            "value12" => (slots[3]).to_string(),
+                            "value13" => (slots[4]).to_string(),
+                            "value14" => (slots[5]).to_string(),
+                            "value15" => (slots[6]).to_string(),
+                            "value16" => (slots[7]).to_string(),
+                            "value17" => (slots[8]).to_string(),
+                            "value18" => (slots[9]).to_string(),
+                        },
                     );
                 }
                 let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
@@ -14195,27 +14251,30 @@ impl Meter {
                 if all > 0 || parts[7] > 0 {
                     let [made_ns, after_ns, flipped_ns, made, after, flipped] = shown;
                     let [due_by_memory, remade, due_list] = ahead_of;
-                    tracing::info!(
-                        "the pass over textures picked by index, its parts in the last 5 seconds: slots shown: {} ms made at \
-                         once ({made}), {} ms shown after their upload ({after}), {} ms flipped ({flipped}); nothing to bring \
-                         up to date: {} views of textures the host writes, {} without a texture, {} the host's own texture, {} of \
-                         them made at once; before the loops: {due_by_memory} ms making slots due, {remade} ms views made again \
-                         and slots flipped, {due_list} ms taking the slots due, {} ms the rest",
-                        made_ns / 1_000_000,
-                        after_ns / 1_000_000,
-                        flipped_ns / 1_000_000,
-                        nothing[0],
-                        nothing[1],
-                        nothing[2],
-                        nothing[3],
-                        parts[7].saturating_sub(due_by_memory + remade + due_list),
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-pass-over-textures-picked-by-index-3",
+                        {
+                            "value1" => (made_ns / 1_000_000).to_string(),
+                            "made" => (made).to_string(),
+                            "value2" => (after_ns / 1_000_000).to_string(),
+                            "after" => (after).to_string(),
+                            "value3" => (flipped_ns / 1_000_000).to_string(),
+                            "flipped" => (flipped).to_string(),
+                            "value4" => (nothing[0]).to_string(),
+                            "value5" => (nothing[1]).to_string(),
+                            "value6" => (nothing[2]).to_string(),
+                            "value7" => (nothing[3]).to_string(),
+                            "due_by_memory" => (due_by_memory).to_string(),
+                            "remade" => (remade).to_string(),
+                            "due_list" => (due_list).to_string(),
+                            "value8" => (parts[7].saturating_sub(due_by_memory + remade + due_list)).to_string(),
+                        },
                     );
                 }
                 if crate::descriptor::host::show_new_later() {
-                    tracing::info!(
-                        "slots of textures made while lists sent before them ran, shown once those had run \
-                         (VICTORY_SHOW_NEW_LATER=1), since the start: {}",
-                        crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slots-of-textures-made-while-lists-sent",
+                        {
+                            "value1" => (crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)).to_string(),
+                        },
                     );
                 }
                 // The queue's lock by place (`crate::descriptor::queue_site`).
@@ -14223,60 +14282,56 @@ impl Meter {
                 let [taken, waited, held, skipped] = lock;
                 if taken.iter().sum::<u64>() + skipped.iter().sum::<u64>() > 0 {
                     let ms = |ns: u64| ns / 1_000_000;
-                    tracing::info!(
-                        "the texture queue's lock in the last 5 seconds: taken {} times ({} by the pass asking of or telling of a \
-                         slot, {} taking the slots due, {} making slots due, {} noting a slot's record, {} by table reads, {} for \
-                         stale views, {} else); waited for {} ms ({}, {}, {}, {}, {}, {}, {} ms by the same places); held {} ms \
-                         taking the slots due, {} ms making slots due, {} ms for stale views; not taken {} times, as nothing would \
-                         have changed ({} noting a slot's record, {} by table reads, {} for stale views); since the start, {} slots \
-                         taken out by a table read after the first of their frame (VICTORY_TABLED_REREAD=1), {} records of textures \
-                         the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)",
-                        taken.iter().sum::<u64>(),
-                        taken[0],
-                        taken[1],
-                        taken[2],
-                        taken[3],
-                        taken[4],
-                        taken[5],
-                        taken[6],
-                        ms(waited.iter().sum::<u64>()),
-                        ms(waited[0]),
-                        ms(waited[1]),
-                        ms(waited[2]),
-                        ms(waited[3]),
-                        ms(waited[4]),
-                        ms(waited[5]),
-                        ms(waited[6]),
-                        ms(held[1]),
-                        ms(held[2]),
-                        ms(held[5]),
-                        skipped.iter().sum::<u64>(),
-                        skipped[3],
-                        skipped[4],
-                        skipped[5],
-                        crate::descriptor::host::TABLED_WRITES[2].load(Ordering::Relaxed),
-                        crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed),
+                    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-the-texture-queue-s-lock-in-the",
+                        {
+                            "value1" => (taken.iter().sum::<u64>()).to_string(),
+                            "value2" => (taken[0]).to_string(),
+                            "value3" => (taken[1]).to_string(),
+                            "value4" => (taken[2]).to_string(),
+                            "value5" => (taken[3]).to_string(),
+                            "value6" => (taken[4]).to_string(),
+                            "value7" => (taken[5]).to_string(),
+                            "value8" => (taken[6]).to_string(),
+                            "value9" => (ms(waited.iter().sum::<u64>())).to_string(),
+                            "value10" => (ms(waited[0])).to_string(),
+                            "value11" => (ms(waited[1])).to_string(),
+                            "value12" => (ms(waited[2])).to_string(),
+                            "value13" => (ms(waited[3])).to_string(),
+                            "value14" => (ms(waited[4])).to_string(),
+                            "value15" => (ms(waited[5])).to_string(),
+                            "value16" => (ms(waited[6])).to_string(),
+                            "value17" => (ms(held[1])).to_string(),
+                            "value18" => (ms(held[2])).to_string(),
+                            "value19" => (ms(held[5])).to_string(),
+                            "value20" => (skipped.iter().sum::<u64>()).to_string(),
+                            "value21" => (skipped[3]).to_string(),
+                            "value22" => (skipped[4]).to_string(),
+                            "value23" => (skipped[5]).to_string(),
+                            "value24" => (crate::descriptor::host::TABLED_WRITES[2].load(Ordering::Relaxed)).to_string(),
+                            "value25" => (crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed)).to_string(),
+                        },
                     );
                 }
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
-                tracing::info!(
-                    "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
-                     levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
-                     {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
-                     out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                     {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
-                    bytes >> 20,
-                    whole >> 20,
-                    crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
-                    crate::pool::texture_room() >> 20,
-                    crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
-                    crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
+                victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-textures-from-the-first-level-viewed-victory",
+                    {
+                        "copies" => (copies).to_string(),
+                        "value1" => (bytes >> 20).to_string(),
+                        "value2" => (whole >> 20).to_string(),
+                        "grown" => (grown).to_string(),
+                        "flipped" => (flipped).to_string(),
+                        "missed" => (missed).to_string(),
+                        "value3" => (crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed)).to_string(),
+                        "value4" => (crate::pool::texture_room() >> 20).to_string(),
+                        "value5" => (crate::resource::SWEPT_US[0].load(Ordering::Relaxed)).to_string(),
+                        "value6" => format!("{:.2}", crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
                         / 1e3
-                        / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
-                    crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
+                        / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64),
+                        "value7" => format!("{:.1}", crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3),
+                    },
                 );
             }
             // `SLOT_EVICT` and `SLOT_STATE` were counted but never said: whether
@@ -14285,22 +14340,20 @@ impl Meter {
             if crate::resource::slot_evict_on() {
                 let e = crate::resource::SLOT_EVICT.each_ref().map(|a| a.load(Ordering::Relaxed));
                 let s = crate::resource::SLOT_STATE.each_ref().map(|a| a.load(Ordering::Relaxed));
-                tracing::info!(
-                    "textures let go with their slots under pressure (VICTORY_SLOT_EVICT), since the start: {} textures ({} MB), \
-                     {} slots put back to waiting, {} made again ({} of them within 2 s, away {:.1} s on average), {} given up \
-                     as a draw used them meanwhile; the last look: {}, of {} idle-looking textures {} kept as a table showed \
-                     them lately and {} not to be taken (a slot shaders pick by index shows them)",
-                    e[0],
-                    e[1] >> 20,
-                    e[2],
-                    e[3],
-                    e[4],
-                    e[5] as f64 / 10.0 / e[3].max(1) as f64,
-                    e[6],
-                    if s[0] != 0 { "evicting" } else { "not evicting" },
-                    s[3],
-                    s[1],
-                    s[2]
+                victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-textures-let-go-with-their-slots-under",
+                    {
+                        "value1" => (e[0]).to_string(),
+                        "value2" => (e[1] >> 20).to_string(),
+                        "value3" => (e[2]).to_string(),
+                        "value4" => (e[3]).to_string(),
+                        "value5" => (e[4]).to_string(),
+                        "value6" => format!("{:.1}", e[5] as f64 / 10.0 / e[3].max(1) as f64),
+                        "value7" => (e[6]).to_string(),
+                        "value8" => (if s[0] != 0 { "evicting" } else { "not evicting" }).to_string(),
+                        "value9" => (s[3]).to_string(),
+                        "value10" => (s[1]).to_string(),
+                        "value11" => (s[2]).to_string(),
+                    },
                 );
             }
             {
@@ -14308,61 +14361,78 @@ impl Meter {
                 let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
                 let [kept, dropped, slots, uploaded] =
                     [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
-                tracing::info!(
-                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
-                    bytes >> 20,
-                    if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
-                    if mode & 4 != 0 { "told as well" } else { "counted only" },
-                    if mode & 2 != 0 { "made due again" } else { "left as they were" }
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-writes-behind-the-guards-since-the-start",
+                    {
+                        "writes" => (writes).to_string(),
+                        "value1" => (bytes >> 20).to_string(),
+                        "guarded" => (guarded).to_string(),
+                        "value2" => (if mode & 1 != 0 { "opened, taken again" } else { "left as they were" }).to_string(),
+                        "plain" => (plain).to_string(),
+                        "value3" => (if mode & 4 != 0 { "told as well" } else { "counted only" }).to_string(),
+                        "kept" => (kept).to_string(),
+                        "dropped" => (dropped).to_string(),
+                        "slots" => (slots).to_string(),
+                        "uploaded" => (uploaded).to_string(),
+                        "value4" => (if mode & 2 != 0 { "made due again" } else { "left as they were" }).to_string(),
+                    },
                 );
             }
             #[cfg(feature = "diagnostics")]
-            tracing::info!(
-                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
-                slow[2] as f64 / 1e3
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-write-watch-askings-of-a-millisecond-or",
+                {
+                    "value1" => format!("{:.1}", slow[0] as f64 / frames),
+                    "value2" => format!("{:.1}", slow[1] as f64 / 1e3 / frames),
+                    "value3" => format!("{:.1}", slow[2] as f64 / 1e3),
+                },
             );
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
-                tracing::info!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
-                     {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
-                    card[7],
-                    card[8] >> 20,
-                    card[9] >> 20,
-                    per_frame(0) / 1e6,
-                    per_frame(1),
-                    per_frame(2),
-                    per_frame(3),
-                    per_frame(4) / 1e6,
-                    per_frame(5),
-                    per_frame(6) / 1e3
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-copies-in-the-card-s-memory",
+                    {
+                        "value1" => (card[7]).to_string(),
+                        "value2" => (card[8] >> 20).to_string(),
+                        "value3" => (card[9] >> 20).to_string(),
+                        "value4" => format!("{:.1}", per_frame(0) / 1e6),
+                        "value5" => format!("{:.0}", per_frame(1)),
+                        "value6" => format!("{:.0}", per_frame(2)),
+                        "value7" => format!("{:.0}", per_frame(3)),
+                        "value8" => format!("{:.1}", per_frame(4) / 1e6),
+                        "value9" => format!("{:.1}", per_frame(5)),
+                        "value10" => format!("{:.1}", per_frame(6) / 1e3),
+                    },
                 );
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
-            tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} draws or dispatches ({making} being made) and \
-                 {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
-                 ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
-                 textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
-                 raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}; \
-                 binds dropped for lack of contiguous slots for fresh descriptor tables: {table_slot_drops_per_frame:.2}/frame \
-                 ({table_slot_drops} direct and indirect in this interval)",
-                picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
-                picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
-                picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
-                picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
-                du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
-                du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
-                du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
-                du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
-                refused = format!(
+            victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-host-fps-1-fps-ms-1-ms-frame",
+                {
+                    "fps" => format!("{:.1}", fps),
+                    "ms" => format!("{:.1}", ms),
+                    "cpu" => format!("{:.1}", cpu),
+                    "copy_ms" => format!("{:.1}", copy_ms),
+                    "copy_mb" => format!("{:.1}", copy_mb),
+                    "texture_ms" => format!("{:.1}", texture_ms),
+                    "texture_mb" => format!("{:.1}", texture_mb),
+                    "gpu" => format!("{:.1}", gpu),
+                    "back_ms" => format!("{:.1}", back_ms),
+                    "back_mb" => format!("{:.1}", back_mb),
+                    "draws" => format!("{:.0}", draws),
+                    "dropped" => format!("{:.0}", dropped),
+                    "making" => (crate::pipeline::making()).to_string(),
+                    "indirect" => format!("{:.0}", indirect),
+                    "left_out" => format!("{:.0}", left_out),
+                    "picked" => format!("{:.1}", picked),
+                    "picked_ms" => format!("{:.1}", picked_ms),
+                    "placed" => (crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed)).to_string(),
+                    "objects" => (crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)).to_string(),
+                    "picked_textures" => (crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed)).to_string(),
+                    "picked_mb" => (crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20).to_string(),
+                    "picked_waiting" => (crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed)).to_string(),
+                    "picked_away" => (crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed)).to_string(),
+                    "du0" => (crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed)).to_string(),
+                    "du1" => (crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed)).to_string(),
+                    "du2" => (crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed)).to_string(),
+                    "du3" => (crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed)).to_string(),
+                    "refused" => (format!(
                     "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
@@ -14370,39 +14440,44 @@ impl Meter {
                     crate::resource::TWINS[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[2].load(Ordering::Relaxed)
-                ),
-                making = crate::pipeline::making(),
-                placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
+                )).to_string(),
+                    "raw_srv" => format!("{:?}", raw_srv),
+                    "raw_uav" => format!("{:?}", raw_uav),
+                    "table_slot_drops_per_frame" => format!("{:.2}", table_slot_drops_per_frame),
+                    "table_slot_drops" => (table_slot_drops).to_string(),
+                },
             );
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-cs-defragheap-computerelocations-since-start",
+                    {},
                     dispatches = defrag_dispatches,
                     groups = defrag_groups,
                     indirect = defrag_indirect,
                     sites = victory_shader::emit::defrag_meet_sites(),
                     lds_reads = victory_shader::emit::defrag_lds_sites().0,
                     lds_writes = victory_shader::emit::defrag_lds_sites().1,
-                    "CS_DefragHeap_ComputeRelocations since start"
                 );
             }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                tracing::info!(
-                    "what shaders wrote put into title memory per frame (VICTORY_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
-                    put[0],
-                    put[1],
-                    put[2] / 1e6,
-                    put[3]
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-what-shaders-wrote-put-into-title-memory",
+                    {
+                        "value1" => format!("{:.0}", put[0]),
+                        "value2" => format!("{:.0}", put[1]),
+                        "value3" => format!("{:.1}", put[2] / 1e6),
+                        "value4" => format!("{:.0}", put[3]),
+                    },
                 );
                 traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                 for (why, n) in drops.iter().take(40) {
-                    tracing::info!(
-                        "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-dropped-1-frame-without-a-host-pipeline",
+                        {
+                            "value1" => format!("{:.1}", *n as f64 / frames),
+                            "why" => (why).to_string(),
+                        },
                     );
                 }
             }
@@ -14417,11 +14492,15 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
+        use victory_i18n::tr;
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => tr!("hud-window-fps",
+                "fps" => format!("{fps:.0}"), "ms" => format!("{ms:.1}"), "draws" => format!("{draws:.0}")),
+            per => tr!("hud-window-fps-generated",
+                "fps" => format!("{fps:.0}"), "shown" => format!("{:.0}", fps * f64::from(per)),
+                "ms" => format!("{ms:.1}"), "draws" => format!("{draws:.0}")),
         };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let mut text: Vec<u16> = caption.iter().copied().chain(" | ".encode_utf16()).chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -14514,7 +14593,7 @@ impl Host {
         let format = swap_format(desc.Format)
             .or((planes.is_some() || single.is_some()).then_some(DXGI_FORMAT_R16G16B16A16_FLOAT));
         let Some(format) = format else {
-            tracing::warn!(format = desc.Format.0, "cannot present this format");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-cannot-present-this-format", {}, format = desc.Format.0,);
             return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
@@ -14524,7 +14603,7 @@ impl Host {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, format = format.0, "no swap chain");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-swap-chain", {}, error = %e, width, height, format = format.0,);
                     return None;
                 }
             };
@@ -14544,7 +14623,7 @@ impl Host {
             match made {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-two-plane-composer-not-made-showing-base", {}, error = %e,);
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
                     return self.present_planes(texture, state_u32, None, frame, video);
@@ -14569,17 +14648,11 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "the swap chain's buffers were made again for another size or format"
-                    );
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-swap-chain-s-buffers-were-made", {}, width, height, format = format.0, frame,);
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-swap-chain-not-resized", {}, error = %e, width, height,);
                     return None;
                 }
             }
@@ -14588,7 +14661,7 @@ impl Host {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
-                    tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-two-plane-composer-not-made-after-resize", {}, error = %e,);
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
                     return self.present_planes(texture, state_u32, None, frame, video);
@@ -14600,7 +14673,7 @@ impl Host {
                 Ok(c) => p.single = Some(c),
                 // The plane cannot be copied into this swap chain.
                 Err(e) => {
-                    tracing::warn!(error = %e, format = desc.Format.0, "cannot present this format without the compositor");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-cannot-present-this-format-without-the-compositor", {}, error = %e, format = desc.Format.0,);
                     return None;
                 }
             }
@@ -14673,20 +14746,20 @@ impl Host {
                         drop(back);
                         // The mutex goes back first: the fallback present locks it again.
                         drop(presentation);
-                        tracing::warn!(%err, "could not record display composite; presenting the base plane");
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-could-not-record-display-composite-presenting-the", {}, %err,);
                         return self.present_planes(texture, state_u32, None, frame, video);
                     }
                     // Once for two planes, once for one plane placed.
                     static ONCE: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
                     if !ONCE[usize::from(over.is_none())].swap(true, Ordering::Relaxed) {
-                        tracing::info!(
+                        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-display-output-compositing-the-planes-an-overlay",
+                            {},
                             frame,
                             width,
                             height,
                             base_format = base_fmt.0,
                             overlay_format = over.map(|(_, _, f)| f.0),
                             ?placement,
-                            "display output: compositing the planes (an overlay, or part of a plane or a place on the screen)"
                         );
                     }
                     let mut post = Vec::with_capacity(3);
@@ -14725,7 +14798,7 @@ impl Host {
                     (width, height),
                 ) {
                     copy.close();
-                    tracing::warn!(%err, format = desc.Format.0, "could not record the single-plane draw; frame not shown");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-could-not-record-the-single-plane-draw", {}, %err, format = desc.Format.0,);
                     return None;
                 }
                 let mut post = Vec::with_capacity(2);
@@ -14794,7 +14867,7 @@ impl Host {
                     crate::screenshot::read_back(&self.device, list, texture, 0)
                 };
                 if read.is_none() {
-                    tracing::warn!("screenshot not taken: no read-back buffer");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-screenshot-not-taken-no-read-back-buffer", {});
                 }
                 read.map(|(buffer, footprint)| (path, buffer, footprint))
             });
@@ -14904,12 +14977,12 @@ impl Host {
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
-                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-a-present-shown-at-once-was-refused", {}, code = %shown, frame,);
                 p.presents_tearing = false;
                 retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-a-present-was-refused-logged-once", {}, code = %shown, frame,);
             }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
@@ -15016,7 +15089,7 @@ impl Host {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let tearing = tearing(&factory);
-            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-swap-chain-frames-shown-as-soon-as", {}, tearing,);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -15059,7 +15132,7 @@ impl Host {
             no_alt_enter(&swap_chain, hwnd);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-presenting-to-a-window", {}, width, height, format = format.0,);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -15097,10 +15170,10 @@ fn no_alt_enter(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
         match swap_chain.GetParent::<IDXGIFactory1>() {
             Ok(parent) => {
                 if let Err(e) = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
-                    tracing::warn!(error = %e, "MakeWindowAssociation(NO_ALT_ENTER) failed");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-makewindowassociation-no-alt-enter-failed", {}, error = %e,);
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "swap chain has no parent factory; Alt+Enter not taken from DXGI"),
+            Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-swap-chain-has-no-parent-factory-alt", {}, error = %e,),
         }
     }
 }
@@ -15157,10 +15230,7 @@ fn title_window() -> Option<HWND> {
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     let picked = pick_title_window(&found);
     if !found.iter().any(|c| c.hooked) {
-        tracing::info!(
-            windows = found.len(),
-            "no window of the title's among ours: presenting to the first with a client area, if any"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-no-window-of-the-title-s-among", {}, windows = found.len(),);
     }
     picked.map(|hwnd| HWND(hwnd as *mut _))
 }
@@ -15546,7 +15616,7 @@ impl Host {
             };
             let pressed = crate::residency::pressured() || card;
             if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
-                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-sweeps-behind-flights", {}, pressed, every_ms = if pressed { PRESSED_MS } else { every },);
             }
         }
         if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
@@ -15575,13 +15645,14 @@ impl Host {
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::info!(
-                "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
-                last[0] >> 20,
-                own.Budget >> 20,
-                crate::frame::current(),
-                last[1] >> 20,
-                last[2] >> 20
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-the-system-changed-the-budget-of-the",
+                {
+                    "value1" => (last[0] >> 20).to_string(),
+                    "value2" => (own.Budget >> 20).to_string(),
+                    "value3" => (crate::frame::current()).to_string(),
+                    "value4" => (last[1] >> 20).to_string(),
+                    "value5" => (last[2] >> 20).to_string(),
+                },
             );
             self.log_video_memory("right after that change");
         }
@@ -15618,17 +15689,18 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
-        tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
-            when,
-            own[0] >> 20,
-            own[1] >> 20,
-            own[2] >> 20,
-            own[3] >> 20,
-            shared[0] >> 20,
-            shared[1] >> 20,
-            shared[2] >> 20,
-            shared[3] >> 20
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-video-memory-as-the-system-counts-it",
+            {
+                "when" => (when).to_string(),
+                "value2" => (own[0] >> 20).to_string(),
+                "value3" => (own[1] >> 20).to_string(),
+                "value4" => (own[2] >> 20).to_string(),
+                "value5" => (own[3] >> 20).to_string(),
+                "value6" => (shared[0] >> 20).to_string(),
+                "value7" => (shared[1] >> 20).to_string(),
+                "value8" => (shared[2] >> 20).to_string(),
+                "value9" => (shared[3] >> 20).to_string(),
+            },
         );
     }
 
@@ -15724,7 +15796,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-shared-buffer", {}, error = %e, size,);
                 None
             }
         }
@@ -15748,7 +15820,7 @@ impl Host {
                     .is_ok()
             };
             let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-card-memory-the-cpu-maps", {}, supported,);
             supported
         })
     }
@@ -15808,7 +15880,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-buffer-in-card-memory-the-cpu", {}, error = %e, size,);
                 None
             }
         }
@@ -15886,7 +15958,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, size, "no unordered-access buffer");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-unordered-access-buffer", {}, error = %e, size,);
                 None
             }
         }
@@ -16096,14 +16168,14 @@ pub fn log_defrag_counters() {
     let sites = victory_shader::emit::defrag_meet_sites();
     let (lds_reads, lds_writes) = victory_shader::emit::defrag_lds_sites();
     let Some(host) = host() else {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-cs-defragheap-computerelocations-counters-no-device-to",
+            {},
             dispatches,
             groups,
             indirect,
             sites,
             lds_reads,
             lds_writes,
-            "CS_DefragHeap_ComputeRelocations counters, no device to read the waits"
         );
         return;
     };
@@ -16111,7 +16183,8 @@ pub fn log_defrag_counters() {
     let (meetings, polls, atomics) = read.unwrap_or((0, 0, 0));
     let per_group = if groups == 0 { 0.0 } else { meetings as f64 / groups as f64 };
     let per_meet = if meetings == 0 { 0.0 } else { polls as f64 / meetings as f64 };
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-cs-defragheap-computerelocations-counters",
+        {},
         dispatches,
         groups,
         indirect,
@@ -16123,7 +16196,6 @@ pub fn log_defrag_counters() {
         wait_atomics = atomics,
         meetings_per_group = format!("{per_group:.2}"),
         iterations_per_meeting = format!("{per_meet:.2}"),
-        "CS_DefragHeap_ComputeRelocations counters"
     );
 }
 
@@ -16272,6 +16344,7 @@ extern "system" fn window_proc(
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("VIctory");
+    let title: Vec<u16> = victory_i18n::tr!("hud-window-title").encode_utf16().chain([0]).collect();
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -16303,7 +16376,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             ex,
             CLASS,
-            w!("VIctory"),
+            PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             at,
             at,

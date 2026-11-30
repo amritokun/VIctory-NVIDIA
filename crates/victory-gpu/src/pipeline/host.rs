@@ -462,7 +462,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
         seen.push(reason);
-        tracing::warn!(?shaders, "no host pipeline: {reason} (logged once)");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-host-pipeline-reason-logged-once", {"reason" => (reason).to_string()}, ?shaders,);
     }
     None
 }
@@ -693,7 +693,7 @@ impl HostPipeline {
                     super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
                 }
             };
-            tracing::info!(?shaders, "host pipeline");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-pipeline", {}, ?shaders,);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -717,9 +717,7 @@ impl HostPipeline {
             } else {
                 static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    tracing::warn!(
-                        "a pipeline enables the depth bounds test, which the host GPU does not support: its draws pass at every depth"
-                    );
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-a-pipeline-enables-the-depth-bounds-test", {});
                 }
                 false
             }
@@ -748,11 +746,11 @@ impl HostPipeline {
                         )
                     })
                     .transpose()
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
+                    .inspect_err(|error| victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-pixel-signature-link-failed", {}, %error, ?shaders,))
                     .ok()?;
                 let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
                 linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
+                    .inspect_err(|error| victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-mesh-signature-link-failed", {}, %error, ?shaders,))
                     .ok()?;
                 let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: bytes.as_ptr().cast(),
@@ -777,7 +775,7 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host mesh pipeline");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-mesh-pipeline", {}, ?shaders,);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -803,7 +801,7 @@ impl HostPipeline {
             let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
+                Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-rectangle-geometry-stage", {}, error = %e, ?shaders,),
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -869,7 +867,7 @@ impl HostPipeline {
         let mut made = make(&desc, &name(rect_gs.as_ref()));
         if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
             // The host refused the geometry stage: once more without it.
-            tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-host-pipeline-refused-with-the-rectangle-geometry", {}, ?shaders,);
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
@@ -887,9 +885,10 @@ impl HostPipeline {
                 super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
             }
         };
-        tracing::info!(?shaders, "host pipeline");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-pipeline", {}, ?shaders,);
         crate::host::name(&pso, || format!("{shaders:?}"));
-        tracing::debug!(
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-host-host-graphics-state",
+            {},
             ?shaders,
             depth = ?g.depth,
             depth_bounds,
@@ -897,7 +896,6 @@ impl HostPipeline {
             targets = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
             blend = ?g.blend.RenderTarget[0],
             cull = g.rasterizer.CullMode.0,
-            "host graphics state"
         );
         Some(HostPipeline {
             compute: false,
@@ -1336,7 +1334,7 @@ fn root_signature_in(
                     error.GetBufferPointer().cast::<u8>(),
                     error.GetBufferSize(),
                 );
-                tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-root-signature", {"value1" => (String::from_utf8_lossy(text)).to_string()});
             }
             return Err(e);
         }

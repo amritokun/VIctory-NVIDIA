@@ -8,6 +8,7 @@ param(
     [string]$Tag = 'v2.4.0',
     [string]$To = ''
 )
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $bin = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'amd-sdk\FidelityFX\bin' }
@@ -23,26 +24,26 @@ function Get-File([string]$Url, [string]$To) {
     $part = "$To.part"
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
+        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw (Get-VictoryMessage sdk-download-error @{url = $Url}) }
     } else {
         Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
     }
     $part
 }
 
-Write-Host "AMD FSR 3 frame generation (FidelityFX SDK $Tag), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 30 MB):"
+Write-Host (Get-VictoryMessage sdk-amd-download @{version = $Tag})
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in $files.Keys) {
     $to = Join-Path $bin $name
     if ((Test-Path $to) -and (Get-FileHash $to -Algorithm SHA256).Hash -eq $files[$name]) {
-        Write-Host "  $name already there"
+        Write-Host (Get-VictoryMessage sdk-amd-file-present @{name = $name})
         continue
     }
     $part = Get-File "$base/signedbin/$name" $to
     $hash = (Get-FileHash $part -Algorithm SHA256).Hash
     if ($hash -ne $files[$name]) {
         Remove-Item $part -Force
-        throw "$name is not the file this build was tested with (SHA-256 $hash); not kept"
+        throw (Get-VictoryMessage sdk-amd-hash-error @{name = $name; hash = $hash})
     }
     Move-Item $part $to -Force
     $len = (Get-Item $to).Length
@@ -51,7 +52,7 @@ foreach ($name in $files.Keys) {
 try {
     $lic = Get-File "$base/docs/license.md" (Join-Path $bin 'amd-fidelityfx-license.md')
     Move-Item $lic (Join-Path $bin 'amd-fidelityfx-license.md') -Force
-    Write-Host "  licence: $(Join-Path $bin 'amd-fidelityfx-license.md')"
-} catch { Write-Host "  (AMD's licence text could not be fetched: $($_.Exception.Message))" }
+    Write-Host (Get-VictoryMessage sdk-amd-license @{path = (Join-Path $bin 'amd-fidelityfx-license.md')})
+} catch { Write-Host (Get-VictoryMessage sdk-amd-license-error @{error = $_.Exception.Message}) }
 Write-Host ''
-Write-Host 'Done. They are used from the next start.'
+Write-Host (Get-VictoryMessage sdk-download-complete)

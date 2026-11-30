@@ -70,7 +70,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::info!(index, patched, "static TLS redirected");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-loader-tls-static-tls-redirected", {}, index, patched,);
     Ok(patched)
 }
 

@@ -85,11 +85,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    tracing::info!(
+    victory_core::i18n::log!(tracing::Level::INFO, "log-loader-windows-image-mapped",
+        {},
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
         path = %loaded.path.display(),
-        "image mapped"
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
@@ -165,7 +165,7 @@ fn map_dll(
         return Ok(());
     }
     if !is_simple_title_dll_name(&name) || !is_plain_dll_name(&name) {
-        tracing::warn!(%name, "ignoring non-simple title DLL import outside the title folder");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-loader-windows-ignoring-non-simple-title-dll-import-outside", {}, %name,);
         return Ok(());
     }
     let path = dirs.0.join(&name);
@@ -346,12 +346,7 @@ impl LoadedImage {
         }
 
         self.write_slots(&slots)?;
-        tracing::info!(
-            hle = report.hle,
-            host = report.host,
-            missing = report.missing.len(),
-            "imports bound"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-loader-windows-imports-bound", {}, hle = report.hle, host = report.host, missing = report.missing.len(),);
         Ok(report)
     }
 

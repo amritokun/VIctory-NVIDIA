@@ -6,33 +6,31 @@ rem argument on, so Steam's launch options are the script's own (see play-steam.
 rem
 rem   scripts\build-steam-launcher.cmd
 rem
-rem Needs Rust (rustup.rs), which this repository needs anyway; nothing is downloaded and
-rem no crate is used. Run it again after play-steam.rs changes.
+rem Needs the workspace's Rust toolchain. Run it again after play-steam.rs changes.
 setlocal EnableExtensions
 pushd "%~dp0"
 
 rem rustup's folder is not on every PATH (this repository is built from one that has it):
 rem the shim there picks the toolchain of rust-toolchain.toml at the repository's root.
-set "RUSTC="
-for %%R in (rustc.exe) do if not defined RUSTC if exist "%%~$PATH:R" set "RUSTC=%%~$PATH:R"
-if not defined RUSTC if exist "%USERPROFILE%\.cargo\bin\rustc.exe" set "RUSTC=%USERPROFILE%\.cargo\bin\rustc.exe"
-if not defined RUSTC if exist "%CARGO_HOME%\bin\rustc.exe" set "RUSTC=%CARGO_HOME%\bin\rustc.exe"
-if not defined RUSTC (
-  echo No rustc: install Rust from https://rustup.rs, then run this again.
+set "CARGO="
+for %%R in (cargo.exe) do if not defined CARGO if exist "%%~$PATH:R" set "CARGO=%%~$PATH:R"
+if not defined CARGO if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "CARGO=%USERPROFILE%\.cargo\bin\cargo.exe"
+if not defined CARGO if defined CARGO_HOME if exist "%CARGO_HOME%\bin\cargo.exe" set "CARGO=%CARGO_HOME%\bin\cargo.exe"
+if not defined CARGO (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0victory-message.ps1" steam-build-no-cargo
   popd
   exit /b 1
 )
 
-"%RUSTC%" --edition 2021 -O -C strip=symbols -o play-foxhound.exe play-steam.rs
+"%CARGO%" build --release --locked -p victory-steam --bin play-foxhound --target-dir "%~dp0..\target" && copy /Y "%~dp0..\target\release\play-foxhound.exe" "%~dp0play-foxhound.exe" >nul
 if errorlevel 1 (
-  echo The build failed; see the lines above.
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0victory-message.ps1" steam-build-failed
   popd
   exit /b 1
 )
 
-echo Built "%~dp0play-foxhound.exe"
-echo Point Steam at it: Add a Non-Steam Game, Browse, this file; then put the title's path
-echo into the game's Launch Options, e.g.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0victory-message.ps1" steam-build-done "%~dp0play-foxhound.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0victory-message.ps1" steam-build-help
 echo     "D:\Games\MyDump\game_scarlett_master.exe"
 popd
 exit /b 0

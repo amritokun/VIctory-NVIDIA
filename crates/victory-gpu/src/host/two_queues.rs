@@ -263,14 +263,11 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
         Ok("plan") => {
-            tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-two-queues-submissions-are-planned-for-a-compute-queue", {});
             true
         }
         Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-two-queues-victory-async-queue-1-the-title-s", {});
             true
         }
         _ => false,
@@ -445,34 +442,29 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let waits: f64 = s[WAITS..].iter().sum();
-    tracing::info!(
-        "two host queues, planned per frame (VICTORY_ASYNC_QUEUE; everything runs on the direct queue): submissions of the \
-         title's direct queue {:.1}, of its compute queues {:.1} ({:.1} lists), of its copy queues {:.1}, ours or not known {:.1}; \
-         of the compute queues' submissions, {:.1} read a texture in both read states (a compute list would name the first \
-         alone), {:.1} begin or end a texture in a drawing state and {:.1} copy depth twins (both stay on the direct queue), \
-         {:.1} name a texture in a drawing state now (moved on the direct queue first); {:.1} would go to a compute queue, \
-         {:.1} of them without a wait; waits between the queues {waits:.1}, {:.1} of them by the compute queue: for copies in \
-         the card's memory {:.1}, steps on the card {:.1}, textures {:.1}, memory values a flight of the other queue writes \
-         {:.1}, tile mappings {:.1}, a texture's state moved first {:.1}, ours {:.1}",
-        s[0],
-        s[1],
-        s[LISTS],
-        s[2],
-        s[3],
-        s[HELD],
-        s[HELD + 1],
-        s[HELD + 2],
-        s[HELD + 3],
-        s[PLACED],
-        s[FREE],
-        s[COMPUTE_WAITS],
-        s[WAITS + Why::Card as usize],
-        s[WAITS + Why::Steps as usize],
-        s[WAITS + Why::Texture as usize],
-        s[WAITS + Why::Value as usize],
-        s[WAITS + Why::Tiles as usize],
-        s[WAITS + Why::Handoff as usize],
-        s[WAITS + Why::Ours as usize],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-two-queues-two-host-queues-planned-per-frame-victory",
+        {
+            "value1" => format!("{:.1}", s[0]),
+            "value2" => format!("{:.1}", s[1]),
+            "value3" => format!("{:.1}", s[LISTS]),
+            "value4" => format!("{:.1}", s[2]),
+            "value5" => format!("{:.1}", s[3]),
+            "value6" => format!("{:.1}", s[HELD]),
+            "value7" => format!("{:.1}", s[HELD + 1]),
+            "value8" => format!("{:.1}", s[HELD + 2]),
+            "value9" => format!("{:.1}", s[HELD + 3]),
+            "value10" => format!("{:.1}", s[PLACED]),
+            "value11" => format!("{:.1}", s[FREE]),
+            "waits" => format!("{:.1}", waits),
+            "value12" => format!("{:.1}", s[COMPUTE_WAITS]),
+            "value13" => format!("{:.1}", s[WAITS + Why::Card as usize]),
+            "value14" => format!("{:.1}", s[WAITS + Why::Steps as usize]),
+            "value15" => format!("{:.1}", s[WAITS + Why::Texture as usize]),
+            "value16" => format!("{:.1}", s[WAITS + Why::Value as usize]),
+            "value17" => format!("{:.1}", s[WAITS + Why::Tiles as usize]),
+            "value18" => format!("{:.1}", s[WAITS + Why::Handoff as usize]),
+            "value19" => format!("{:.1}", s[WAITS + Why::Ours as usize]),
+        },
     );
 }
 

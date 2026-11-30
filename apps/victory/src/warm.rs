@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use victory_core::i18n::tr;
 use victory_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
@@ -92,7 +93,7 @@ pub fn used_pipelines_recorded() -> Result<bool> {
     match std::fs::read_to_string(&file) {
         Ok(list) => Ok(used_list_has_pipelines(&list, used_list_min())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+        Err(e) => Err(e).with_context(|| tr!("warm-read-file", "path" => file.display().to_string())),
     }
 }
 
@@ -103,7 +104,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     }
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| tr!("warm-create-dir", "path" => dir.display().to_string()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     // The driver keeps what is made here by program path and card: made by
     // another copy of this program, or on the other card of a PC with two, a
@@ -119,7 +120,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let (fingerprint, card) = fingerprint();
     let fingerprint = if shared { mark_fingerprint(&known::fingerprint(), "", &card, true) } else { fingerprint };
     if shared_on() && !used {
-        println!("VICTORY_WARM_SHARED applies to `warm --used` only: this warm keeps the driver's cache, as before");
+        println!("{}", tr!("warm-shared-used-only"));
     }
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
@@ -129,7 +130,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
     let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
     if !library_there {
-        println!("VICTORY_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
+        println!("{}", tr!("warm-shared-library-missing", "file" => LIBRARY_FILE, "path" => library_dir.display().to_string()));
     }
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -160,13 +161,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
-    println!(
-        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
-        keys.len(),
-        done.len(),
-        bad.len(),
-        all.len()
-    );
+    crate::status::send("phase", || serde_json::json!({ "phase": "pipelines", "total": all.len() }));
+    println!("{}", tr!("warm-plan", "known" => keys.len().to_string(), "cached" => done.len().to_string(),
+        "fingerprint" => fingerprint.as_str(), "card" => card.as_str(), "bad" => bad.len().to_string(),
+        "pending" => all.len().to_string(), "jobs" => jobs.to_string()));
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -190,7 +188,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.1 += usize::from(!there);
                             let count = state.0.len();
                             if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                let elapsed = began.elapsed().as_secs_f64();
+                                crate::status::send("progress", || serde_json::json!({
+                                    "phase": "pipelines", "done": count + state.2, "total": all.len(),
+                                    "failed": state.2, "elapsed_seconds": elapsed,
+                                }));
+                                println!("{}", tr!("warm-progress", "done" => count.to_string(),
+                                    "total" => all.len().to_string(), "seconds" => format!("{elapsed:.0}")));
                             }
                             drop(state);
                             // One with no host pipeline was left out (a
@@ -209,7 +213,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         match (ended, rest.split_first()) {
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
+                                println!("{}", tr!("warm-pipeline-error", "index" => n.to_string(),
+                                    "key" => keys[n].as_str(), "error" => why.as_str()));
                                 let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
@@ -224,16 +229,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
-    println!(
-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
-        times.len(),
-        began.elapsed().as_secs_f64(),
-        at(0.5),
-        at(0.9),
-        at(0.99),
-        times.last().copied().unwrap_or(0.0),
-        times.iter().sum::<f64>() / 1e3
-    );
+    println!("{}", tr!("warm-summary", "done" => times.len().to_string(),
+        "seconds" => format!("{:.0}", began.elapsed().as_secs_f64()), "refused" => refused.to_string(),
+        "crashed" => crashed.to_string(), "median" => format!("{:.1}", at(0.5)), "p90" => format!("{:.1}", at(0.9)),
+        "p99" => format!("{:.1}", at(0.99)), "max" => format!("{:.0}", times.last().copied().unwrap_or(0.0)),
+        "sum" => format!("{:.0}", times.iter().sum::<f64>() / 1e3)));
     // Only after the workers are gone: this process is the library's one writer.
     if shared {
         let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -242,6 +242,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             fill_library(&dir, &keys, &fingerprint, &made, &done_out)?;
         }
     }
+    crate::status::send("stage_result", || serde_json::json!({
+        "phase": "pipelines", "done": all.len(), "total": all.len(), "failed": crashed,
+        "refused": refused, "elapsed_seconds": began.elapsed().as_secs_f64(),
+    }));
     Ok(())
 }
 
@@ -307,7 +311,7 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
             let _ = writeln!(out, "{fingerprint} {}", keys[n]);
         }
     };
-    println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
+    println!("{}", tr!("warm-shared-library-plan", "total" => made.len().to_string(), "threads" => threads.to_string()));
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
@@ -323,7 +327,8 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
                         if c.is_multiple_of(250) {
-                            println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
+                            println!("{}", tr!("warm-library-progress", "done" => c.to_string(),
+                                "total" => made.len().to_string(), "seconds" => format!("{:.0}", began.elapsed().as_secs_f64())));
                         }
                         if c.is_multiple_of(SAVE_EVERY) {
                             flush();
@@ -334,12 +339,8 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
         }
     });
     flush();
-    println!(
-        "host pipeline library: {} of {} stored and marked, {:.0} s",
-        stored.load(Ordering::Relaxed),
-        made.len(),
-        began.elapsed().as_secs_f64()
-    );
+    println!("{}", tr!("warm-shared-library-summary", "done" => stored.load(Ordering::Relaxed).to_string(),
+        "total" => made.len().to_string(), "seconds" => format!("{:.0}", began.elapsed().as_secs_f64())));
     Ok(())
 }
 
@@ -375,7 +376,8 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    crate::status::send("phase", || serde_json::json!({ "phase": "library", "total": all.len() }));
+    println!("{}", tr!("warm-library-plan", "total" => all.len().to_string(), "threads" => threads.to_string()));
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
@@ -388,19 +390,24 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                        let elapsed = began.elapsed().as_secs_f64();
+                        crate::status::send("progress", || serde_json::json!({
+                            "phase": "library", "done": n, "total": total, "elapsed_seconds": elapsed,
+                        }));
+                        println!("{}", tr!("warm-library-progress", "done" => n.to_string(),
+                            "total" => total.to_string(), "seconds" => format!("{elapsed:.0}")));
                     }
                 });
             });
         }
     });
     known::keep_library();
-    println!(
-        "{} of {} in the pipeline library in {:.0} s",
-        made.load(Ordering::Relaxed),
-        all.len(),
-        began.elapsed().as_secs_f64()
-    );
+    crate::status::send("stage_result", || serde_json::json!({
+        "phase": "library", "done": all.len(), "total": all.len(),
+        "stored": made.load(Ordering::Relaxed), "elapsed_seconds": began.elapsed().as_secs_f64(),
+    }));
+    println!("{}", tr!("warm-library-summary", "done" => made.load(Ordering::Relaxed).to_string(),
+        "total" => all.len().to_string(), "seconds" => format!("{:.0}", began.elapsed().as_secs_f64())));
     Ok(())
 }
 

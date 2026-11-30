@@ -72,10 +72,11 @@ pub(super) fn log(frames: f64) {
         .take(5)
         .map(|((src, len), (n, same, bytes))| format!("{src:#x}+{len:#x} {same} of {n} same ({bytes} bytes changed)"))
         .collect();
-    tracing::info!(
-        "fills waited for under flights' writes (VICTORY_FILL_WAIT_CHECK), per frame: {:.1} read, {:.1} the same after the wait; {}",
-        n as f64 / frames,
-        same as f64 / frames,
-        most.join(", ")
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-fill-wait-fills-waited-for-under-flights-writes-victory",
+        {
+            "value1" => format!("{:.1}", n as f64 / frames),
+            "value2" => format!("{:.1}", same as f64 / frames),
+            "value3" => (most.join(", ")).to_string(),
+        },
     );
 }

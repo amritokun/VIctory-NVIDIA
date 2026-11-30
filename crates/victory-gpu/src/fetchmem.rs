@@ -86,14 +86,7 @@ pub(crate) fn skipped(what: &str, total: u64, pieces: usize) {
     let n = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let all = COUNTS[1].fetch_add(total, Relaxed) + total;
     if n == 1 || n.is_power_of_two() {
-        tracing::error!(
-            what,
-            total,
-            pieces,
-            skipped = n,
-            stale_bytes_so_far = all,
-            "fetch memory: NO MEMORY TO FETCH what shaders wrote to the card's memory: the fetch is skipped and the title goes on; those bytes in title memory stay as they were until the next fetch of the pieces"
-        );
+        victory_i18n::log!(tracing::Level::ERROR, "log-gpu-fetchmem-fetch-memory-no-memory-to-fetch-what", {}, what, total, pieces, skipped = n, stale_bytes_so_far = all,);
     }
 }
 

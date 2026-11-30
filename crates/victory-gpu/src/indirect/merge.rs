@@ -242,15 +242,7 @@ pub(crate) fn line(frames: f64) {
     if all == 0.0 {
         return;
     }
-    tracing::info!(
-        "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
-         (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
-         list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
-         or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
-         by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
-         root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
-        if on() { "on" } else { "off" }
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-merge-indirect-executions-per-frame-all-0-joins", {"all" => format!("{:.0}", all), "joins" => format!("{:.0}", joins), "value1" => (if on() { "on" } else { "off" }).to_string(), "joined" => format!("{:.0}", joined), "first" => format!("{:.0}", first), "between" => format!("{:.0}", between), "counted" => format!("{:.0}", counted), "alone" => format!("{:.0}", alone), "differs" => format!("{:.0}", differs), "clamped" => format!("{:.0}", clamped), "rebound" => format!("{:.0}", rebound), "constants" => format!("{:.0}", constants), "unsettled" => format!("{:.0}", unsettled), "apart" => format!("{:.0}", apart)});
 }
 
 #[cfg(test)]

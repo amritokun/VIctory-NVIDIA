@@ -11,10 +11,13 @@
 # folder). Needs curl and python3. Nothing is run from the download.
 set -euo pipefail
 
-prefix=${1:?usage: get-nvidia-dlss.sh <wine prefix> [streamline tag]}
+msg_script=$(dirname -- "${BASH_SOURCE[0]}")/victory_i18n.py
+msg() { python3 "$msg_script" "$@"; }
+prefix=${1:-}
+[[ -n $prefix ]] || { msg bash-nvidia-usage >&2; exit 2; }
 tag=${2:-v2.14.16}
-[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $tag" >&2; exit 2; }
-[[ -d $prefix/drive_c ]] || { echo "$prefix has no drive_c: start victory.exe in it once, or make it with wineboot" >&2; exit 2; }
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { msg bash-invalid-tag "tag=$tag" >&2; exit 2; }
+[[ -d $prefix/drive_c ]] || { msg bash-prefix-missing "prefix=$prefix" >&2; exit 2; }
 
 user=steamuser
 [[ -d $prefix/drive_c/users/$user ]] || user=$(id -un)
@@ -27,21 +30,21 @@ dlls=(sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_g.dll sl.reflex.dll sl
 stamp=$bin/streamline-tag.txt
 missing=0
 for d in "${dlls[@]}"; do [[ -f $bin/$d ]] || missing=1; done
-if (( !missing )) && [[ $(cat "$stamp" 2>/dev/null) == "$tag" ]]; then echo "Streamline $tag is there already: $bin"; exit 0; fi
+if (( !missing )) && [[ $(cat "$stamp" 2>/dev/null) == "$tag" ]]; then msg bash-nvidia-present "tag=$tag" "path=$bin"; exit 0; fi
 
 url="https://github.com/NVIDIA-RTX/Streamline/releases/download/$tag/streamline-sdk-$tag.zip"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-echo "NVIDIA Streamline $tag from github.com/NVIDIA-RTX/Streamline (about 260 MB download, 70 MB kept):"
+msg bash-nvidia-download "tag=$tag"
 curl --fail --location --proto '=https' --tlsv1.2 --progress-bar --output "$work/sl.zip" "$url"
 echo "sha256 $(sha256sum "$work/sl.zip" | cut -d' ' -f1)  streamline-sdk-$tag.zip"
 
 mkdir -p "$bin"
 # Only these names are taken, each written under its own base name, so nothing in
 # the archive can pick where it goes. Release builds only (not bin/x64/development).
-python3 -I - "$work/sl.zip" "$bin" "$dest" "${dlls[@]}" <<'PY'
-import os, re, sys, zipfile
-archive, bin_dir, dest, *want = sys.argv[1:]
+python3 -I - "$msg_script" "$work/sl.zip" "$bin" "$dest" "${dlls[@]}" <<'PY'
+import os, re, runpy, sys, zipfile
+helper, archive, bin_dir, dest, *want = sys.argv[1:]
 want = set(want)
 got = set()
 with zipfile.ZipFile(archive) as z:
@@ -62,8 +65,8 @@ with zipfile.ZipFile(archive) as z:
         print(f"  {os.path.relpath(out, dest)}  {info.file_size / 2**20:.1f} MB")
 lost = sorted(want - got)
 if lost:
-    sys.exit("not in the archive: " + ", ".join(lost))
+    sys.exit(runpy.run_path(helper)["message"]("bash-nvidia-files-missing", files=", ".join(lost)))
 PY
 printf '%s\n' "$tag" > "$stamp"
-echo "Done: $bin"
-echo "Licences: $dest/license.txt (Streamline) and the *license*.txt files beside the DLLs (DLSS, Reflex)."
+msg bash-nvidia-done "path=$bin"
+msg bash-nvidia-licenses "path=$dest/license.txt"

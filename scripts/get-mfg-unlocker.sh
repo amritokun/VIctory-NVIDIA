@@ -12,8 +12,11 @@
 # Needs curl and python3. Nothing is run from the download.
 set -euo pipefail
 
-prefix=${1:?usage: get-mfg-unlocker.sh <wine prefix>}
-[[ -d $prefix/drive_c ]] || { echo "$prefix has no drive_c: start victory.exe in it once, or make it with wineboot" >&2; exit 2; }
+msg_script=$(dirname -- "${BASH_SOURCE[0]}")/victory_i18n.py
+msg() { python3 "$msg_script" "$@"; }
+prefix=${1:-}
+[[ -n $prefix ]] || { msg bash-mfg-usage >&2; exit 2; }
+[[ -d $prefix/drive_c ]] || { msg bash-prefix-missing "prefix=$prefix" >&2; exit 2; }
 version=1.7.2
 package=e002d624e3e7ba5cedab7211043c096fe8f555c30ff43500235a0686c7893f22
 module=a9b1c01727fa72763bef8f604e44ec165ce1c98272de00719572b766a11cf28f
@@ -24,21 +27,21 @@ user=steamuser
 dir=$prefix/drive_c/users/$user/AppData/Local/victory/mfg-unlocker
 target=$dir/MFGUnlocker.dll
 if [[ -f $target ]] && [[ $(sha256sum "$target" | cut -d' ' -f1) == "$module" ]]; then
-    echo "MFG Unlocker $version is already in $dir"; exit 0
+    msg sdk-mfg-present "version=$version" "path=$dir"; exit 0
 fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-echo "MFG Unlocker $version (someone else's mod), from github.com/dashdogy/MFG-Unlocker (about 5 MB):"
+msg sdk-mfg-download "version=$version"
 curl --fail --location --proto '=https' --tlsv1.2 --progress-bar --output "$work/mfg.zip" "$url"
 hash=$(sha256sum "$work/mfg.zip" | cut -d' ' -f1)
-[[ $hash == "$package" ]] || { echo "the zip is not the v$version release (SHA-256 $hash); not kept" >&2; exit 1; }
+[[ $hash == "$package" ]] || { msg sdk-mfg-package-hash "version=$version" "hash=$hash" >&2; exit 1; }
 
 mkdir -p "$dir"
 # Only MFGUnlocker.dll and the licence and notice files, each under its own base name.
-python3 -I - "$work/mfg.zip" "$work" "$dir" <<'PY'
-import os, sys, zipfile
-archive, work, dest = sys.argv[1:]
+python3 -I - "$msg_script" "$work/mfg.zip" "$work" "$dir" <<'PY'
+import os, runpy, sys, zipfile
+helper, archive, work, dest = sys.argv[1:]
 docs = {"LICENSE", "LICENSE.txt", "NOTICE.md", "NOTICE.txt", "README.md", "README.txt"}
 dll = None
 with zipfile.ZipFile(archive) as z:
@@ -56,15 +59,15 @@ with zipfile.ZipFile(archive) as z:
         with z.open(info) as src, open(out, "wb") as dst:
             dst.write(src.read())
 if dll is None:
-    sys.exit("the zip has no MFGUnlocker.dll")
+    sys.exit(runpy.run_path(helper)["message"]("sdk-mfg-library-missing"))
 PY
 hash=$(sha256sum "$work/MFGUnlocker.dll" | cut -d' ' -f1)
-[[ $hash == "$module" ]] || { echo "MFGUnlocker.dll is not the v$version file (SHA-256 $hash); not kept" >&2; exit 1; }
+[[ $hash == "$module" ]] || { msg sdk-mfg-library-hash "version=$version" "hash=$hash" >&2; exit 1; }
 mv "$work/MFGUnlocker.dll" "$target"
-echo "  MFGUnlocker.dll  $(( $(stat -c %s "$target") / 1048576 )) MB, v$version, checked against the published SHA-256"
+msg sdk-mfg-hash-ok "mb=$(( $(stat -c %s "$target") / 1048576 ))" "version=$version"
 if compgen -G "$dir/LICENSE*" >/dev/null || compgen -G "$dir/NOTICE*" >/dev/null; then
-    echo "  in $dir (its licence and notices beside it)"
+    msg sdk-mfg-installed "path=$dir"
 else
-    echo "  in $dir (the zip carries no licence file: MIT, github.com/dashdogy/MFG-Unlocker/blob/main/LICENSE)"
+    msg bash-mfg-installed-license "path=$dir"
 fi
-echo "Turn it on in the game: F1, MFG UNLOCKER, ON (or victory play --set VICTORY_MFG_UNLOCKER=1)."
+msg bash-mfg-enable

@@ -88,7 +88,7 @@ static GAME_LICENSE: u8 = 0;
 static ADDON_LICENSES: u8 = 0;
 
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
-    tracing::info!(what, "store call: offline");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xstore-store-call-offline", {}, what,);
     xasync::finished(block, (&raw const FAILED).cast(), NETWORK_ERROR)
 }
 /// The result functions of calls that failed: their status.
@@ -170,10 +170,7 @@ extern "system" fn license_for_durables_async(
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xstore-durable-not-owned", {}, store_id = text(store_id).unwrap_or_default(),);
     license_for(false, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {

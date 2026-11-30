@@ -210,7 +210,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     // SAFETY: a fresh `D3D12_HEAP_TYPE_READBACK` buffer of `capacity` bytes,
     // mapped once for its lifetime.
     if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
-        tracing::warn!(capacity, "a read-back buffer could not be mapped");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-texback-a-read-back-buffer-could-not-be", {}, capacity,);
         return None;
     }
     POOL_MADE.fetch_add(1, Ordering::Relaxed);
@@ -273,7 +273,7 @@ fn kinds() -> &'static [(u64, u32, u32)] {
             })
             .collect();
         if !kinds.is_empty() {
-            tracing::info!(?kinds, "textures of these kinds that shaders write are copied back into title memory (VICTORY_TEXTURE_BACK)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-texback-textures-of-these-kinds-that-shaders-write", {}, ?kinds,);
         }
         kinds
     })
@@ -527,7 +527,7 @@ pub(crate) fn land(back: &Back) {
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-texback-skipping-texture-readbacks-whose-title-allocation-changed", {}, skipped,);
         }
         return;
     }
@@ -556,7 +556,7 @@ pub(crate) fn land(back: &Back) {
             let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
             if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-texback-a-texture-copied-back-could-not-be", {}, ?e, mip, slice,));
                 return false;
             }
         }
@@ -585,9 +585,9 @@ pub(crate) fn land(back: &Back) {
     if copied == 1 || copied.is_multiple_of(128) {
         if same() {
             let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
-            tracing::info!(copied, bytes = size, unchanged, put_mb = put as f64 / 1e6, "texture readback landed (VICTORY_TEXBACK_SAME=1)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-texback-texture-readback-landed-victory-texback-same-1", {}, copied, bytes = size, unchanged, put_mb = put as f64 / 1e6,);
         } else {
-            tracing::info!(copied, bytes = size, "texture readback landed");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-texback-texture-readback-landed", {}, copied, bytes = size,);
         }
     }
 }

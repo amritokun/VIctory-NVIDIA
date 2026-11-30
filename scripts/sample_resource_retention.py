@@ -4,10 +4,13 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import stat
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+
+message = run_path(str(Path(__file__).with_name("victory_i18n.py")))["message"]
 
 MIB = 1 << 20
 CACHE_PRIME = 96 * MIB
@@ -43,7 +46,7 @@ def snapshot(group, gpu, pid):
     root = ET.fromstring(subprocess.check_output(["nvidia-smi", "-i", gpu, "-q", "-x"], timeout=3))
     adapter = root.find("gpu")
     if adapter is None or adapter.findtext("uuid") != gpu:
-        raise ValueError("expected the selected NVIDIA GPU UUID")
+        raise ValueError(message("python-retention-gpu-uuid"))
     clients = adapter.findall("./processes/process_info")
     service_pids = set((group / "cgroup.procs").read_text().split())
 
@@ -65,7 +68,7 @@ def read_cache(cache, destination, size):
     start = time.monotonic_ns()
     for _ in range(size // MIB):
         if cache.readinto(destination) != len(destination):
-            raise ValueError("short read from the pressure fixture")
+            raise ValueError(message("python-retention-fixture-short"))
     return dict(start_ns=start, end_ns=time.monotonic_ns(), bytes=size)
 
 
@@ -74,7 +77,7 @@ def run(wine, exe, mode, gpu, output, small, cache_file, destination):
     group = Path("/sys/fs/cgroup") / path.lstrip("/")
     # The soft and hard limits and a fresh private prefix belong to the calling service.
     if (group / "memory.max").read_text().strip() == "max" or not os.environ.get("WINEPREFIX"):
-        raise RuntimeError("run in a bounded service with a private WINEPREFIX")
+        raise RuntimeError(message("python-retention-private-prefix"))
     phases = [("device", 0), *((p, w) for w in range(1, WAVES + 1) for p in ("verified", "between")),
               ("released", WAVES), ("idle", WAVES), ("device_dropped", WAVES)]
     size = 64 << 10 if small else 4 << 20
@@ -96,7 +99,7 @@ def run(wine, exe, mode, gpu, output, small, cache_file, destination):
                     _, wave, *times = line.split()
                     timed_waves += 1
                     if int(wave) != timed_waves or len(times) != len(TIMING_FIELDS) or active is None:
-                        raise ValueError(f"unexpected timing record for wave {wave}")
+                        raise ValueError(message("python-retention-timing-unexpected", wave=wave))
                     before, cache_read, ack_ns = active
                     timing = dict(zip(TIMING_FIELDS, map(int, times), strict=True))
                     print(json.dumps(dict(phase="timing", wave=int(wave), timing_us=timing, before=before,
@@ -107,7 +110,7 @@ def run(wine, exe, mode, gpu, output, small, cache_file, destination):
                 if line.startswith("SAMPLE "):
                     _, phase, wave, live, fixed, local, shared = line.split()
                     if seen >= len(phases) or phases[seen] != (phase, int(wave)):
-                        raise ValueError(f"unexpected phase {phase}/{wave}")
+                        raise ValueError(message("python-retention-phase-unexpected", phase=phase, wave=wave))
                     row = snapshot(group, gpu, child.pid)
                     row.update(phase=phase, wave=int(wave), transient_bytes=int(live), transfer_bytes=int(fixed),
                                dxgi_local=None if local == "NA" else int(local),
@@ -121,7 +124,7 @@ def run(wine, exe, mode, gpu, output, small, cache_file, destination):
                         cache_read = reader.submit(read_cache, cache_file, destination, CACHE_PER_WAVE) if cache_file else None
                         active = (before, cache_read, time.monotonic_ns())
                     if phase == "verified" and (active is not None or timed_waves != int(wave)):
-                        raise ValueError(f"missing timing record for wave {wave}")
+                        raise ValueError(message("python-retention-timing-missing", wave=wave))
                     child.stdin.write("next\n")
                     child.stdin.flush()
                     seen += 1
@@ -129,11 +132,11 @@ def run(wine, exe, mode, gpu, output, small, cache_file, destination):
                     _, actual_mode, creates, fences, checked, micros = line.split()
                     if (actual_mode, int(creates), int(fences), int(checked)) != (
                             mode, slots if mode == "reuse" else WAVES * slots, 2 * WAVES, 128 * MIB):
-                        raise ValueError("workload totals differ")
+                        raise ValueError(message("python-retention-workload-totals"))
                     result = dict(mode=mode, buffer_bytes=size, creates=int(creates), fences=int(fences), checked_bytes=int(checked),
                                   workload_us=int(micros))
             if child.wait(timeout=3) or result is None or seen != len(phases):
-                raise RuntimeError("incomplete workload")
+                raise RuntimeError(message("python-retention-workload-incomplete"))
             print(json.dumps(dict(phase="exit", **result, **snapshot(group, gpu, child.pid))), file=log)
         finally:
             if child.poll() is None:
@@ -148,18 +151,18 @@ def main(args):
     with cache_file.open("rb", buffering=0) as cache:
         info = os.fstat(cache.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size != CACHE_PRIME + CACHE_PER_WAVE * WAVES:
-            raise ValueError("use a regular 224 MiB private disk-backed pressure fixture")
+            raise ValueError(message("python-retention-fixture-invalid"))
         os.posix_fadvise(cache.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
         run(**args, cache_file=cache, destination=bytearray(MIB))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=message("python-retention-help"))
     parser.add_argument("wine")
     parser.add_argument("exe", type=Path)
     parser.add_argument("mode", choices=("release", "reuse", "hold"))
-    parser.add_argument("gpu", help="NVIDIA GPU UUID selected by the D3D12 probe")
+    parser.add_argument("gpu", help=message("python-retention-gpu-help"))
     parser.add_argument("output", type=Path)
-    parser.add_argument("--small", action="store_true", help="use 64 KiB transient buffers")
-    parser.add_argument("--cache-file", type=Path, help="read a cold 224 MiB private disk-backed file during the workload")
+    parser.add_argument("--small", action="store_true", help=message("python-retention-small-help"))
+    parser.add_argument("--cache-file", type=Path, help=message("python-retention-cache-help"))
     main(vars(parser.parse_args()))

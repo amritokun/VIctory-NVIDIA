@@ -320,10 +320,7 @@ fn layout(vendor: u16) -> Layout {
     match set.as_deref().map(|t| (t, Layout::parse(t))) {
         Some((_, Some(layout))) => layout,
         Some((text, None)) => {
-            tracing::warn!(
-                text,
-                "VICTORY_PAD_BUTTONS: not 12 or 16 button numbers; the pad's own layout is used"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-generic-victory-pad-buttons-not-12-or-16", {}, text,);
             Layout::for_pad(vendor)
         }
         None => Layout::for_pad(vendor),
@@ -463,7 +460,7 @@ mod host {
                     }
                 });
             if let Err(error) = started {
-                tracing::warn!(%error, "no generic pads: the thread looking for them could not start");
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-generic-no-generic-pads-the-thread-looking-for", {}, %error,);
             }
         });
         LazyLock::force(&STARTED);
@@ -717,7 +714,7 @@ mod host {
         lock().retain(|pad| {
             let present = paths.contains(&pad.path);
             if !present {
-                tracing::info!(name = %pad.name, "generic pad gone");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-generic-generic-pad-gone", {}, name = %pad.name,);
             }
             present
         });
@@ -750,14 +747,14 @@ mod host {
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let id = ID | NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let buttons = parser.buttons(BUTTON_PAGE);
-            tracing::info!(
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-generic-generic-pad-connected-victory-pad-buttons-sets",
+                {},
                 path = %lower,
                 name = %name,
                 id = %format!("{vendor:04X}:{product:04X}"),
                 values = %shape.describe(),
                 buttons,
                 layout = %layout.text(),
-                "generic pad connected (VICTORY_PAD_BUTTONS sets another layout; `victory pads` shows its buttons)"
             );
             lock().push(Pad {
                 id,
@@ -782,7 +779,7 @@ mod host {
                 .spawn(move || reader.run())
             {
                 lock().retain(|pad| pad.id != id);
-                tracing::warn!(%error, "could not start a generic pad reader");
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-generic-could-not-start-a-generic-pad-reader", {}, %error,);
             }
         }
     }
@@ -841,11 +838,7 @@ mod host {
                             seen[i] = true;
                             off[i] = off_centre(&self.shape, i, value);
                             if off[i] {
-                                tracing::warn!(
-                                    axis = AXIS_NAMES[i],
-                                    "generic pad: an axis that should rest at its centre does not \
-                                     (a throttle or a pedal?); it is not read until the pad reconnects"
-                                );
+                                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-generic-generic-pad-an-axis-that-should-rest", {}, axis = AXIS_NAMES[i],);
                             }
                         }
                     }
@@ -882,7 +875,7 @@ mod host {
                 .find(|pad| pad.id == self.id)
                 .map(|pad| pad.name.clone())
                 .unwrap_or_default();
-            tracing::info!(why, name = %name, "generic pad disconnected");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-generic-generic-pad-disconnected", {}, why, name = %name,);
             lock().retain(|pad| pad.id != self.id);
         }
     }

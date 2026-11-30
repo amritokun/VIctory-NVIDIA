@@ -6,6 +6,7 @@ param(
     [switch]$PersistentFault,
     [string]$LogDir='./vn03e-recovery-logs'
 )
+. (Join-Path $PSScriptRoot '../scripts/victory-i18n.ps1')
 $ErrorActionPreference='Stop'
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
 if ($FaultExe) { $FaultExe=(Resolve-Path -LiteralPath $FaultExe).Path }
@@ -24,7 +25,7 @@ try {
         $child=New-Object Diagnostics.Process
         $child.StartInfo=$info
         try {
-            if (!$child.Start()) { throw 'Child launch failed' }
+            if (!$child.Start()) { throw (Get-VictoryMessage recover-child-error) }
             $out=$child.StandardOutput.ReadToEndAsync()
             $err=$child.StandardError.ReadToEndAsync()
             $finished=$child.WaitForExit($TimeoutSeconds*1000)
@@ -34,7 +35,7 @@ try {
             $valid=$finished -and $child.ExitCode -eq 0 -and $text.Contains('Combined SR readback PASS:') -and $text.Contains('PASS=true') -and !$text.Contains('PASS=false') -and $text.Contains('Streamline shut down: ok (0)')
             Write-Output "ATTEMPT=$attempt PID=$($child.Id) EXIT=$($child.ExitCode) VALID=$valid TIMEOUT=$(!$finished)"
             if ($valid) { Write-Output 'PROCESS_RECOVERY=PASS'; exit 0 }
-            if ($inject -and !$text.Contains('queue Signal')) { throw 'Fault control did not reach the intended Signal path' }
+            if ($inject -and !$text.Contains('queue Signal')) { throw (Get-VictoryMessage recover-fault-incorrect) }
         } finally {
             if ($child.Id -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() }
             $child.Dispose()

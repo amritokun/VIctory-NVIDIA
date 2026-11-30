@@ -78,7 +78,7 @@ pub extern "C" fn curl_free(p: *mut c_void) {
 // Global state.
 
 pub extern "C" fn curl_global_init(_flags: c_long) -> Code {
-    tracing::info!("XCurl: initialized (offline: every transfer fails to resolve its host)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xcurl-xcurl-initialized-offline-every-transfer-fails-to", {});
     CURLE_OK
 }
 pub extern "C" fn curl_global_init_mem(_flags: c_long, _m: Ptr, _f: Ptr, _r: Ptr, _s: Ptr, _c: Ptr) -> Code {
@@ -161,7 +161,7 @@ pub extern "C" fn curl_easy_perform(h: *mut Easy) -> Code {
 }
 
 fn fail(e: &Easy) -> Code {
-    tracing::debug!(url = ?e.url, "XCurl: transfer refused (offline)");
+    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xcurl-xcurl-transfer-refused-offline", {}, url = ?e.url,);
     if e.error_buffer != 0 {
         let message = OFFLINE.to_bytes_with_nul();
         // SAFETY: the title's buffer of `CURL_ERROR_SIZE` bytes.

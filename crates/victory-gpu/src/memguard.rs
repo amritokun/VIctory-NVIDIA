@@ -112,11 +112,7 @@ pub(crate) fn floors() -> Floors {
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
         );
-        tracing::info!(
-            physical_mb = floors.physical >> 20,
-            commit_mb = floors.commit >> 20,
-            "memory guard: a driver compile starts one at a time while free physical memory is under the first floor, and is put off while it would leave commit under the second (VICTORY_MEMORY_FLOOR_MB, VICTORY_COMMIT_FLOOR_MB; 0 turns a check off)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-memguard-memory-guard-a-driver-compile-starts-one", {}, physical_mb = floors.physical >> 20, commit_mb = floors.commit >> 20,);
         floors
     })
 }
@@ -136,13 +132,13 @@ thread_local! {
 pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figures>) {
     let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-memguard-memory-guard-a-compile-is-put-off",
+            {},
             what,
             so_far = n,
             free_physical_mb = figures.map_or(0, |f| f.free_physical >> 20),
             free_commit_mb = figures.map_or(0, |f| f.free_commit >> 20),
             reason = verdict.text(),
-            "memory guard: a compile is put off (it is made again later; the process goes on)"
         );
     }
     DEFERRED.set(true);

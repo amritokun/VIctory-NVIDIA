@@ -74,7 +74,7 @@ fn run(every: Duration) {
         std::thread::sleep(Duration::from_secs(1));
     };
     let Some((_buffer, mapped)) = shared else {
-        tracing::warn!("VICTORY_MEM_PROBE: no shared buffer");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-memprobe-victory-mem-probe-no-shared-buffer", {});
         return;
     };
     let mut plain = vec![1u64; SIZE / 8];
@@ -89,11 +89,18 @@ fn run(every: Duration) {
             // SAFETY: a plain query.
             unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() }
         };
-        tracing::info!(
-            "memory probe at {:.0} s (VICTORY_MEM_PROBE): shared with the card read {sr:.2} GB/s, write {sw:.2} GB/s, {sf} faults; \
-             plain read {pr:.2} GB/s, write {pw:.2} GB/s, {pf} faults; the process took {} page faults since the last probe; on CPU {cpu}",
-            start.elapsed().as_secs_f64(),
-            now - last
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-memprobe-memory-probe-at-0-s-victory-mem",
+            {
+                "value1" => format!("{:.0}", start.elapsed().as_secs_f64()),
+                "sr" => format!("{:.2}", sr),
+                "sw" => format!("{:.2}", sw),
+                "sf" => (sf).to_string(),
+                "pr" => format!("{:.2}", pr),
+                "pw" => format!("{:.2}", pw),
+                "pf" => (pf).to_string(),
+                "value2" => (now - last).to_string(),
+                "cpu" => (cpu).to_string(),
+            },
         );
         last = now;
     }

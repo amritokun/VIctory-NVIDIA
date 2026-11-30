@@ -50,8 +50,8 @@ fn asked() -> Option<Duration> {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
         let ms = parse_ms(&spec);
         match ms {
-            Some(d) => tracing::info!(interval = ?d, "frame interval of ours in place of the title's (VICTORY_FRAME_INTERVAL_MS)"),
-            None => tracing::warn!(spec, "VICTORY_FRAME_INTERVAL_MS: expected milliseconds from 0 to 1000; the title's interval kept"),
+            Some(d) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-frame-frame-interval-of-ours-in-place-of", {}, interval = ?d,),
+            None => victory_i18n::log!(tracing::Level::WARN, "log-gpu-frame-victory-frame-interval-ms-expected-milliseconds-from", {}, spec,),
         }
         ms
     })
@@ -90,8 +90,8 @@ fn interval_override() -> Option<Duration> {
         let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
         let interval = (1_000..=1_000_000).contains(&us).then(|| Duration::from_micros(us));
         match interval {
-            Some(interval) => tracing::info!(?interval, "VICTORY_FRAME_INTERVAL_US: frame interval overridden"),
-            None => tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"),
+            Some(interval) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-frame-victory-frame-interval-us-frame-interval-overridden", {}, ?interval,),
+            None => victory_i18n::log!(tracing::Level::WARN, "log-extra-gpu-frame-victory-frame-interval-us-outside-1000-1000000", {}, us,),
         }
         interval
     })
@@ -115,7 +115,7 @@ pub(crate) extern "system" fn set_interval(
     // The loader patches the title's own rate to the same interval, so its
     // limiter does not keep a 33.3 ms tick under a 1 ms clock.
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
-    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-frame-frame-interval", {}, ?interval, title = ?asked_by_title, period, flags,);
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -244,16 +244,7 @@ pub(crate) extern "system" fn wait(
         }
     }
     #[cfg(feature = "diagnostics")]
-    tracing::debug!(
-        kind,
-        timeout_ms,
-        flags,
-        hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
-        frame = current(),
-        "frame wait"
-    );
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-frame-frame-wait", {}, kind, timeout_ms, flags, hr, tick, wait_us = wait.as_micros() as u64, frame = current(),);
     hr
 }
 
@@ -325,7 +316,7 @@ mod pace {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            tracing::info!("frame waits in the last 5 s: {list}");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-frame-frame-waits-in-the-last-5-s", {"list" => (list).to_string()});
             w.since = now;
             w.by.clear();
         }
@@ -360,13 +351,13 @@ mod pace {
             s.n += 1;
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-frame-frame-pacing-times-between-frame-beginnings-bands",
+                {},
                 frames = s.n,
                 mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
                 max_ms = format_args!("{:.1}", s.max_ms),
                 bands = ?s.bands,
                 alternations = s.alternations,
-                "frame pacing: times between frame beginnings (bands <12, <20, <28, <38, <55, <70, more ms)"
             );
             s.since = now;
             s.bands = [0; 7];

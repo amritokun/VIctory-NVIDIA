@@ -155,19 +155,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             crate::inplace::counted(window, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
-                tracing::info!(
-                    start = format_args!("{start:#x}"),
-                    len,
-                    window,
-                    "renderer port 1: title memory in place, read and written by the card where the title has it"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-port-renderer-port-1-title-memory-in-place", {}, start = format_args!("{start:#x}"), len, window,);
             }
             Some(placed)
         }
         Err((at, why)) => {
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-port-renderer-port-1-title-memory-not-in", {}, start = format_args!("{start:#x}"), len, window, why,);
             }
             None
         }
@@ -240,13 +235,13 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
         Ok(heap) => {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-port-renderer-port-1-a-stretch-of-the",
+                {},
                 start = format_args!("{first:#x}"),
                 bytes,
                 section = format_args!("{:p}", stretch.section),
                 offset = format_args!("{offset:#x}"),
                 view = format_args!("{view:#x}"),
-                "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
@@ -330,24 +325,7 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
-         (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
-        s[0],
-        s[1] >> 20,
-        s[2],
-        per[0],
-        per[1] / 1024.0,
-        per[2],
-        per[3] / 1024.0,
-        s[3],
-        s[4],
-        s[5],
-        s[6],
-        s[7],
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-port-renderer-port-1-victory-port-constants-1", {"value1" => (s[0]).to_string(), "value2" => (s[1] >> 20).to_string(), "value3" => (s[2]).to_string(), "value4" => format!("{:.0}", per[0]), "value5" => format!("{:.1}", per[1] / 1024.0), "value6" => format!("{:.1}", per[2]), "value7" => format!("{:.1}", per[3] / 1024.0), "value8" => (s[3]).to_string(), "value9" => (s[4]).to_string(), "value10" => (s[5]).to_string(), "value11" => (s[6]).to_string(), "value12" => (s[7]).to_string()});
 }
 
 #[cfg(test)]

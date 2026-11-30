@@ -818,8 +818,8 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
         std::io::Write::flush(&mut out)
     });
     match written {
-        Ok(()) => tracing::info!(file = %file.display(), summary = %beside.display(), events, lost, "the timeline is written"),
-        Err(e) => tracing::warn!(error = %e, file = %file.display(), "the timeline could not be written"),
+        Ok(()) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-report-the-timeline-is-written", {}, file = %file.display(), summary = %beside.display(), events, lost,),
+        Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-report-the-timeline-could-not-be-written", {}, error = %e, file = %file.display(),),
     }
 }
 

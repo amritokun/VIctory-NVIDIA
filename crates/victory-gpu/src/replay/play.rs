@@ -777,7 +777,7 @@ impl Player {
         let resources = self.frame.resources.iter().filter(|r| {
             matches!(r.place, Place::Committed { flags, .. } if nonresident(flags))
         }).count();
-        tracing::debug!(heaps, resources, "recreating non-resident allocations as resident");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-play-recreating-non-resident-allocations-as-resident", {}, heaps, resources,);
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -918,7 +918,13 @@ impl Player {
                 }
                 (e, _) => {
                     if failed == 0 {
-                        tracing::warn!("resource {} not made: {e:?}: {r:?}", r.id);
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-play-resource-not-made-e-r",
+                            {
+                                "value1" => (r.id).to_string(),
+                                "e" => format!("{:?}", e),
+                                "r" => format!("{:?}", r),
+                            },
+                        );
                     }
                     failed += 1;
                 }
@@ -952,7 +958,13 @@ impl Player {
                 }
                 // (Another vendor's card than the one recorded on may refuse one: what
                 // uses it is then not made.)
-                Err(e) => tracing::warn!("root signature {id} not made ({} bytes): {e}", blob.0.len()),
+                Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-play-root-signature-id-not-made-bytes-e",
+                              {
+                                  "id" => (id).to_string(),
+                                  "value1" => (blob.0.len()).to_string(),
+                                  "e" => (e).to_string(),
+                              },
+                          ),
             }
         }
         for s in &self.frame.signatures {
@@ -1560,7 +1572,12 @@ impl Player {
                 // SAFETY: as above.
                 self.worker.run(|list| unsafe { list.ResourceBarrier(all) }).with_context(|| format!("state changes of loaded resources, step {k} of {n}"))?;
             }
-            tracing::info!("state changes done: {} idle, {} loaded", early.len(), into.len());
+            victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-play-state-changes-done-idle-loaded",
+                {
+                    "value1" => (early.len()).to_string(),
+                    "value2" => (into.len()).to_string(),
+                },
+            );
         } else {
             self.worker.run(|list| {
                 // SAFETY: an open list; live resources.
@@ -1583,7 +1600,15 @@ impl Player {
                 };
                 let r = &player.frame.resources[o.index];
                 if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
-                    tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-play-contents-of-first-count-bytes",
+                        {
+                            "value1" => (r.id).to_string(),
+                            "value2" => (r.name).to_string(),
+                            "value3" => (c.first).to_string(),
+                            "value4" => (c.count).to_string(),
+                            "len" => (len).to_string(),
+                        },
+                    );
                 }
                 // SAFETY: an open list; live resources.
                 unsafe {
@@ -1954,11 +1979,11 @@ impl Player {
                 )),
             }
         }
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-play-copies-of-what-the-frame-changes",
+            {},
             resources = self.masters.len(),
             mb = total >> 20,
             in_pc_memory_mb = in_pc >> 20,
-            "copies of what the frame changes"
         );
         // Filled now: the resources are as at the frame's start. Masters
         // stay in the copy-source state (buffers decay).
@@ -3541,7 +3566,7 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
                         l.SetEnableGPUBasedValidation(true);
                     }
                 }),
-                Err(e) => tracing::warn!("no debug layer: {e}"),
+                Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-extra-gpu-play-no-debug-layer-e", {"e" => (e).to_string()}),
             }
         }
         if breadcrumbs {
@@ -3571,10 +3596,7 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             }
         }
         if adapter.is_none() {
-            tracing::warn!(
-                "the adapter recorded on ({}) is not here: the default one is used",
-                frame.adapter
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-play-the-adapter-recorded-on-is-not-here", {"value1" => (frame.adapter).to_string()});
         }
         let mut device: Option<ID3D12Device> = None;
         match &adapter {
@@ -3594,7 +3616,7 @@ fn log_replay_breadcrumbs(device: &ID3D12Device) {
         if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
             && fault.PageFaultVA != 0
         {
-            tracing::error!(va = format_args!("{:#x}", fault.PageFaultVA), "replay GPU page fault");
+            victory_i18n::log!(tracing::Level::ERROR, "log-gpu-play-replay-gpu-page-fault", {}, va = format_args!("{:#x}", fault.PageFaultVA),);
         }
         if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
@@ -3603,7 +3625,7 @@ fn log_replay_breadcrumbs(device: &ID3D12Device) {
                 let done = crumb.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < crumb.BreadcrumbCount && !crumb.pCommandHistory.is_null() {
                     let op = *crumb.pCommandHistory.add(done as usize);
-                    tracing::error!(done, total = crumb.BreadcrumbCount, op = op.0, "incomplete replay command list");
+                    victory_i18n::log!(tracing::Level::ERROR, "log-gpu-play-incomplete-replay-command-list", {}, done, total = crumb.BreadcrumbCount, op = op.0,);
                 }
                 node = crumb.pNext;
             }

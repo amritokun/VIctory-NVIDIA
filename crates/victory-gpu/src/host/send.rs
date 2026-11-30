@@ -112,10 +112,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
             .name("victory-send-pass".into())
             .spawn(move || {
                 PASS.get_or_init(|| make_pass(&device));
-                tracing::info!(
-                    ms = began.elapsed().as_millis() as u64,
-                    "the pass for changed words is made (VICTORY_SEND_PASS_AWAY)"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-send-the-pass-for-changed-words-is-made", {}, ms = began.elapsed().as_millis() as u64,);
             });
         if spawned.is_err() {
             return PASS.get_or_init(|| make_pass(&host.device)).as_ref();

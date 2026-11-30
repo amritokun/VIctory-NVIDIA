@@ -231,7 +231,7 @@ pub(super) fn wrap_own() {
     find_real();
     // SAFETY: our own module's mapped image.
     let changed = unsafe { wrap_imports() };
-    tracing::info!(changed, "the timeline's wrappers are in (VICTORY_TIMELINE)");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-hooks-the-timeline-s-wrappers-are-in-victory", {}, changed,);
 }
 
 fn find_real() {

@@ -91,13 +91,14 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         }
     }
 
-    println!("{images} images scanned, {} unreadable", failed.len());
+    use victory_core::i18n::tr;
+    println!("{}", tr!("census-images", "images" => images, "unreadable" => failed.len()));
     for error in &failed {
-        println!("  skipped {error}");
+        println!("  {}", tr!("census-skipped", "error" => error.as_str()));
     }
     println!(
         "\n{:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
-        "dll", "funcs", "hle", "host", "missing", "images"
+        "dll", tr!("census-functions"), "hle", tr!("census-host"), tr!("census-missing"), tr!("census-image-column")
     );
     let (mut f, mut h, mut o, mut m) = (0, 0, 0, 0);
     for (dll, s) in &dlls {
@@ -114,12 +115,12 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         o += s.host;
         m += s.missing;
     }
-    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
+    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", tr!("census-total"));
 
     if list_missing {
         let mut rows: Vec<_> = missing.into_iter().collect();
         rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-        println!("\nmissing (by number of images using it)");
+        println!("\n{}", tr!("census-missing-heading"));
         for ((dll, sym), users) in rows {
             println!("  {:>4}  {dll}!{sym}", users.len());
         }

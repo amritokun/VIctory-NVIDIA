@@ -140,7 +140,7 @@ pub(crate) fn record(
         match Pass::new(host) {
             Ok(p) => *pass = Some(p),
             Err(e) => {
-                tracing::warn!(error = %e, "fallback upscaling: the pass was not made");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-upscale-fallback-fallback-upscaling-the-pass-was-not-made", {}, error = %e,);
                 return false;
             }
         }
@@ -234,7 +234,7 @@ pub fn upscale(up: &Upscale) -> bool {
             crate::external::output_written(output);
             let n = RAN.fetch_add(1, Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
-                tracing::info!(n, ?render, ?size, "fallback upscaling (bilinear) where DLSS took none and the title's own cannot run");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-upscale-fallback-fallback-upscaling-bilinear-where-dlss-took-none", {}, n, ?render, ?size,);
             }
             true
         }),

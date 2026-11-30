@@ -26,13 +26,13 @@ function Get-SplashImage([string]$Exe, [string]$Splash) {
                 Move-Item -LiteralPath "$file.part" $file -Force
             } catch {
                 Remove-Item -LiteralPath "$file.part" -ErrorAction SilentlyContinue
-                Write-Host "Could not get $Splash ($($_.Exception.Message)): the title's own splash instead."
+                Write-Host (Get-VictoryMessage splash-image-download-error @{path = $Splash; error = $_.Exception.Message})
             }
         }
         if (Test-Path -LiteralPath $file) { return $file }
     } elseif ($Splash) {
         if (Test-Path -LiteralPath $Splash) { return (Resolve-Path -LiteralPath $Splash).Path }
-        Write-Host "No $Splash`: the title's own splash instead."
+        Write-Host (Get-VictoryMessage splash-image-missing @{path = $Splash})
     }
     $dir = [IO.Path]::GetDirectoryName($Exe)
     $name = 'xbs_splash.png'
@@ -60,6 +60,9 @@ function Get-SplashIcon([string]$Exe) {
 # launcher's thread writes.
 $script:PreloadWindowUi = {
     param($sync)
+    $script:VictoryCatalog = $sync.Catalog
+    $script:VictoryLanguage = $sync.Language
+    Set-Item -Path Function:Get-VictoryMessage -Value ([scriptblock]::Create($sync.Translate))
     try {
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         if (-not ('VictoryPreloadNative' -as [type])) {
@@ -153,10 +156,10 @@ public static class VictoryPreloadNative {
         }
         function Format-Clock([double]$s) { '{0}:{1:00}' -f [int][Math]::Floor($s / 60), [int][Math]::Floor($s % 60) }
         function Format-Left([double]$s) {
-            if ($s -lt 45) { 'less than a minute left' }
-            elseif ($s -lt 90) { 'about a minute left' }
-            elseif ($s -lt 5400) { 'about {0} min left' -f [int][Math]::Round($s / 60) }
-            else { 'about {0:N1} h left' -f ($s / 3600) }
+            if ($s -lt 45) { (Get-VictoryMessage splash-under-minute) }
+            elseif ($s -lt 90) { (Get-VictoryMessage splash-one-minute) }
+            elseif ($s -lt 5400) { (Get-VictoryMessage splash-minutes-left @{minutes = ([int][Math]::Round($s / 60))}) }
+            else { (Get-VictoryMessage splash-hours-left @{hours = ('{0:N1}' -f ($s / 3600))}) }
         }
         # How far the step is, 0 to 1, or -1 when it cannot be told.
         function Get-Fraction {
@@ -170,7 +173,7 @@ public static class VictoryPreloadNative {
         $form.FormBorderStyle = 'None'
         $form.StartPosition = 'CenterScreen'
         $form.ClientSize = New-Object Drawing.Size($W, $H)
-        $form.Text = 'Victory: preloading shaders'
+        $form.Text = (Get-VictoryMessage splash-window-title)
         $form.BackColor = $ink
         $form.KeyPreview = $true
         $form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($form, $true, $null)
@@ -185,7 +188,7 @@ public static class VictoryPreloadNative {
         $skip = {
             if ($sync.Phase -ne 'preload' -or $sync.Skipped) { return }
             $answer = [Windows.Forms.MessageBox]::Show($form,
-                "Stop the preload and start the game now?`n`nWhat is done so far is kept: the next preload goes on from there.",
+                (Get-VictoryMessage splash-skip-confirm) + ("{0}{0}" -f [Environment]::NewLine) + (Get-VictoryMessage splash-skip-resume),
                 'Victory', 'YesNo', 'Question')
             if ($answer -ne 'Yes' -or $sync.Phase -ne 'preload') { return }
             $sync.Skipped = $true
@@ -208,34 +211,34 @@ public static class VictoryPreloadNative {
                 $view.SkipRect = $null
 
                 if ($phase -eq 'preload') {
-                    $eyebrow = 'PRELOADING SHADERS'
-                    $title = switch ($step) { 1 { "Translating the game's shaders" } 2 { 'Building the pipelines from earlier runs' } default { 'Storing the pipelines for loading' } }
+                    $eyebrow = (Get-VictoryMessage splash-preloading)
+                    $title = switch ($step) { 1 { (Get-VictoryMessage splash-translating-shaders) } 2 { (Get-VictoryMessage splash-building-pipelines) } default { (Get-VictoryMessage splash-saving-library) } }
                     $done = [int]$sync.Done; $total = [int]$sync.Total
                     $parts = @()
                     $parts += switch ($step) {
-                        1 { if ($total -gt 0) { '{0:N0} of about {1:N0} shaders' -f $done, $total } else { '{0:N0} shaders translated' -f $done } }
-                        2 { if ($sync.Counted -and $total -eq 0) { 'none new to build' } elseif ($total -gt 0) { '{0:N0} of {1:N0} pipelines' -f $done, $total } else { 'counting the pipelines' } }
-                        default { if ($total -gt 0) { '{0:N0} of {1:N0} pipelines stored' -f $done, $total } else { 'counting the pipelines' } }
+                        1 { if ($total -gt 0) { (Get-VictoryMessage splash-shaders-estimate @{done = ('{0:N0}' -f $done); total = ('{0:N0}' -f $total)}) } else { (Get-VictoryMessage splash-shaders-done @{done = ('{0:N0}' -f $done)}) } }
+                        2 { if ($sync.Counted -and $total -eq 0) { (Get-VictoryMessage splash-no-pipelines) } elseif ($total -gt 0) { (Get-VictoryMessage splash-pipelines-done @{done = ('{0:N0}' -f $done); total = ('{0:N0}' -f $total)}) } else { (Get-VictoryMessage splash-counting-pipelines) } }
+                        default { if ($total -gt 0) { (Get-VictoryMessage splash-library-done @{done = ('{0:N0}' -f $done); total = ('{0:N0}' -f $total)}) } else { (Get-VictoryMessage splash-counting-pipelines) } }
                     }
-                    if ($step -eq 2 -and [int]$sync.Failed -gt 0) { $parts += '{0:N0} failed' -f [int]$sync.Failed }
+                    if ($step -eq 2 -and [int]$sync.Failed -gt 0) { $parts += (Get-VictoryMessage splash-pipelines-failed @{count = ('{0:N0}' -f [int]$sync.Failed)}) }
                     $inStep = ($now - $sync.StepBegan).TotalSeconds
-                    if ($fraction -ge 0.01 -and $fraction -lt 1 -and $inStep -ge 8) { $parts += (Format-Left ($inStep * (1 - $fraction) / $fraction)) + ' in this step' }
-                    $parts += (Format-Clock ($now - $sync.Began).TotalSeconds) + ' elapsed'
+                    if ($fraction -ge 0.01 -and $fraction -lt 1 -and $inStep -ge 8) { $parts += (Get-VictoryMessage splash-step-estimate @{estimate = (Format-Left ($inStep * (1 - $fraction) / $fraction))}) }
+                    $parts += (Get-VictoryMessage splash-elapsed @{time = (Format-Clock ($now - $sync.Began).TotalSeconds)})
                     # (Characters past ASCII by their codes: Windows PowerShell reads a .ps1 without a BOM as ANSI.)
                     $stats = $parts -join "   $([char]0x00B7)   "
                     $detail = [string]$sync.Last
-                    if ($sync.Skipped) { $title = 'Stopping the preload'; $stats = 'What is done so far is kept.' }
+                    if ($sync.Skipped) { $title = (Get-VictoryMessage splash-stopping); $stats = (Get-VictoryMessage splash-kept) }
                 } else {
-                    $eyebrow = if ($sync.Ok) { 'SHADERS READY' } else { 'PRELOAD STOPPED' }
-                    $title = 'Starting the game'
+                    $eyebrow = if ($sync.Ok) { (Get-VictoryMessage splash-ready) } else { (Get-VictoryMessage splash-stopped) }
+                    $title = (Get-VictoryMessage splash-starting)
                     $stats = [string]$sync.Note
-                    $detail = "This window closes when the game's window opens."
+                    $detail = (Get-VictoryMessage splash-closing)
                 }
 
                 # Eyebrow, and the three steps on its right: done ones pink, this one white, the rest dim.
                 Write-Text $g $eyebrow $fEyebrow $pink $pad $yEyebrow ($wide / 2) $sfL
                 $cx = $W - $pad
-                $names = 'SHADERS', 'PIPELINES', 'LIBRARY'
+                $names = (Get-VictoryMessage splash-step-shaders), (Get-VictoryMessage splash-step-pipelines), (Get-VictoryMessage splash-step-library)
                 for ($i = 2; $i -ge 0; $i--) {
                     $size = $g.MeasureString($names[$i], $fEyebrow, [Drawing.PointF]::Empty, $sfL)
                     $cx -= $size.Width
@@ -272,7 +275,7 @@ public static class VictoryPreloadNative {
                 # Stats, and Skip on their right while the preload runs.
                 $skipW = 0
                 if ($phase -eq 'preload' -and -not $sync.Skipped) {
-                    $label = "Skip and start the game  $([char]0x203A)"
+                    $label = (Get-VictoryMessage splash-skip @{arrow = ([char]0x203A)})
                     $skipW = $g.MeasureString($label, $fSkip, [Drawing.PointF]::Empty, $sfL).Width + 4 * $u
                     $view.SkipRect = New-Object Drawing.RectangleF(($W - $pad - $skipW - 8 * $u), ($yStats - 6 * $u), ($skipW + 16 * $u), (32 * $u))
                     $color = if ($view.Hover) { $orange } else { $pink }
@@ -350,6 +353,8 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
         $now = [DateTime]::UtcNow
         $sync = [hashtable]::Synchronized(@{
                 Splash = $Splash; Icon = $Icon; StateFile = $StateFile; HostPid = $PID
+                Catalog = $script:VictoryCatalog; Language = $script:VictoryLanguage
+                Translate = (Get-Command Get-VictoryMessage).ScriptBlock.ToString()
                 Began = $now; StepBegan = $now; Phase = 'preload'; Step = 1; Done = 0; Total = 0; Counted = $false
                 Failed = 0; Last = ''; Note = ''; Ok = $false; Skipped = $false; Close = $false; Error = ''
             })
@@ -365,13 +370,40 @@ function Start-PreloadWindow([string]$Splash, [string]$Icon, [string]$StateFile)
         $sync.PowerShell = $ps
         return $sync
     } catch {
-        Write-Host "No progress window ($($_.Exception.Message)); the preload's progress is below."
+        Write-Host (Get-VictoryMessage splash-unavailable @{error = $_.Exception.Message})
         return $null
     }
 }
 
-# Reads one line of `victory preload` (apps/victory/src/translate.rs `precompile`, warm.rs `run` and
-# `into_library` print them).
+# The JSONL phase and progress records drive the window when supported by the executable.
+function Update-PreloadStatus($sync, $record) {
+    if (-not $sync) { return }
+    $n = switch ($record.phase) { 'shaders' { 1 } 'pipelines' { 2 } 'library' { 3 } }
+    if (-not $n) { return }
+    switch ($record.event) {
+        'phase' {
+            $sync.Step = $n; $sync.Done = 0; $sync.StepBegan = [DateTime]::UtcNow
+            if ($n -ne 1) { $sync.Total = [int]$record.total; $sync.Counted = $true }
+        }
+        'progress' {
+            if ($sync.Step -ne $n) { return }
+            $sync.Done = [Math]::Max($sync.Done, [int]$record.done)
+            if ($n -eq 1 -and $sync.Done -gt $sync.Total) { $sync.Total = 0 }
+            if ($record.PSObject.Properties['total']) { $sync.Total = [int]$record.total }
+            if ($n -eq 2) { $sync.Failed = [int]$record.failed }
+        }
+        'stage_result' {
+            if ($sync.Step -ne $n) { return }
+            $sync.Done = [int]$record.done; $sync.Total = [int]$record.total
+            if ($n -eq 1 -and $sync.StateFile) {
+                try { Set-Content -LiteralPath $sync.StateFile -Value "shaders=$($sync.Done)" -Encoding ascii } catch { }
+            }
+            if ($n -eq 2) { $sync.Failed = [int]$record.failed }
+        }
+    }
+}
+
+# Progress from older, English-only executables.
 function Update-PreloadWindow($sync, [string]$Line) {
     if (-not $sync) { return }
     $t = $Line.Trim()

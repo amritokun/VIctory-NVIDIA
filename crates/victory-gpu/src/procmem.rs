@@ -251,47 +251,41 @@ fn log() {
         .iter()
         .map(|&(at, b, k)| format!("{at:#x} {} MB {}", mb(b), if k == Kind::Private { "private" } else { "mapped" }))
         .collect();
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-procmem-process-memory-mb-private-by-the-system",
+        {
+            "value1" => (mb(private)).to_string(),
+            "value2" => (mb(working)).to_string(),
+            "value3" => (mb(seen)).to_string(),
+            "value4" => (census.regions).to_string(),
+            "value5" => (walked.as_millis()).to_string(),
+            "value6" => (mb(census.private[0])).to_string(),
+            "value7" => (mb(census.mapped[0])).to_string(),
+            "value8" => (sections[0]).to_string(),
+            "value9" => (mb(sections[1])).to_string(),
+            "value10" => (mb(census.private[1])).to_string(),
+            "value11" => (mb(mapped_other)).to_string(),
+            "value12" => (mb(library)).to_string(),
+            "value13" => (mb(census.image)).to_string(),
+            "value14" => (mb(free)).to_string(),
+            "shaders" => (shaders).to_string(),
+            "value16" => (mb(shader_bytes)).to_string(),
+            "translated" => (translated).to_string(),
+            "value18" => (mb(translated_bytes)).to_string(),
+            "value19" => (copies[0]).to_string(),
+            "value20" => (mb(copies[1])).to_string(),
+            "value21" => (heap[0]).to_string(),
+            "value22" => (mb(heap[1])).to_string(),
+            "value24" => (mb(saved)).to_string(),
+            "value25" => (mb(trimmed)).to_string(),
+            "value26" => (mb(staging)).to_string(),
+            "lists_held" => (lists_held).to_string(),
+            "value28" => (mb(lists_held_bytes)).to_string(),
+            "value29" => (mb(found)).to_string(),
+            "value30" => (mb(private.saturating_sub(found))).to_string(),
+            "value31" => (if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") }).to_string(),
+            "heaps" => (heaps).to_string(),
+        },
         n = N.fetch_add(1, Relaxed) + 1,
-        "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
-         ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
-         reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
-         pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
-         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
-         heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
-         PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
-         {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
-        mb(private),
-        mb(working),
-        mb(seen),
-        census.regions,
-        walked.as_millis(),
-        mb(census.private[0]),
-        mb(census.mapped[0]),
-        sections[0],
-        mb(sections[1]),
-        mb(census.private[1]),
-        mb(mapped_other),
-        mb(library),
-        mb(census.image),
-        mb(free),
-        shaders,
-        mb(shader_bytes),
-        translated,
-        mb(translated_bytes),
-        copies[0],
-        mb(copies[1]),
-        heap[0],
-        mb(heap[1]),
-        mb(library),
-        mb(saved),
-        mb(trimmed),
-        mb(staging),
-        lists_held,
-        mb(lists_held_bytes),
-        mb(found),
-        mb(private.saturating_sub(found)),
-        if biggest.is_empty() { "none".to_owned() } else { biggest.join(", ") },
     );
 }
 

@@ -20,15 +20,16 @@ fn ranges() -> &'static [(usize, usize)] {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
-                tracing::warn!("VICTORY_LAND_LEAVE: list not read, nothing left on the card: {e}");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-leave-victory-land-leave-list-not-read-nothing", {"e" => (e).to_string()});
                 return Vec::new();
             }
         };
         let list = parse(&text);
-        tracing::info!(
-            "VICTORY_LAND_LEAVE: {} ranges, {:.1} MB of title memory left on the card",
-            list.len(),
-            list.iter().map(|r| r.1 - r.0).sum::<usize>() as f64 / (1 << 20) as f64
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-leave-victory-land-leave-ranges-1-mb-of",
+            {
+                "value1" => (list.len()).to_string(),
+                "value2" => format!("{:.1}", list.iter().map(|r| r.1 - r.0).sum::<usize>() as f64 / (1 << 20) as f64),
+            },
         );
         list
     })
@@ -80,10 +81,11 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let n: Vec<f64> = LEFT.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "pieces left on the card per frame (VICTORY_LAND_LEAVE): {:.0}, {:.2} MB not fetched or landed",
-        n[0],
-        n[1] / (1 << 20) as f64
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-leave-pieces-left-on-the-card-per-frame",
+        {
+            "value1" => format!("{:.0}", n[0]),
+            "value2" => format!("{:.2}", n[1] / (1 << 20) as f64),
+        },
     );
 }
 

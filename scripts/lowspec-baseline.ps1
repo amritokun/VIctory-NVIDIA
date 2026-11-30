@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [CmdletBinding()]
 param([string]$Repo = (Split-Path $PSScriptRoot -Parent))
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $ErrorActionPreference = 'Stop'
 $sha = '64d4931b3dd90305134512b805fc98f04119fb6e'
 $dest = Join-Path ([IO.Path]::GetTempPath()) ('victory-baseline-' + [guid]::NewGuid().ToString('N'))
 & git -C $Repo worktree add --detach $dest $sha
-if ($LASTEXITCODE -ne 0) { throw 'Baseline worktree failed' }
+if ($LASTEXITCODE -ne 0) { throw (Get-VictoryMessage lowspec-worktree-error) }
 Push-Location $dest
 try {
     foreach ($argsList in @(
@@ -16,7 +17,7 @@ try {
     )) {
         $a = $argsList.Args
         & cargo @a
-        if ($LASTEXITCODE -ne 0) { throw "Baseline cargo $a failed with $LASTEXITCODE" }
+        if ($LASTEXITCODE -ne 0) { throw (Get-VictoryMessage lowspec-cargo-error @{command = $a; code = $LASTEXITCODE}) }
     }
-    Write-Host "Unchanged baseline built at $dest\target\release\victory.exe"
-} finally { Pop-Location; Write-Host "Baseline worktree retained: $dest" }
+    Write-Host (Get-VictoryMessage lowspec-built @{path = $dest})
+} finally { Pop-Location; Write-Host (Get-VictoryMessage lowspec-retained @{path = $dest}) }

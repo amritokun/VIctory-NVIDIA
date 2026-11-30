@@ -62,7 +62,7 @@ pub fn start() {
                     // SAFETY: plain wait.
                     unsafe { Sleep(1) };
                     let ms = at.elapsed().as_secs_f32() * 1000.0;
-                    tracing::debug!(ms, "Sleep(1) took");
+                    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-capture-sleep-1-took", {}, ms,);
                 }
             });
     }
@@ -73,7 +73,7 @@ pub fn start() {
                 .spawn()
         })
     {
-        tracing::warn!("audio capture not started: {e}");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-capture-audio-capture-not-started-e", {"e" => (e).to_string()});
     }
 }
 
@@ -87,7 +87,7 @@ pub fn child() -> bool {
         return false;
     };
     if let Err(e) = record(pid, Path::new(&path)) {
-        tracing::warn!("audio capture stopped: {e}");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-capture-audio-capture-stopped-e", {"e" => (e).to_string()});
     }
     true
 }
@@ -181,7 +181,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let mut file = File::create(path)?;
         file.write_all(&header(0))?;
         client.Start()?;
-        tracing::info!(path = %path.display(), "recording the title's audio");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-capture-recording-the-title-s-audio", {}, path = %path.display(),);
 
         let (mut written, mut first) = (0u64, None);
         let mut patched = Instant::now();
@@ -194,10 +194,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 // Where this packet belongs, from its time stamp (100 ns).
                 let at = (qpc - *first.get_or_insert(qpc)) * u64::from(RATE) / 10_000_000;
                 if at > written + u64::from(RATE / 500) {
-                    tracing::debug!(
-                        ms = (at - written) * 1000 / u64::from(RATE),
-                        "audio capture: nothing played"
-                    );
+                    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-capture-audio-capture-nothing-played", {}, ms = (at - written) * 1000 / u64::from(RATE),);
                     let silence = vec![0u8; (at - written) as usize * FRAME_BYTES];
                     file.write_all(&silence)?;
                     written = at;
@@ -209,7 +206,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     file.write_all(std::slice::from_raw_parts(data, bytes))?;
                 }
                 if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && written > 0 {
-                    tracing::debug!("audio capture: discontinuity");
+                    victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-capture-audio-capture-discontinuity", {});
                 }
                 written += u64::from(frames);
                 capture.ReleaseBuffer(frames)?;

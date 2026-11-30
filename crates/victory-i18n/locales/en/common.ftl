@@ -1,0 +1,10 @@
+locale-auto = Follow system
+locale-title = Language
+common-ok = OK
+common-cancel = Cancel
+common-error = Error
+common-yes = Yes
+common-no = No
+logging-dropped = [log] { $count } lines dropped: the writing thread fell behind
+logging-file-unavailable = VICTORY_LOG_FILE: no log file ({ $error }); this run logs to this window only
+i18n-checked = Checked { $messages } messages across { $locales } locales

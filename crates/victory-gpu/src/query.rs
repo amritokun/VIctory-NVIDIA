@@ -42,7 +42,7 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "query heap");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-query-query-heap", {}, ?desc,);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,

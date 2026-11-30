@@ -173,10 +173,10 @@ impl DeadRtPolicy {
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
             );
             if policy.skip_dead || policy.skip_gather_copy {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-opt-in-ray-tracing-compute-pass-skipping",
+                    {},
                     skip_dead = policy.skip_dead,
                     skip_gather_copy = policy.skip_gather_copy,
-                    "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
             }
             policy
@@ -347,7 +347,7 @@ impl Pending {
         if character {
             let n = CHARACTERS.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::info!(n, "skinned pipelines, waited for as passes over the screen (VICTORY_CHARACTER_WAIT)");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-skinned-pipelines-waited-for-as-passes-over", {}, n,);
             }
         }
         let left_out = left_out(&shaders, dead_rt);
@@ -407,7 +407,7 @@ impl Pending {
                 let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
                     Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
                     Err(_) => {
-                        tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-make-host-pipeline-build-panicked", {}, shaders = ?self.shaders,);
                         crate::memguard::take_deferred();
                         (None, false)
                     }
@@ -452,11 +452,7 @@ impl Pending {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
-            tracing::warn!(
-                shaders = ?self.shaders,
-                so_far = n,
-                "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-make-host-pipeline-not-made-the-pc-is", {"RETRY_AFTER_MS" => (RETRY_AFTER_MS).to_string()}, shaders = ?self.shaders, so_far = n,);
         }
         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -509,7 +505,7 @@ fn wait_budget() -> Duration {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-host-pipeline-wait-budget-per-frame", {}, millis,);
         Duration::from_millis(millis)
     })
 }
@@ -663,14 +659,7 @@ fn dropped(p: &Arc<Pending>, frame: u64) {
             }
             if d.lines < 4 {
                 d.lines += 1;
-                tracing::info!(
-                    frame = d.frame,
-                    draws = d.draws,
-                    pipelines = d.pipelines.len(),
-                    frames_not_logged = d.skipped,
-                    keys = %d.keys.join(" "),
-                    "draws dropped for pipelines not made yet"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-draws-dropped-for-pipelines-not-made-yet", {}, frame = d.frame, draws = d.draws, pipelines = d.pipelines.len(), frames_not_logged = d.skipped, keys = %d.keys.join(" "),);
                 d.skipped = 0;
             } else {
                 d.skipped += 1;
@@ -742,7 +731,7 @@ fn compute_spent(frame: u64, took: Duration) {
     let Some(time) = compute_time_for_frame(&mut spent, frame) else { return };
     *time += took;
     if *time >= compute_waits_most() && *time - took < compute_waits_most() {
-        tracing::info!(frame, waited_ms = time.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-compute-pipelines-this-frame-waited-its-most", {}, frame, waited_ms = time.as_millis() as u64,);
     }
 }
 
@@ -812,13 +801,7 @@ fn prefetch() {
                 }
                 early_start(&p);
             }
-            tracing::info!(
-                wanted = wanted.len(),
-                described,
-                started,
-                ms = began.elapsed().as_millis() as u64,
-                "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-the-early-list-s-pipelines-started-from", {}, wanted = wanted.len(), described, started, ms = began.elapsed().as_millis() as u64,);
         });
     });
 }
@@ -942,7 +925,7 @@ fn held_limit() -> Option<Duration> {
             .trim()
             .parse::<u64>()
             .ok()?;
-        tracing::info!(millis, "pipeline waits stop once a frame is held this long");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-pipeline-waits-stop-once-a-frame-is", {}, millis,);
         (millis > 0).then(|| Duration::from_millis(millis))
     })
 }
@@ -958,11 +941,7 @@ fn held_room() -> Option<Duration> {
     let held = Duration::from_micros(since_epoch_us().saturating_sub(at - 1));
     let room = limit.saturating_sub(held);
     if room.is_zero() && HELD_TOLD.swap(at, Ordering::Relaxed) != at {
-        tracing::warn!(
-            held_ms = held.as_millis() as u64,
-            still_being_made = waiting(),
-            "a frame held past VICTORY_HELD_FRAME_MS: its draws do not wait for pipelines until the next present"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-make-a-frame-held-past-victory-held-frame", {}, held_ms = held.as_millis() as u64, still_being_made = waiting(),);
     }
     Some(room)
 }
@@ -1056,21 +1035,17 @@ fn wait(p: &Pending, frame: u64) {
         && p.made.get().is_none()
         && !p.ran_out.swap(true, Ordering::Relaxed)
     {
-        tracing::info!(
-            ms = waited.as_millis() as u64,
-            shaders = ?p.shaders,
-            "a pass over the screen ran out its wait: later frames draw without it until it is made (VICTORY_SCREEN_WAIT_ONCE)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-a-pass-over-the-screen-ran-out", {}, ms = waited.as_millis() as u64, shaders = ?p.shaders,);
     }
     if screen && waited > Duration::from_millis(500) {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-a-pass-over-the-screen-was-waited",
+            {},
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
             frame,
             formats = ?target_formats(p),
             character = p.character,
             shaders = ?p.shaders,
-            "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
     if screen && p.made.get().is_none() {
@@ -1109,12 +1084,12 @@ fn screen_drawn(p: &Pending) {
     }
     let first = p.screen_dropped.swap(u64::MAX, Ordering::Relaxed);
     if first != u64::MAX {
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-a-pass-over-the-screen-dropped-after",
+            {},
             dropped_at = first,
             frame = crate::frame::current(),
             formats = ?target_formats(p),
             shaders = ?p.shaders,
-            "a pass over the screen dropped after its wait is drawn"
         );
     }
 }
@@ -1619,11 +1594,11 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-pipeline-workers", {}, workers,);
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         if compute_kept() > 0 {
             let cap = workers.saturating_sub(compute_kept()).max(1);
-            tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-workers-for-compute-pipelines-no-draw-asked", {}, cap,);
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -1707,19 +1682,19 @@ fn workers() -> bool {
                     }
                 });
             if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-make-no-pipeline-worker", {}, error = %e,);
             } else {
                 running = true;
             }
         }
         if let Some(every) = save_timer() {
-            tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-pipeline-library-also-saved-on-a-timer", {}, secs = every.as_secs(),);
             let saver = std::thread::Builder::new().name("victory-pipelines-save".into()).spawn(move || loop {
                 std::thread::sleep(every);
                 super::library::save(false);
             });
             if let Err(e) = saver {
-                tracing::warn!(error = %e, "no pipeline library saver");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-make-no-pipeline-library-saver", {}, error = %e,);
             }
         }
         running
@@ -1750,13 +1725,7 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        tracing::info!(
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            boosted = BOOSTED.load(Ordering::Relaxed),
-            "host pipelines all made"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-make-host-pipelines-all-made", {}, made = MADE.load(Ordering::Relaxed), loaded = LOADED.load(Ordering::Relaxed), started_early = EARLY.load(Ordering::Relaxed), boosted = BOOSTED.load(Ordering::Relaxed),);
     }
     super::refused::summary(false);
     super::library::save(false);

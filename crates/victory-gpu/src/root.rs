@@ -85,10 +85,7 @@ fn system_export(cache: &OnceLock<Option<usize>>, dll: &str, name: &CStr) -> Opt
 
 fn without_console_flags(desc: Desc) -> Desc {
     if desc.flags & CONSOLE_FLAGS != 0 {
-        tracing::debug!(
-            flags = format_args!("{:#x}", desc.flags),
-            "console root signature flags dropped"
-        );
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-root-console-root-signature-flags-dropped", {}, flags = format_args!("{:#x}", desc.flags),);
     }
     Desc {
         flags: desc.flags & !CONSOLE_FLAGS,
@@ -109,7 +106,7 @@ pub extern "system" fn serialize(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-root-no-host-d3d12-dll-to-serialize-root", {});
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.
@@ -135,7 +132,7 @@ pub extern "system" fn serialize_versioned(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-root-no-host-d3d12-dll-to-serialize-root", {});
         return E_NOTIMPL;
     };
     let desc = VersionedDesc {
@@ -193,7 +190,7 @@ fn deserializer(
         return E_INVALIDARG;
     }
     let Some(address) = host_export(cache, name) else {
-        tracing::warn!(?name, "no host d3d12.dll to deserialize root signatures");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-root-no-host-d3d12-dll-to-deserialize-root", {}, ?name,);
         return E_NOTIMPL;
     };
     // SAFETY: the export has this signature; it takes what the title passed.
@@ -211,7 +208,7 @@ pub extern "system" fn create_blob(size: usize, out: *mut *mut c_void) -> HRESUL
     }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = system_export(&FUNCTION, "d3dcompiler_47.dll", c"D3DCreateBlob") else {
-        tracing::warn!("no host d3dcompiler_47.dll to make blobs");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-root-no-host-d3dcompiler-47-dll-to-make", {});
         // SAFETY: checked non-null.
         unsafe { out.write(std::ptr::null_mut()) };
         return E_NOTIMPL;
@@ -241,7 +238,7 @@ pub(crate) extern "system" fn create(
     }
     // SAFETY: the title passes `size` bytes.
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
-    tracing::debug!(size, "root signature");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-root-root-signature", {}, size,);
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
         blob,

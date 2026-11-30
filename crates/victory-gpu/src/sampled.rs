@@ -81,15 +81,12 @@ fn marks() -> Option<&'static Marks> {
             let gpu = unsafe {
                 std::ptr::write_bytes(zero_ptr, 0, bytes as usize);
                 if let Err(e) = readback.Map(0, Some(&range), Some(&mut readback_raw)) {
-                    tracing::warn!(error = %e, "could not map sampled marks readback buffer");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-sampled-could-not-map-sampled-marks-readback-buffer", {}, error = %e,);
                     return None;
                 }
                 buffer.GetGPUVirtualAddress()
             };
-            tracing::info!(
-                sweep_every = SWEEP_EVERY,
-                "texture slots shaders sample are marked in VRAM DEFAULT heap (VICTORY_SAMPLED_MARKS=1)"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-sampled-texture-slots-shaders-sample-are-marked-in", {}, sweep_every = SWEEP_EVERY,);
             Some(Marks {
                 buffer,
                 readback,
@@ -298,19 +295,22 @@ fn consume_readback(m: &Marks, frame: u64) {
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
-        tracing::info!(
-            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
-             slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
-             {cold} were marked by no shader within its idle time ({} MB){}",
-            bytes >> 20,
-            if evict_on() {
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-sampled-texture-slots-shaders-sampled-victory-sampled-marks",
+            {
+                "marked" => (marked).to_string(),
+                "SWEEP_EVERY" => (SWEEP_EVERY).to_string(),
+                "blocked" => (blocked).to_string(),
+                "cold" => (cold).to_string(),
+                "value1" => (bytes >> 20).to_string(),
+                "value2" => (if evict_on() {
                 format!(
                     "; let go with them (VICTORY_SAMPLED_EVICT=1), since the start: {noted} slots picked by index put back to null, \
                      {queued} of them queued again as a shader read them, {waiting} null now"
                 )
             } else {
                 String::new()
-            }
+            }).to_string(),
+            },
         );
     }
 }

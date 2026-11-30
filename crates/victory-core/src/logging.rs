@@ -19,11 +19,14 @@
 //! never waited for. `VICTORY_LOG_SYNC=1`: written where they are logged,
 //! as before.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::field::{MakeVisitor, RecordFields, Visit, VisitOutput};
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::format::{DefaultFields, DefaultVisitor, FormatFields, Writer, debug_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -45,6 +48,39 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 enum To {
     Console,
     File,
+}
+
+/// Read the localized display field as a message on the console. For a file
+/// this field is internal and the event's English message is used verbatim.
+struct MessageFields(To);
+
+impl<'writer> FormatFields<'writer> for MessageFields {
+    fn format_fields<R: RecordFields>(&self, mut writer: Writer<'writer>, fields: R) -> std::fmt::Result {
+        let message = Cell::new(None);
+        let localized = Cell::new(false);
+        let inspect = debug_fn(|_, field, _| {
+            match field.name() {
+                "message" => message.set(Some(field.clone())),
+                "i18n_display" => localized.set(true),
+                _ => {}
+            }
+            Ok(())
+        });
+        fields.record(&mut inspect.make_visitor(writer.by_ref()));
+        let Some(message) = message.into_inner().filter(|_| localized.get()) else {
+            return DefaultFields::new().format_fields(writer, fields);
+        };
+        debug_fn(|writer, field, value| {
+            let field = match (field.name(), self.0) {
+                ("message", To::Console) | ("i18n_display", To::File) => return Ok(()),
+                ("i18n_display", To::Console) => &message,
+                _ => field,
+            };
+            let mut visitor = DefaultVisitor::new(writer.by_ref(), field.index() == message.index());
+            visitor.record_debug(field, value);
+            visitor.finish()
+        }).format_fields(writer, fields)
+    }
 }
 
 /// A formatted line on its way to the writing thread: sent when the layer is
@@ -107,10 +143,9 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
         }
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
         if dropped > 0 {
-            let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
-            let _ = console.write_all(note.as_bytes());
+            let _ = writeln!(console, "{}", crate::i18n::tr!("logging-dropped", "count" => dropped));
             if let Some(file) = file.as_mut() {
-                let _ = file.write_all(note.as_bytes());
+                let _ = writeln!(file, "{}", crate::i18n::in_locale!(crate::i18n::english(), "logging-dropped", "count" => dropped));
             }
         }
     }
@@ -134,7 +169,7 @@ pub fn init(default_level: &str) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => {
-                    eprintln!("VICTORY_LOG_FILE: no log file ({e}); this run logs to this window only");
+                    eprintln!("{}", crate::i18n::tr!("logging-file-unavailable", "error" => e.to_string()));
                     return None;
                 }
             }
@@ -155,12 +190,14 @@ pub fn init(default_level: &str) {
                 tracing_subscriber::fmt::layer()
                     .with_target(true)
                     .with_ansi(false)
+                    .fmt_fields(MessageFields(To::File))
                     .with_writer(Queued { to: To::File, queue: queue.clone() })
             });
             let _ = tracing_subscriber::registry()
                 .with(CAP)
                 .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue }))
+                .with(tracing_subscriber::fmt::layer().with_target(true).fmt_fields(MessageFields(To::Console))
+                    .with_writer(Queued { to: To::Console, queue }))
                 .with(file_layer)
                 .try_init();
             return;
@@ -180,12 +217,14 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         tracing_subscriber::fmt::layer()
             .with_target(true)
             .with_ansi(false)
+            .fmt_fields(MessageFields(To::File))
             .with_writer(std::sync::Mutex::new(file))
     });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_target(true).fmt_fields(MessageFields(To::Console))
+            .with_writer(std::io::stderr))
         .with(file)
         .try_init();
 }

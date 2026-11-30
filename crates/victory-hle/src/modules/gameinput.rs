@@ -1037,7 +1037,7 @@ impl State {
             }));
         }
         if was != slot.connected {
-            tracing::info!(device = index, connected = !was, "input device");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-input-device", {}, device = index, connected = !was,);
             let (current, previous) = if was {
                 (0, STATUS_CONNECTED)
             } else {
@@ -1130,7 +1130,7 @@ type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
-    tracing::info!("GameInputCreate");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-gameinputcreate", {});
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1167,7 +1167,7 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
 }
 
 extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
-    tracing::warn!("input QueryInterface not implemented");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-input-queryinterface-not-implemented", {});
     fail(out, E_NOINTERFACE)
 }
 /// The input object and devices live as long as the process.
@@ -1205,11 +1205,11 @@ extern "system" fn current_reading(
             Some(i) => newest(i),
         }
     };
-    tracing::trace!(
+    victory_core::i18n::log!(tracing::Level::TRACE, "log-hle-gameinput-current-reading",
+        {},
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),
         sequence = found.map(|r| r.sequence),
-        "current reading"
     );
     hand(out, found)
 }
@@ -1362,12 +1362,7 @@ extern "system" fn register_device(
                 .map(|i| registration.event(i, now, STATUS_CONNECTED, 0))
                 .collect();
         }
-        tracing::info!(
-            kind = format_args!("{kind:#x}"),
-            enumeration,
-            devices = found.len(),
-            "input device callback"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-input-device-callback", {}, kind = format_args!("{kind:#x}"), enumeration, devices = found.len(),);
         state.callbacks.push(registration);
         if enumeration == ASYNC_ENUMERATION {
             state.pending.append(&mut found);
@@ -1447,11 +1442,11 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
 extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
-    tracing::warn!("input dispatcher not implemented");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-input-dispatcher-not-implemented", {});
     fail(out, E_NOTIMPL)
 }
 extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
-    tracing::warn!("aggregate input device not implemented");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-aggregate-input-device-not-implemented", {});
     fail(out, E_NOTIMPL)
 }
 extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
@@ -1601,39 +1596,27 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "input device method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-input-device-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     E_NOTIMPL
 }
 
 /// Past the methods we know, so that a method a newer title adds logs
 /// instead of jumping into whatever follows the table. The input object's.
 extern "system" fn beyond_input<const SLOT: usize>(_: *const c_void) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "input object method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-input-object-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     E_NOTIMPL
 }
 
 /// The same for a device's.
 extern "system" fn beyond_device<const SLOT: usize>(_: *const c_void) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "input device method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-input-device-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     E_NOTIMPL
 }
 
 /// The same for a reading's. Its methods return a bool, a count, a value or
 /// nothing, never a result code, so this answers 0 like the unwritten ones.
 extern "system" fn beyond_reading<const SLOT: usize>(_: *const c_void) -> usize {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "input reading method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-input-reading-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     0
 }
 
@@ -1949,7 +1932,7 @@ pub fn adjust_mouse_sensitivity(factor: f32) -> f32 {
     let current = mouse_sensitivity();
     let next = (current * factor).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
     MOUSE_SENS_BITS.store(next.to_bits(), Ordering::Relaxed);
-    tracing::info!(sensitivity = format_args!("{next:.5}"), "native mouse sensitivity updated");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-native-mouse-sensitivity-updated", {}, sensitivity = format_args!("{next:.5}"),);
     next
 }
 
@@ -2260,12 +2243,9 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     // SAFETY: valid single RAWINPUTDEVICE entry pointing to `hwnd`.
     let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
     if ok == 0 {
-        tracing::warn!(
-            error = %std::io::Error::last_os_error(),
-            "RegisterRawInputDevices(mouse) failed"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-registerrawinputdevices-mouse-failed", {}, error = %std::io::Error::last_os_error(),);
     } else {
-        tracing::info!("registered raw mouse input on title window");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-registered-raw-mouse-input-on-title-window", {});
     }
 }
 
@@ -2358,14 +2338,14 @@ pub fn apply_effective_capture(
         SWALLOW_LMB.store(swallow_lmb || lmb_down, Ordering::Relaxed);
         refresh_cursor_clip(target_hwnd);
         notify_window_cursor(target_hwnd);
-        tracing::info!("native mouse capture ACTIVE");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-native-mouse-capture-active", {});
     } else {
         SWALLOW_LMB.store(false, Ordering::Relaxed);
         *lock(&WHEEL_STATE) = WheelState::default();
         // SAFETY: releases desktop cursor clip immediately.
         unsafe { ClipCursor(std::ptr::null()) };
         notify_window_cursor(target_hwnd);
-        tracing::info!("native mouse capture RELEASED");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-native-mouse-capture-released", {});
     }
 }
 
@@ -2398,7 +2378,7 @@ pub fn toggle_user_mouse_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     USER_WANT_CAPTURE.store(next, Ordering::SeqCst);
     let in_menu = crate::mousehook::is_menu_or_paused();
     apply_effective_capture(hwnd, should_capture_mouse(true, next, true, in_menu), false);
-    tracing::info!(user_enabled = next, in_menu, "native mouse F9 toggle");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-native-mouse-f9-toggle", {}, user_enabled = next, in_menu,);
 }
 
 #[cfg(windows)]
@@ -2674,20 +2654,20 @@ mod host {
                     let system = unsafe { XInputGetState(slot as u32, &mut state) };
                     SAID.fetch_or(1 << slot, Ordering::Relaxed);
                     if through_shim || system == 0 {
-                        tracing::info!(
+                        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-victory-gamepad-log-a-pad-answered-this",
+                            {},
                             slot,
                             through = if through_shim { "Microsoft GameInput's XInput" } else { "the system XInput" },
                             buttons = format_args!("{:#x}", state.Gamepad.wButtons),
                             left_x = state.Gamepad.sThumbLX,
                             right_x = state.Gamepad.sThumbRX,
-                            "VICTORY_GAMEPAD_LOG: a pad answered this slot"
                         );
                     } else {
-                        tracing::info!(
+                        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-victory-gamepad-log-no-pad-answered-this",
+                            {},
                             slot,
                             system = system,
                             gameinput = "no pad in this slot either",
-                            "VICTORY_GAMEPAD_LOG: no pad answered this slot"
                         );
                     }
                 }
@@ -2955,7 +2935,7 @@ mod host {
         *ON.get_or_init(|| {
             let on = std::env::var("VICTORY_KEYS_FROM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("world"));
             if on {
-                tracing::info!("scripted keys count from the world's first frame (VICTORY_KEYS_FROM=world)");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-scripted-keys-count-from-the-world-s", {});
             }
             on
         })
@@ -3039,7 +3019,7 @@ mod host {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let Some(path) = std::env::var_os("VICTORY_KEYS_FILE") else { return };
-            tracing::info!(file = %std::path::Path::new(&path).display(), "keys are read from a file as it grows (VICTORY_KEYS_FILE)");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-gameinput-keys-are-read-from-a-file-as", {}, file = %std::path::Path::new(&path).display(),);
             let _ = std::thread::Builder::new().name("victory-keys-file".into()).spawn(move || {
                 // Skip what is there already.
                 let mut at = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -3068,7 +3048,7 @@ mod host {
                     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
                         match live_line(line, read) {
                             Some(key) => keys.push(key),
-                            None => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key line"),
+                            None => victory_core::i18n::log!(tracing::Level::WARN, "log-hle-gameinput-victory-keys-file-not-a-key-line", {}, line,),
                         }
                     }
                 }

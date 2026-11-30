@@ -1,0 +1,16 @@
+xtask-i18n-check-failed = 本地化检查失败：
+xtask-i18n-read = 无法读取 { $path }
+xtask-i18n-rust-parse = { $path }：无法读取 Rust 词法标记：{ $error }
+xtask-i18n-unregistered = 未注册的消息 { $id }
+xtask-i18n-untranslated = { $sink } 中含有未本地化的显示文案：{ $text }
+xtask-i18n-powershell-skipped = 找不到 pwsh，已跳过 PowerShell 本地化检查。
+xtask-i18n-script-start = 无法启动 { $program } 以检查脚本本地化
+xtask-i18n-script-failed = { $program } 未能检查脚本本地化：{ $error }
+xtask-i18n-script-result = 无法读取 { $program } 返回的脚本检查结果
+xtask-i18n-resource-mismatch = { $locale }/{ $id }：消息未注册或参数与英文资源不一致
+xtask-i18n-missing-messages = { $locale } 缺少以下消息：{ $ids }
+xtask-i18n-script-stale = 脚本词表需要更新。请运行 cargo xtask i18n generate。
+xtask-i18n-resource-parse = { $path }：无法解析 Fluent 资源：{ $error }
+xtask-i18n-duplicate = { $path }：消息 { $id } 重复
+xtask-i18n-script-empty = 脚本消息 { $id } 缺少值
+xtask-i18n-script-complex = 脚本消息 { $id } 只能包含文本和命名参数

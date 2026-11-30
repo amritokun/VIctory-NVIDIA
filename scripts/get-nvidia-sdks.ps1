@@ -10,6 +10,7 @@ param(
     # Skip the signature check below (only if NVIDIA's files fail it for a reason you have looked into).
     [switch]$SkipSignatureCheck
 )
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk' }
@@ -24,7 +25,7 @@ function Get-File([string]$Url, [string]$To) {
     $part = "$To.part"
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
+        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw (Get-VictoryMessage sdk-download-error @{url = $Url}) }
     } else {
         Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
     }
@@ -38,7 +39,7 @@ function Get-Range([string]$Url, [long]$First, [long]$Last) {
     $q.AddRange($First, $Last)
     $r = $q.GetResponse()
     try {
-        if ([int]$r.StatusCode -ne 206) { throw 'the server does not give parts of the file' }
+        if ([int]$r.StatusCode -ne 206) { throw (Get-VictoryMessage sdk-range-error) }
         $m = New-Object IO.MemoryStream
         $r.GetResponseStream().CopyTo($m)
         , $m.ToArray()
@@ -58,10 +59,10 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     for ($i = $tail.Length - 22; $i -ge 0; $i--) {
         if ($tail[$i] -eq 0x50 -and $tail[$i + 1] -eq 0x4b -and $tail[$i + 2] -eq 5 -and $tail[$i + 3] -eq 6) { $end = $i; break }
     }
-    if ($end -lt 0) { throw 'no zip directory found' }
+    if ($end -lt 0) { throw (Get-VictoryMessage sdk-zip-directory-error) }
     $dirSize = [BitConverter]::ToUInt32($tail, $end + 12)
     $dirAt = [BitConverter]::ToUInt32($tail, $end + 16)
-    if ($dirAt -eq [uint32]::MaxValue) { throw 'a zip64 archive' }
+    if ($dirAt -eq [uint32]::MaxValue) { throw (Get-VictoryMessage sdk-zip64-error) }
     $dir = if ($dirAt -ge $length - $tailLen) {
         $from = [int]($dirAt - ($length - $tailLen)); , $tail[$from..($from + $dirSize - 1)]
     } else { Get-Range $real $dirAt ($dirAt + $dirSize - 1) }
@@ -80,17 +81,17 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
         if ($name -notmatch $Want) { continue }
         # The file's own header (its extra field may be longer than the directory's), then its bytes.
         $piece = Get-Range $real $headerAt ($headerAt + 30 + $nameLen + 2048 + $packed - 1)
-        if ([BitConverter]::ToUInt32($piece, 0) -ne 0x04034b50) { throw "no file header for $name" }
+        if ([BitConverter]::ToUInt32($piece, 0) -ne 0x04034b50) { throw (Get-VictoryMessage sdk-zip-header-error @{name = $name}) }
         $dataAt = 30 + [BitConverter]::ToUInt16($piece, 26) + [BitConverter]::ToUInt16($piece, 28)
-        if ($dataAt + $packed -gt $piece.Length) { throw "the header of $name is longer than expected" }
+        if ($dataAt + $packed -gt $piece.Length) { throw (Get-VictoryMessage sdk-zip-header-long @{name = $name}) }
         $out = [IO.MemoryStream]::new()
         if ($method -eq 0) { $out.Write($piece, $dataAt, [int]$packed) }
         elseif ($method -eq 8) {
             $in = [IO.MemoryStream]::new($piece, $dataAt, [int]$packed)
             $z = [IO.Compression.DeflateStream]::new($in, [IO.Compression.CompressionMode]::Decompress)
             $z.CopyTo($out); $z.Close()
-        } else { throw "$name is packed in a way this script does not know ($method)" }
-        if ($out.Length -ne $size) { throw "$name came out $($out.Length) bytes long, not $size" }
+        } else { throw (Get-VictoryMessage sdk-zip-method-error @{name = $name; method = $method}) }
+        if ($out.Length -ne $size) { throw (Get-VictoryMessage sdk-zip-size-error @{name = $name; actual = $out.Length; expected = $size}) }
         $rel = ($name -replace '^.*?(?=(bin/x64/|license\.txt$))', '') -replace '/', '\'
         $to = Join-Path $Into $rel
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
@@ -104,7 +105,7 @@ function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
 # These DLLs are loaded into the game's process, so each one must carry a valid Authenticode signature
 # from NVIDIA before it is kept. A file that fails is deleted, so a bad download is never used by accident.
 function Assert-NvidiaSigned([string[]]$Names) {
-    if ($SkipSignatureCheck) { Write-Host '  signature check skipped (-SkipSignatureCheck)'; return }
+    if ($SkipSignatureCheck) { Write-Host (Get-VictoryMessage sdk-nvidia-signature-skipped); return }
     $bad = @()
     foreach ($n in $Names) {
         $f = Join-Path $bin $n
@@ -116,23 +117,23 @@ function Assert-NvidiaSigned([string[]]$Names) {
             Remove-Item $f -Force -ErrorAction SilentlyContinue
         }
     }
-    if ($bad) { throw "Not signed by NVIDIA, removed: $($bad -join '; '). Run again, or see -SkipSignatureCheck." }
-    Write-Host '  signatures: all valid, signed by NVIDIA'
+    if ($bad) { throw (Get-VictoryMessage sdk-nvidia-signature-error @{files = ($bad -join '; ')}) }
+    Write-Host (Get-VictoryMessage sdk-nvidia-signature-ok)
 }
 
-Write-Host "NVIDIA Streamline $StreamlineTag with DLSS and frame generation, from github.com/NVIDIA-RTX/Streamline (about 70 MB):"
+Write-Host (Get-VictoryMessage sdk-nvidia-download @{version = $StreamlineTag})
 $missing = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
 if (-not $missing) {
-    Write-Host "  all there already: $bin"
+    Write-Host (Get-VictoryMessage sdk-nvidia-present @{path = $bin})
 } else {
     $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$StreamlineTag/streamline-sdk-$StreamlineTag.zip"
     $names = ($dlls | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"
     try { [void](Get-FromZip $url $want $sl) }
-    catch { Write-Host "  Taking the files out of the archive in place did not work ($($_.Exception.Message))." }
+    catch { Write-Host (Get-VictoryMessage sdk-nvidia-range-error @{error = $_.Exception.Message}) }
     if (@($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })) {
         # The whole archive then (263 MB).
-        Write-Host '  Getting the whole archive instead (263 MB) ...'
+        Write-Host (Get-VictoryMessage sdk-nvidia-full-download)
         $zip = Join-Path $sdk "streamline-sdk-$StreamlineTag.zip"
         Get-File $url $zip
         $into = Join-Path $sdk 'streamline-unpacked'
@@ -140,7 +141,7 @@ if (-not $missing) {
         $found = Get-ChildItem $into -Recurse -Filter 'sl.interposer.dll' |
             Where-Object { $_.FullName -match '\\bin\\x64\\sl\.interposer\.dll$' -and $_.FullName -notmatch '\\development\\' } |
             Select-Object -First 1
-        if (-not $found) { throw 'The Streamline archive has no bin\x64\sl.interposer.dll.' }
+        if (-not $found) { throw (Get-VictoryMessage sdk-nvidia-interposer-missing) }
         $top = Split-Path (Split-Path (Split-Path $found.FullName))
         New-Item -ItemType Directory -Force $bin | Out-Null
         Get-ChildItem (Join-Path $top 'bin\x64') -File |
@@ -153,7 +154,7 @@ if (-not $missing) {
 }
 Assert-NvidiaSigned $dlls
 $still = @($dlls | Where-Object { -not (Test-Path (Join-Path $bin $_)) })
-if ($still) { throw "Not there after all: $($still -join ', ')" }
-Write-Host "  licences: $(Join-Path $sl 'license.txt') (Streamline) and the *.license.txt files in $bin (DLSS, Reflex)"
+if ($still) { throw (Get-VictoryMessage sdk-nvidia-files-missing @{files = ($still -join ', ')}) }
+Write-Host (Get-VictoryMessage sdk-nvidia-licenses @{streamline = (Join-Path $sl 'license.txt'); bin = $bin})
 Write-Host ''
-Write-Host 'Done. They are used from the next start.'
+Write-Host (Get-VictoryMessage sdk-download-complete)

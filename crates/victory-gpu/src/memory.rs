@@ -406,7 +406,7 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
-        tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-memory-title-memory-by-address-a-shader-reads", {});
         Some(Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
@@ -477,7 +477,7 @@ impl Memory {
         }
         if self.copies.len() >= COPIES as usize {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
+            ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-memory-title-memory-by-address-no-number-left", {}, COPIES,));
             return None;
         }
         // SAFETY: a live buffer.
@@ -544,7 +544,7 @@ impl Memory {
         }
         if self.pages.len() >= MOST {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-memory-title-memory-by-address-no-more-pages", {}, MOST,));
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
@@ -585,12 +585,7 @@ impl Memory {
             FAILED.store(frame, Relaxed);
             let n = WHY[why].fetch_add(1, Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::warn!(
-                    arenas,
-                    times = n,
-                    "title memory by address: no other arena ({}); none tried again this frame",
-                    ["the address range has no room for one", "its copy could not be made"][why]
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-memory-title-memory-by-address-no-other-arena", {"value1" => (["the address range has no room for one", "its copy could not be made"][why]).to_string()}, arenas, times = n,);
             }
         };
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
@@ -739,11 +734,7 @@ impl Memory {
         // (Its pages hold what the CPU writes beside the builder's scratch.)
         self.copies[n].keep_stores();
         let (first, len) = self.copies[n].span();
-        tracing::info!(
-            start = format_args!("{first:#x}"),
-            len,
-            "title memory by address: the structure builder may store in a title buffer"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-memory-title-memory-by-address-the-structure-builder", {}, start = format_args!("{first:#x}"), len,);
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
@@ -988,14 +979,7 @@ impl Memory {
                 .step_by(pages.len().div_ceil(12))
                 .map(|&p| format!("{:#x}", p * PAGE))
                 .collect();
-            tracing::warn!(
-                frame = self.frame,
-                pages = pages.len(),
-                made,
-                held = self.pages.len(),
-                ?some,
-                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-memory-title-memory-by-address-shaders-touched-pages", {}, frame = self.frame, pages = pages.len(), made, held = self.pages.len(), ?some,);
         }
     }
 
@@ -1068,52 +1052,48 @@ impl Memory {
             timing::take(&timing::LAND),
             timing::take(&timing::BRING_UP),
         );
-        tracing::info!(
-            "title memory by address: {} pages ({} MB) in {} arenas ({} MB on the card of at most {}, {} MB in shared memory), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
-             {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms ({:.2} ms asking the write watch), {:.1} looks put off; the mutex held {:.2} ms and waited for {:.2} ms over all threads; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
-             timings per frame: {:.3} ms in ready over {:.0} calls, of it {:.3} ms waiting for the lock ({:.1} waits), \
-             {:.3} ms making arenas ({:.2} tried), {:.3} ms in bring-ups ({:.1}), {:.3} ms landing at submissions ({:.0})",
-            self.pages.len(),
-            (self.pages.len() as u64 * PAGE) >> 20,
-            self.arenas.len(),
-            on_card >> 20,
-            most >> 20,
-            spilled >> 20,
-            self.copies.len(),
-            s.uses[0] as f64 / frames,
-            s.uses[1] as f64 / frames,
-            s.faults as f64 / frames,
-            s.unknown as f64 / frames,
-            s.back as f64 / frames,
-            s.looked as f64 / frames,
-            s.changed as f64 / 1024.0 / frames,
-            s.packed as f64 / frames,
-            self.packed.len(),
-            s.micros as f64 / 1000.0 / frames,
-            s.asked as f64 / 1000.0 / frames,
-            s.put_off as f64 / frames,
-            HELD.swap(0, Relaxed) as f64 / 1e6 / frames,
-            WAITED.swap(0, Relaxed) as f64 / 1e6 / frames,
-            self.windows,
-            s.packed_bytes >> 10,
-            s.gone,
-            s.came[0],
-            s.came[1],
-            s.came[2],
-            s.came[3],
-            self.fault_held.len(),
-            ms(ready),
-            calls(ready),
-            ms(wait),
-            calls(wait),
-            ms(another),
-            calls(another),
-            ms(bring_up),
-            calls(bring_up),
-            ms(land),
-            calls(land)
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-memory-title-memory-by-address-pages-mb-in",
+            {
+                "value1" => (self.pages.len()).to_string(),
+                "value2" => ((self.pages.len() as u64 * PAGE) >> 20).to_string(),
+                "value3" => (self.arenas.len()).to_string(),
+                "value4" => (on_card >> 20).to_string(),
+                "value5" => (most >> 20).to_string(),
+                "value6" => (spilled >> 20).to_string(),
+                "value7" => (self.copies.len()).to_string(),
+                "value8" => format!("{:.0}", s.uses[0] as f64 / frames),
+                "value9" => format!("{:.0}", s.uses[1] as f64 / frames),
+                "value10" => format!("{:.1}", s.faults as f64 / frames),
+                "value11" => format!("{:.1}", s.unknown as f64 / frames),
+                "value12" => format!("{:.1}", s.back as f64 / frames),
+                "value13" => format!("{:.0}", s.looked as f64 / frames),
+                "value14" => format!("{:.1}", s.changed as f64 / 1024.0 / frames),
+                "value15" => format!("{:.1}", s.packed as f64 / frames),
+                "value16" => (self.packed.len()).to_string(),
+                "value17" => format!("{:.2}", s.micros as f64 / 1000.0 / frames),
+                "value18" => format!("{:.2}", s.asked as f64 / 1000.0 / frames),
+                "value19" => format!("{:.1}", s.put_off as f64 / frames),
+                "value20" => format!("{:.2}", HELD.swap(0, Relaxed) as f64 / 1e6 / frames),
+                "value21" => format!("{:.2}", WAITED.swap(0, Relaxed) as f64 / 1e6 / frames),
+                "value22" => (self.windows).to_string(),
+                "value23" => (s.packed_bytes >> 10).to_string(),
+                "value24" => (s.gone).to_string(),
+                "value25" => (s.came[0]).to_string(),
+                "value26" => (s.came[1]).to_string(),
+                "value27" => (s.came[2]).to_string(),
+                "value28" => (s.came[3]).to_string(),
+                "value29" => (self.fault_held.len()).to_string(),
+                "value30" => format!("{:.3}", ms(ready)),
+                "value31" => format!("{:.0}", calls(ready)),
+                "value32" => format!("{:.3}", ms(wait)),
+                "value33" => format!("{:.1}", calls(wait)),
+                "value34" => format!("{:.3}", ms(another)),
+                "value35" => format!("{:.2}", calls(another)),
+                "value36" => format!("{:.3}", ms(bring_up)),
+                "value37" => format!("{:.1}", calls(bring_up)),
+                "value38" => format!("{:.3}", ms(land)),
+                "value39" => format!("{:.0}", calls(land)),
+            },
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -1182,7 +1162,7 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
         static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() || n.is_multiple_of(100) {
-            tracing::info!(n, frame = crate::frame::current(), "submissions that ask for structures' sizes, waited for");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-memory-submissions-that-ask-for-structures-sizes-waited", {}, n, frame = crate::frame::current(),);
         }
     }
     asked
@@ -1496,7 +1476,7 @@ mod trace {
         fn say(&mut self, text: String) {
             self.said += 1;
             if self.said < 6000 {
-                tracing::info!("bvh trace: {text}");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-memory-bvh-trace-text", {"text" => (text).to_string()});
             }
         }
 
@@ -1527,17 +1507,18 @@ mod trace {
             if t.since == 0 {
                 t.since = frame;
             } else if frame >= t.since + SUMMARY {
-                tracing::info!(
-                    "bvh trace summary: frames {}-{frame}: {} copies to a place of the compacted size, {} of a structure whose size never came, \
-                     {} made while the size's place held another value (read stale), {} landing on a copy of the same frame and {} on one of the {NEAR} before \
-                     ({} KB written over)",
-                    t.since,
-                    t.copies,
-                    t.unseen,
-                    t.stale,
-                    t.same,
-                    t.near,
-                    t.over >> 10
+                victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-memory-bvh-trace-summary-frames-frame-copies-to",
+                    {
+                        "value1" => (t.since).to_string(),
+                        "frame" => (frame).to_string(),
+                        "value2" => (t.copies).to_string(),
+                        "value3" => (t.unseen).to_string(),
+                        "value4" => (t.stale).to_string(),
+                        "value5" => (t.same).to_string(),
+                        "value6" => (t.near).to_string(),
+                        "NEAR" => (NEAR).to_string(),
+                        "value7" => (t.over >> 10).to_string(),
+                    },
                 );
                 self.tally = Tally { since: frame, ..Tally::default() };
             }
@@ -1691,7 +1672,7 @@ mod dump {
                     let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
-                tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-memory-title-memory-by-address-the-arenas-are", {}, arenas = copies.len(),);
                 return;
             }
             if self.dump.done || !folder.join("go").exists() {

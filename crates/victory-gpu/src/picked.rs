@@ -125,7 +125,7 @@ fn ask(shader: Arc<crate::pipeline::Shader>) {
             for shader in asks {
                 let yes = shader.programs().is_none_or(|all| all.iter().any(stores_picked));
                 if yes {
-                    tracing::info!(hash = %shader.hash, "a shader stores through views it picks from the heap (VICTORY_PICKED_WRITES=1)");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-picked-a-shader-stores-through-views-it-picks", {}, hash = %shader.hash,);
                 }
                 if let Some(t) = shader.translated() {
                     t.picks.store(if yes { YES } else { NO }, Relaxed);
@@ -301,9 +301,12 @@ pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.get_or_insert_with(State::default).found.insert(copy.id()) {
         let (start, len) = copy.span();
-        tracing::info!(
-            "a buffer is written through views picked from the heap: {start:#x}+{len:#x} (first seen at +{at:#x}; VICTORY_PICKED_WRITES=1): \
-             declared with every submission that may write it from here on"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-picked-a-buffer-is-written-through-views-picked",
+            {
+                "start" => format!("{:#x}", start),
+                "len" => format!("{:#x}", len),
+                "at" => format!("{:#x}", at),
+            },
         );
     }
 }
@@ -319,9 +322,13 @@ pub(crate) fn log(frames: f64) {
     let [declared, looked] = [0, 1].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames / (1 << 20) as f64);
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (shown, found) = state.as_ref().map_or((0, 0), |s| (s.shown.len(), s.found.len()));
-    tracing::info!(
-        "views picked from the heap, per frame (VICTORY_PICKED_WRITES=1): {declared:.1} MB declared for them, {looked:.1} MB \
-         looked at in turn; unordered views of {shown} buffers on the card, {found} of them found written"
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-picked-views-picked-from-the-heap-per-frame",
+        {
+            "declared" => format!("{:.1}", declared),
+            "looked" => format!("{:.1}", looked),
+            "shown" => (shown).to_string(),
+            "found" => (found).to_string(),
+        },
     );
 }
 

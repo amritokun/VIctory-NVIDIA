@@ -8,7 +8,7 @@ set "PS1=%~dp0scripts\play-gta6-framegen.ps1"
 set "PSH=powershell"
 where pwsh >nul 2>nul && set "PSH=pwsh"
 if not exist "%PS1%" (
-  echo Not found: %PS1%
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\victory-message.ps1" launcher-file-missing "%PS1%"
   pause
   exit /b 1
 )
@@ -21,19 +21,8 @@ exit /b %errorlevel%
 set "PICK=%~1"
 if not "%PICK%"=="" goto :run
 
-echo ================================================
-echo   GTA VI - VIctory-NVIDIA, DLSS + frame generation
-echo   (RTX 50: frame generation 4x automatically)
-echo ================================================
-echo   1. Series X 1440p + DLSS Quality + frame gen   (recommended)
-echo   2. Series X 1440p + DLSS Quality, no frame gen
-echo   3. Series S + DLSS Quality + frame gen         (faster, softer)
-echo   4. Series X 1440p + DLSS Performance + frame gen
-echo   5. EXTREME Series S: DLSS Performance + frame gen + big pools + High priority
-echo   6. EXTREME Series X: 1440p DLSS Performance + frame gen + big pools + High priority
-echo   Q. Quit
-echo.
-choice /c 123456Q /n /m "Choose 1-6 or Q: "
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\victory-message.ps1" framegen-menu
+choice /c 123456Q /n
 if errorlevel 7 goto :end
 if errorlevel 6 (set "PICK=6") else if errorlevel 5 (set "PICK=5") else if errorlevel 4 (set "PICK=4") else if errorlevel 3 (set "PICK=3") else if errorlevel 2 (set "PICK=2") else (set "PICK=1")
 

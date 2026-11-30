@@ -110,7 +110,7 @@ pub(super) fn submit(
 
 /// The capture failed.
 fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Sync)) {
-    tracing::error!("frame recorder: the capture failed: {e}");
+    victory_i18n::log!(tracing::Level::ERROR, "log-gpu-snap-frame-recorder-the-capture-failed-e", {"e" => (e).to_string()});
     let _ = std::fs::write(r.folder.join("failed.txt"), e.to_string());
     phase.stage = Stage::Done;
     r.watching.store(false, Ordering::SeqCst);
@@ -136,7 +136,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                 At::Trigger => false,
             };
             if due || r.settings.folder.join("go").exists() {
-                tracing::info!(presents, "frame recorder: lists are recorded from now on");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-snap-frame-recorder-lists-are-recorded-from-now", {}, presents,);
                 r.arm(true);
                 phase.stage = Stage::Armed(presents);
             }
@@ -148,11 +148,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                 if !whole {
                     r.problem("no frame was found whose lists were all recorded");
                 }
-                tracing::info!(
-                    presents,
-                    waited,
-                    "frame recorder: the next frame is captured"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-snap-frame-recorder-the-next-frame-is-captured", {}, presents, waited,);
                 match Capture::new(r) {
                     Ok(c) => phase.stage = Stage::Capturing(Box::new(c)),
                     Err(e) => stop(r, &mut phase, &*e),
@@ -1034,7 +1030,7 @@ impl Capture {
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
         for n in &notes {
-            tracing::info!("frame recorder: {n}");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-snap-frame-recorder-n", {"n" => (n).to_string()});
         }
         let frame = wire::Frame {
             adapter,
@@ -1079,7 +1075,7 @@ impl Capture {
         };
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
-        tracing::info!(folder = %r.folder.display(), "frame recorder: the frame is captured");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-snap-frame-recorder-the-frame-is-captured", {}, folder = %r.folder.display(),);
         Ok(())
     }
 }

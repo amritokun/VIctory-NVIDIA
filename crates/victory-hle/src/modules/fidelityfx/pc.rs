@@ -124,7 +124,7 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
         return Err("the selected device exposes no PC FidelityFX upscaler".to_owned());
     }
     let _ = API.set(api);
-    tracing::info!(count, dll = %path.display(), "PC FidelityFX upscaling available");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-pc-pc-fidelityfx-upscaling-available", {}, count, dll = %path.display(),);
     Ok(())
 }
 
@@ -160,7 +160,7 @@ pub(super) fn create(
     // SAFETY: the SDK sees a DX12 backend and the context output for this call.
     let code = unsafe { (api.create)(context, &mut asked.header, memory) };
     if code != OK || context.is_null() {
-        tracing::warn!(code, render = ?asked.max_render, output = ?asked.max_output, "PC FidelityFX context creation failed");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-pc-pc-fidelityfx-context-creation-failed", {}, code, render = ?asked.max_render, output = ?asked.max_output,);
         return code;
     }
     // SAFETY: successful creation initialized the output slot.
@@ -185,7 +185,7 @@ pub(super) fn create(
                 created,
             }),
         );
-    tracing::info!(render = ?asked.max_render, output = ?asked.max_output, "PC FidelityFX upscaler created");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-pc-pc-fidelityfx-upscaler-created", {}, render = ?asked.max_render, output = ?asked.max_output,);
     OK
 }
 

@@ -3,15 +3,15 @@
 
 use std::sync::Mutex;
 
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LINES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-/// Adds `lines` to the start's notice. Call before the title makes its swap
-/// chain: the notice is put together once, when the first frame is shown.
-pub fn add(lines: &[&str]) {
-    LINES.lock().unwrap_or_else(|e| e.into_inner()).extend(lines.iter().map(|l| l.to_string()));
+/// Adds Fluent message IDs to the startup notice. Call before the title
+/// makes its swap chain.
+pub fn add(lines: &[&'static str]) {
+    LINES.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(lines);
 }
 
-/// What [`add`] was given, in order.
+/// Translates the messages in the order they were added.
 pub(crate) fn lines() -> Vec<String> {
-    LINES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    LINES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|id| victory_i18n::tr!(*id)).collect()
 }

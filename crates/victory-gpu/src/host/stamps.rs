@@ -39,7 +39,7 @@ pub(crate) fn timeline_ready() {
     STAMPS.get_or_init(|| match host.make_stamps() {
         Ok(stamps) => Some(stamps),
         Err(e) => {
-            tracing::warn!(error = %e, "the timeline is without the card's times");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-stamps-the-timeline-is-without-the-card-s", {}, error = %e,);
             None
         }
     });

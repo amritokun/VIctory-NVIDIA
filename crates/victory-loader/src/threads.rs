@@ -99,10 +99,7 @@ extern "C" fn detach_all() {
         .collect();
     let (dlls, exes): (Vec<_>, Vec<_>) =
         attached.into_iter().rev().partition(|i| i.info().is_dll());
-    tracing::info!(
-        images = dlls.len() + exes.len(),
-        "process exit: ending other threads, detaching title images"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-loader-threads-process-exit-ending-other-threads-detaching-title", {}, images = dlls.len() + exes.len(),);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or

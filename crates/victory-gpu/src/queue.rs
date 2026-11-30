@@ -230,13 +230,13 @@ fn submit_cut(this: This, lists: &[This]) {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-a-submission-is-given-to-its-queue",
+                {},
                 kind = queue(this).kind,
                 lists = lists.len(),
                 run_at_once = first,
                 parts = parts.len(),
                 waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
-                "a submission is given to its queue part by part (its lists wait for memory values)"
             );
         }
         {
@@ -301,12 +301,12 @@ fn submit_split(this: This, lists: &[This]) {
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-lists-of-a-submission-are-held-for",
+                {},
                 kind = queue(this).kind,
                 lists = lists.len(),
                 run_at_once = cut,
                 waits = ?by[cut],
-                "lists of a submission are held for a memory value"
             );
         }
         let rest = &lists[cut..];
@@ -398,10 +398,7 @@ fn release_at_present(this: This) {
         if !stuck.is_empty() {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::info!(
-                    queues = stuck.len(),
-                    "a present runs what queues held since the present before (their waits were not met)"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-a-present-runs-what-queues-held-since", {}, queues = stuck.len(),);
             }
             release_where(&|q| stuck.contains(&q));
         }
@@ -463,11 +460,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                         if all && !value_met(&wait) {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "a wait for a memory value was not met at a present: the queue runs on"
-                                );
+                                victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-a-wait-for-a-memory-value-was", {}, queue = format_args!("{q:#x}"), ?wait,);
                             }
                         }
                     }
@@ -521,9 +514,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                             crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "a queue still held a submission at a present: its fence was not reached"
-                                );
+                                victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-a-queue-still-held-a-submission-at", {});
                             }
                         }
                     }
@@ -660,7 +651,7 @@ fn census_line(frames: f64) {
             )
         })
         .collect();
-    tracing::info!("the title's queues per frame (VICTORY_QUEUE_CENSUS=1): {}", each.join(", "));
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-the-title-s-queues-per-frame-victory", {"value1" => (each.join(", ")).to_string()});
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with
@@ -686,7 +677,7 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "command queue");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-queue-command-queue", {}, ?desc,);
     #[cfg(windows)]
     let kind = desc.kind;
     let queue = Box::new(Queue {
@@ -749,9 +740,15 @@ pub(crate) extern "system" fn create_x(
         return E_INVALIDARG;
     };
     if census() {
-        tracing::info!(kind = %kind_name(x.kind), engine_or_pipe = x.engine_or_pipe, queue = x.queue, flags = x.flags, "the title makes a queue (all run on our one direct queue)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-the-title-makes-a-queue-all-run",
+            {},
+            kind = %kind_name(x.kind),
+            engine_or_pipe = x.engine_or_pipe,
+            queue = x.queue,
+            flags = x.flags,
+        );
     } else {
-        tracing::debug!(desc = ?x, "console command queue");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-queue-console-command-queue", {}, desc = ?x,);
     }
     let desc = QueueDesc {
         kind: x.kind,
@@ -818,7 +815,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             if !unmet.is_empty() {
                 static SEEN: AtomicU64 = AtomicU64::new(0);
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-a-submission-is-held-for-a-memory", {}, kind = queue(this).kind, ?unmet,);
                 }
                 lock(&queue(this).held.commands).extend(unmet.into_iter().map(Held::Value));
                 register(this);
@@ -860,7 +857,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     let _ = this;
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "command lists submitted; no host GPU runs them");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-command-lists-submitted-no-host-gpu-runs", {}, count,);
     }
 }
 
@@ -1031,7 +1028,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
             if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::info!(kind = queue(this).kind, now, value, "a queue is told to wait for a fence");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-a-queue-is-told-to-wait-for", {}, kind = queue(this).kind, now, value,);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -1051,13 +1048,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::info!(
-                    kind = queue(this).kind,
-                    now,
-                    value,
-                    held = waits(),
-                    "a queue waits for a fence not reached yet"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-a-queue-waits-for-a-fence-not", {}, kind = queue(this).kind, now, value, held = waits(),);
             }
         }
         if behind && waits() {
@@ -1106,7 +1097,7 @@ extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> H
 /// what it gave the queues goes to the card and what was sent there is
 /// settled, as before a fence wait, so nothing of it is left in flight.
 extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
-    tracing::info!(flags, "the title suspends a queue");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-the-title-suspends-a-queue", {}, flags,);
     #[cfg(windows)]
     {
         before_sync();
@@ -1120,7 +1111,7 @@ extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
 
 /// `ResumeX()`: the queue takes work again; it never stopped taking it.
 extern "system" fn resume_x(_: This) -> HRESULT {
-    tracing::info!("the title resumes a queue");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-the-title-resumes-a-queue", {});
     S_OK
 }
 
@@ -1295,28 +1286,16 @@ extern "system" fn present(
         };
         #[cfg(not(windows))]
         let (drawn, dispatched) = (0, 0);
-        tracing::info!(
-            frame,
-            draws,
-            drawn,
-            dispatches,
-            dispatched,
-            "frame presented (since the last line: draws and dispatches, and those run on the host)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-frame-presented-since-the-last-line-draws", {}, frame, draws, drawn, dispatches, dispatched,);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-shaders-from-the-cache-and-translated-so", {}, hits, misses,);
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();
             if given + off + exports > 0 {
-                tracing::info!(
-                    given,
-                    off,
-                    exports,
-                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-pixel-programs-translated-so-far-whose-console", {}, given, off, exports,);
             }
         }
     }
@@ -1472,7 +1451,13 @@ fn planes_seen(frame: u64, planes: u32, at: *const Plane) {
             None => format!("plane {i}: {count} resources, the first not on the host"),
         });
     }
-    tracing::info!(frame, planes, raw = words.join(" "), seen = seen.join("; "), "the title's present passes another number of planes (only the first plane's first resource is shown)");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-the-title-s-present-passes-another-number",
+        {},
+        frame,
+        planes,
+        raw = words.join(" "),
+        seen = seen.join("; "),
+    );
 }
 
 /// Diagnostics: the title's present is over.
@@ -1549,7 +1534,7 @@ fn held(frame: u64) -> bool {
     let most = *MOST.get_or_init(|| {
         std::env::var_os("VICTORY_HOLD_DROPPED").is_some_and(|v| v == "1").then(|| {
             let millis = std::env::var("VICTORY_HOLD_DROPPED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000);
-            tracing::info!(millis, "frames with dropped draws are held after a whole one");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-frames-with-dropped-draws-are-held-after", {}, millis,);
             Duration::from_millis(millis)
         })
     });
@@ -1565,7 +1550,13 @@ fn held(frame: u64) -> bool {
     last.0 = all;
     if dropped == 0 || !last.1 {
         if let Some((began, frames)) = last.2.take() {
-            tracing::info!(frame, frames, ms = began.elapsed().as_millis() as u64, whole = dropped == 0, "frames with dropped draws held");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-frames-with-dropped-draws-held",
+                {},
+                frame,
+                frames,
+                ms = began.elapsed().as_millis() as u64,
+                whole = dropped == 0,
+            );
         }
         last.1 = dropped == 0;
         return false;
@@ -1575,7 +1566,12 @@ fn held(frame: u64) -> bool {
         *frames += 1;
         return true;
     }
-    tracing::info!(frame, frames = *frames, ms = began.elapsed().as_millis() as u64, "frames with dropped draws held to the limit; shown again as they are");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-frames-with-dropped-draws-held-to-the",
+        {},
+        frame,
+        frames = *frames,
+        ms = began.elapsed().as_millis() as u64,
+    );
     last.2 = None;
     last.1 = false;
     false
@@ -1592,7 +1588,8 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
     let draws = crate::draw::take_frame();
     if black && !last.0 {
         last.2 += 1;
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-a-black-frame-after-a-frame-that",
+            {},
             frame,
             resource = ?resource,
             state = format_args!("{state:#x}"),
@@ -1600,17 +1597,16 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
             copied = shown.is_some(),
             black_frames = last.2,
             levels = ?crate::capture::recent_levels(),
-            "a black frame after a frame that was not"
         );
         for d in draws {
-            tracing::warn!("black frame {frame}: {d}");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-black-frame-frame-d", {"frame" => (frame).to_string(), "d" => (d).to_string()});
         }
         AFTER.store(frame + 6, Ordering::Relaxed);
     }
     // Six frames on: the levels around it (a fade or a single drop).
     static AFTER: AtomicU64 = AtomicU64::new(0);
     if AFTER.load(Ordering::Relaxed) == frame {
-        tracing::warn!(frame, levels = ?crate::capture::recent_levels(), "levels after the black frame");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-levels-after-the-black-frame", {}, frame, levels = ?crate::capture::recent_levels(),);
     }
     *last = (black, drawn, last.2);
 }
@@ -1768,20 +1764,20 @@ extern "system" fn copy_page_mappings(
         let finished = std::time::Instant::now();
         let total = finished.duration_since(started);
         if total >= std::time::Duration::from_millis(5) {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-queue-slow-page-mapping-copy",
+                {},
                 batches = count,
                 ok,
                 total_us = total.as_micros() as u64,
                 queue_sync_us = synced.duration_since(started).as_micros() as u64,
                 land_us = landed.duration_since(synced).as_micros() as u64,
                 map_us = finished.duration_since(landed).as_micros() as u64,
-                "slow page-mapping copy"
             );
         }
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-queue-a-page-mapping-failed", {}, pool = format_args!("{pool:#x}"),));
     }
     S_OK
 }

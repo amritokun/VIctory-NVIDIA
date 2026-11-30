@@ -260,7 +260,7 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-ahead-uploads-ahead-did-not-run", {}, error = %e,);
             }
             finish(jobs);
         }
@@ -331,13 +331,15 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let all = STATS[2].fetch_add(us, Relaxed) + us;
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
-            tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
-                bytes >> 20,
-                all as f64 / n as f64 / 1e3,
-                most as f64 / 1e3,
-                STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-ahead-textures-uploaded-ahead-of-the-lists-victory",
+                {
+                    "n" => (n).to_string(),
+                    "value1" => (bytes >> 20).to_string(),
+                    "value2" => format!("{:.1}", all as f64 / n as f64 / 1e3),
+                    "value3" => format!("{:.0}", most as f64 / 1e3),
+                    "value4" => (STATS[4].load(Relaxed)).to_string(),
+                    "value5" => (STATS[5].load(Relaxed)).to_string(),
+                },
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();

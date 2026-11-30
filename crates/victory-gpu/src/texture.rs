@@ -443,17 +443,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     });
                     Some(buffer)
                 };
-                tracing::info!(
-                    view = ?placed,
-                    texture = ?source,
-                    width = of_from.Width,
-                    height = of_from.Height,
-                    parts,
-                    written_as = of_from.Format.0,
-                    read_as = of_to.Format.0,
-                    direct = buffer.is_none(),
-                    "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-texture-a-view-placed-in-the-memory-of", {}, view = ?placed, texture = ?source, width = of_from.Width, height = of_from.Height, parts, written_as = of_from.Format.0, read_as = of_to.Format.0, direct = buffer.is_none(),);
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
@@ -853,7 +843,7 @@ pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<
 pub(crate) fn seed_later(view: This, source: This) {
     SEEDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize);
     host_written(view);
-    tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-texture-a-view-over-a-texture-the-host", {}, view = ?view, source = ?source,);
 }
 
 /// If `view` is waiting for its levels ([`seed_later`]): they are copied
@@ -955,7 +945,8 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-            tracing::warn!(
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-texture-hero-lead-a-placed-texture-view-lies",
+                {},
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
                 view_width = desc[4],
@@ -968,7 +959,6 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 copied_height = height,
                 copied_layers_levels = format_args!("{layers_levels:#x}"),
                 copied_format = format,
-                "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
             );
         }
     }
@@ -1199,11 +1189,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             let n = PLANES[1].fetch_add(1, Relaxed) + 1;
             PLANES[2].fetch_add(bytes as u64, Relaxed);
             if n == 1 || n.is_multiple_of(20_000) {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-texture-linear-planes-the-cpu-writes-uploads-left",
+                    {},
                     left_out = n,
                     mb = PLANES[2].load(Relaxed) >> 20,
                     uploaded = PLANES[0].load(Relaxed),
-                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
                 );
             }
             return;
@@ -1393,13 +1383,13 @@ impl PreludeUpload {
             if n <= 8 || n.is_power_of_two() {
                 // SAFETY: a live texture.
                 let desc = unsafe { self.copy.texture.GetDesc() };
-                tracing::warn!(
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-texture-prelude-upload-left-out-the-host-wrote",
+                    {},
                     n,
                     resource = format_args!("{:#x}", self.resource),
                     width = desc.Width,
                     height = desc.Height,
                     format = desc.Format.0,
-                    "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
                 );
             }
             return None;
@@ -1589,12 +1579,12 @@ fn over_write(resource: usize, skipped: bool) {
         UPLOADS_OVER_WRITES[1].fetch_add(1, Relaxed);
     }
     if n <= 50 || n.is_multiple_of(500) {
-        tracing::warn!(
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-texture-upload-over-host-write-a-list-holds",
+            {},
             resource = format_args!("{resource:#x}"),
             found = n,
             skipped,
             frame = crate::frame::current(),
-            "UPLOAD OVER HOST WRITE: a list holds an upload of a texture from title memory and is submitted after another list wrote it on the host GPU"
         );
     }
 }
@@ -1848,7 +1838,7 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     let buffer = match made {
         Ok(()) => buffer?,
         Err(e) => {
-            tracing::warn!(error = %e, len, "no buffer of zeros");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-texture-no-buffer-of-zeros", {}, error = %e, len,);
             return None;
         }
     };
@@ -2498,11 +2488,7 @@ impl Staging {
         };
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
-            tracing::debug!(
-                memory = ?self.memory,
-                desc = ?self.layout.desc,
-                "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
-            );
+            victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-texture-a-sampled-texture-s-memory-is-all", {}, memory = ?self.memory, desc = ?self.layout.desc,);
         }
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
@@ -2549,7 +2535,7 @@ impl Staging {
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
-                tracing::warn!(?e, mip, slice, "texture not detiled");
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-texture-texture-not-detiled", {}, ?e, mip, slice,);
                 return;
             }
         }
@@ -3077,7 +3063,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         // way) that nothing else holds.
         unsafe { crate::gpudetile::write_tables(&layout, &gpu.raw, data) };
     }
-    tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-texture-texture-contents-uploaded-from-title-memory", {}, ?desc, total,);
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {

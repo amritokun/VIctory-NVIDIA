@@ -1464,7 +1464,8 @@ pub unsafe fn apply(
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
     }
-    tracing::info!(
+    victory_core::i18n::log!(tracing::Level::INFO, "log-loader-heap-sites-heap-hooks-the-title-s-stores-into",
+        {},
         sites = made.len(),
         stores = sites
             .iter()
@@ -1472,7 +1473,6 @@ pub unsafe fn apply(
             .filter(|i| matches!(i, Insn::Store(..)))
             .count(),
         code = used,
-        "heap hooks: the title's stores into its view heap go through our view and are noted (VICTORY_HEAP_HOOKS)"
     );
     Ok((made.into_iter().map(|m| m.0).collect(), mirror))
 }
@@ -1634,11 +1634,7 @@ pub unsafe fn apply_pools(
     let mut call_bytes = vec![0xe8];
     call_bytes.extend(rel.to_le_bytes());
     write(call_at, &call_bytes, PAGE_EXECUTE_READWRITE)?;
-    tracing::info!(
-        stubs = stubs.len(),
-        code = used,
-        "pool hooks: the pools' fill, their free lists' links and the special pool's stores are hooked (VICTORY_POOL_HOOKS)"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-loader-heap-sites-pool-hooks-the-pools-fill-their-free", {}, stubs = stubs.len(), code = used,);
     Ok(PoolHooked { stubs, mirror })
 }
 

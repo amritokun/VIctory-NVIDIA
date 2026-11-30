@@ -205,17 +205,17 @@ fn rt_band() -> Option<Band> {
     *SET.get_or_init(|| {
         let text = std::env::var("VICTORY_AMBIENT_RT").ok()?;
         let Some(band) = parse_band(&text) else {
-            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT is not <least>,<most>: no band");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-victory-ambient-rt-is-not-least-most", {}, set = %text,);
             return None;
         };
         if !matches!(set(), Set::Estimate(_)) {
-            tracing::warn!("VICTORY_AMBIENT_RT needs VICTORY_AMBIENT=<share> (the estimate): no band");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-victory-ambient-rt-needs-victory-ambient-share", {});
             return None;
         }
         if text.split(',').count() > 2 {
-            tracing::warn!(set = %text, "VICTORY_AMBIENT_RT: only <least>,<most> are taken");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-victory-ambient-rt-only-least-most-are", {}, set = %text,);
         }
-        tracing::info!(least = band.least, most = band.most, "the stand-in keeps the traced indirect light in a band (VICTORY_AMBIENT_RT)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-ambient-the-stand-in-keeps-the-traced-indirect", {}, least = band.least, most = band.most,);
         Some(band)
     })
 }
@@ -716,7 +716,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
-        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
+        .inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-no-stand-in-for-reflections-without-the", {}, error = %e,))
         .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -739,7 +739,7 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 fn build() -> Option<Pass> {
     let host = host()?;
     make(&host.device, |bytes| host.uav_buffer(bytes))
-        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
+        .inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-no-stand-in-for-the-indirect-light", {}, error = %e,))
         .ok()
 }
 
@@ -766,13 +766,10 @@ fn pass() -> Option<&'static Pass> {
             .spawn(|| {
                 let began = std::time::Instant::now();
                 PASS.get_or_init(build);
-                tracing::info!(
-                    ms = began.elapsed().as_millis() as u64,
-                    "the passes of the stand-in for the indirect light are made"
-                );
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-ambient-the-passes-of-the-stand-in-for", {}, ms = began.elapsed().as_millis() as u64,);
             });
         if let Err(e) = made {
-            tracing::warn!(error = %e, "no thread to make the stand-in for the indirect light");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-no-thread-to-make-the-stand-in", {}, error = %e,);
             let _ = PASS.set(None);
         }
     });
@@ -881,7 +878,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
     let Some(pass) = PASS.get_or_init(|| {
         make_neutral(&host()?.device)
-            .inspect_err(|error| tracing::warn!(%error, "neutral probe replacement unavailable"))
+            .inspect_err(|error| victory_i18n::log!(tracing::Level::WARN, "log-gpu-ambient-neutral-probe-replacement-unavailable", {}, %error,))
             .ok()
     }) else { return false };
     let words = [level.to_bits(), desc.Width as u32, desc.Height];
@@ -898,7 +895,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
         uav_barrier(l);
     }
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(level, "neutral probe replacement recorded (VICTORY_PROBE_NEUTRAL)"));
+    SAID.call_once(|| victory_i18n::log!(tracing::Level::INFO, "log-gpu-ambient-neutral-probe-replacement-recorded-victory-probe-neutral", {}, level,));
     true
 }
 
@@ -1019,20 +1016,19 @@ pub(crate) fn note_miss(note: MissNote) {
         .map(|(_, name)| *name)
         .collect();
     let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
-    tracing::info!(
-        "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
-         {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
-         and {} before a frame's light was kept left as the title had them; {} without a depth among their tables \
-         given the light around instead, whatever its direction (VICTORY_AMBIENT_SPECULAR_BOUND=1: now {})",
-        now.duration_since(since).as_secs_f32(),
-        s.frames.swap(0, Relaxed),
-        s.ran.swap(0, Relaxed),
-        if named.is_empty() { "none".to_owned() } else { named.join(", ") },
-        s.water.swap(0, Relaxed),
-        s.not_ready.swap(0, Relaxed),
-        s.bound.swap(0, Relaxed),
-        if bound_asked() { "on" } else { "off" },
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-ambient-a-stand-in-for-reflections-victory-ambient",
+        {
+            "share" => (share).to_string(),
+            "sky" => (sky).to_string(),
+            "value1" => format!("{:.0}", now.duration_since(since).as_secs_f32()),
+            "value2" => (s.frames.swap(0, Relaxed)).to_string(),
+            "value3" => (s.ran.swap(0, Relaxed)).to_string(),
+            "value4" => (if named.is_empty() { "none".to_owned() } else { named.join(", ") }).to_string(),
+            "value5" => (s.water.swap(0, Relaxed)).to_string(),
+            "value6" => (s.not_ready.swap(0, Relaxed)).to_string(),
+            "value7" => (s.bound.swap(0, Relaxed)).to_string(),
+            "value8" => (if bound_asked() { "on" } else { "off" }).to_string(),
+        },
     );
 }
 
@@ -1061,12 +1057,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
-        tracing::info!(
-            size = ?views.size,
-            share,
-            sky,
-            "a stand-in for reflections without the scene's depth (VICTORY_AMBIENT_SPECULAR_BOUND=1)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-ambient-a-stand-in-for-reflections-without-the", {}, size = ?views.size, share, sky,);
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -1128,7 +1119,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 5 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-ambient-a-stand-in-for-the-indirect-light", {}, ?role, size = ?views.size, level, constant,);
         }
     }
     list.keep(&pass.cells);

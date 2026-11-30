@@ -247,7 +247,7 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
             unsafe {
                 std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
                 if FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len()) == 0 {
-                    tracing::warn!(offset = site.at, "frame rate: instruction cache flush failed");
+                    victory_core::i18n::log!(tracing::Level::WARN, "log-loader-frame-rate-frame-rate-instruction-cache-flush-failed", {}, offset = site.at,);
                 }
             }
         }
@@ -263,17 +263,17 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
         // SAFETY: undo each successful change in reverse order, which also
         // restores the original protection when two endpoints share a page.
         if unsafe { VirtualProtect(at as *const _, 1, protection, &mut old) } == 0 {
-            tracing::warn!(offset = at - base, "frame rate: original page protection could not be restored");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-loader-frame-rate-frame-rate-original-page-protection-could-not", {}, offset = at - base,);
         }
     }
 
     for (site, done) in sites.iter().zip(&results) {
         let offset = format_args!("{:#x}", site.at);
         match done {
-            Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: patched"),
-            Patched::Differs => tracing::warn!(site = %offset, "frame rate: image bytes differ from the expected build"),
-            Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
-            Patched::Withheld => tracing::warn!(site = %offset, "frame rate: another site failed, so this site was not patched"),
+            Patched::Done => victory_core::i18n::log!(tracing::Level::INFO, "log-loader-frame-rate-frame-rate-patched", {}, site = %offset, kind = ?site.kind, rate,),
+            Patched::Differs => victory_core::i18n::log!(tracing::Level::WARN, "log-loader-frame-rate-frame-rate-image-bytes-differ-from-the", {}, site = %offset,),
+            Patched::Failed(why) => victory_core::i18n::log!(tracing::Level::WARN, "log-loader-frame-rate-frame-rate-not-patched", {}, site = %offset, why,),
+            Patched::Withheld => victory_core::i18n::log!(tracing::Level::WARN, "log-loader-frame-rate-frame-rate-another-site-failed-so-this", {}, site = %offset,),
         }
     }
     results

@@ -102,10 +102,7 @@ static WARNED: AtomicU8 = AtomicU8::new(0);
 fn warn_once(warning: Warning) {
     let bit = 1 << warning as u8;
     if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        tracing::warn!(
-            ?warning,
-            "prompts: the icon movie keeps its gamepad pictures"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-game-hook-prompts-the-icon-movie-keeps-its-gamepad", {}, ?warning,);
     }
 }
 
@@ -332,10 +329,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
-            tracing::info!(
-                bytes = redrawn.len(),
-                "prompts: key caps drawn into the icon movie"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-game-hook-prompts-key-caps-drawn-into-the-icon", {}, bytes = redrawn.len(),);
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,
@@ -402,7 +396,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        tracing::info!("prompts: the title loads the icon movie with key caps");
+        victory_i18n::log!(tracing::Level::INFO, "log-game-hook-prompts-the-title-loads-the-icon-movie", {});
     }
 }
 

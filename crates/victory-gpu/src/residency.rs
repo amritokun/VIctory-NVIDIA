@@ -60,11 +60,7 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
                 None => format!("{} system-managed", f.root),
             })
             .collect();
-        tracing::info!(
-            pagefiles = ?said,
-            commit_limit_mib = status.ullTotalPageFile >> 20,
-            "pagefiles: commit can grow beyond the limit of the moment (VICTORY_COMMIT_GROWTH=0: not counted)"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-residency-pagefiles-commit-can-grow-beyond-the-limit", {}, pagefiles = ?said, commit_limit_mib = status.ullTotalPageFile >> 20,);
         files
     });
     if files.is_empty() {
@@ -221,7 +217,7 @@ pub(crate) fn shared_is_small() -> bool {
         let Some(host) = crate::host::host() else { return false };
         let small = host.video_memory().is_some_and(|[_, _, budget, _]| small_budget(budget)) && host.mapped_card_memory();
         if small {
-            tracing::info!("small shared GPU memory budget: windows and sends go to card memory (VICTORY_WINDOWS_BAR_MB=0, VICTORY_SEND_BAR=0 to opt out)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-residency-small-shared-gpu-memory-budget-windows-and", {});
         }
         small
     })
@@ -314,7 +310,8 @@ pub(crate) fn refresh() {
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
-            tracing::warn!(
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-residency-host-memory-pressure-limiting-texture-prefetch-and",
+                {},
                 pid = std::process::id(),
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
@@ -323,10 +320,13 @@ pub(crate) fn refresh() {
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
-                "host memory pressure: limiting texture prefetch and idle upload storage"
             );
         } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-residency-host-memory-pressure-cleared",
+                {},
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+            );
         }
     }
 }

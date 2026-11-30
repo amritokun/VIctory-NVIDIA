@@ -2333,9 +2333,7 @@ fn placeholder(block: usize) -> bool {
     };
     if status == STATUS_INVALID_INFO_CLASS {
         if !UNKNOWN_CLASS.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(
-                "the host does not tell placeholders (MemoryRegionInformationEx): the runtime's own reservations are taken instead"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-watch-the-host-does-not-tell-placeholders-memoryregioninformationex", {});
         }
         return reserved_placeholder(block);
     }
@@ -2426,10 +2424,7 @@ pub(crate) fn look_at_holes() {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
-                    tracing::warn!(
-                        address = format_args!("{:#x}", block * BLOCK),
-                        "a placeholder of the title's was filled with nobody telling (VICTORY_KNOWN_HOLES=0 asks every time)"
-                    );
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-watch-a-placeholder-of-the-title-s-was", {}, address = format_args!("{:#x}", block * BLOCK),);
                 });
             }
         }
@@ -3849,7 +3844,7 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
     let n = LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
         let there = writable(at);
-        tracing::warn!(n, what, at = format_args!("{at:#x}"), len, there, "title memory not written");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-watch-title-memory-not-written", {}, n, what, at = format_args!("{at:#x}"), len, there,);
     }
 }
 
@@ -3874,7 +3869,7 @@ pub fn title_memory_remapping_of(ranges: &[(usize, usize)]) -> Remapping {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if met >= 2 * SAID.load(std::sync::atomic::Ordering::Relaxed) {
             SAID.store(met, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(met, "accesses of title threads that waited for a change of mapping");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-watch-accesses-of-title-threads-that-waited-for", {}, met,);
         }
     }
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());

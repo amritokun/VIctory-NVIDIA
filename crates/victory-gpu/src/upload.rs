@@ -148,7 +148,7 @@ pub(crate) fn reserve_early() {
         // The lowest first.
         early.sort_unstable_by(|a, b| b.cmp(a));
         if mb > 0 {
-            tracing::info!(mb, pieces = early.len(), "low memory reserved early (VICTORY_LOW_EARLY_MB)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-upload-low-memory-reserved-early-victory-low-early", {}, mb, pieces = early.len(),);
         }
     });
 }
@@ -216,11 +216,7 @@ fn from_pool(len: usize) -> Option<usize> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     TOLD.call_once(|| {
         let lowest = pool.iter().map(|p| p.0).min().unwrap_or(0);
-        tracing::info!(
-            pieces = pool.len(),
-            lowest = format_args!("{lowest:#x}"),
-            "address space for memory shaders read by address, reserved at the start"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-upload-address-space-for-memory-shaders-read-by", {}, pieces = pool.len(), lowest = format_args!("{lowest:#x}"),);
     });
     let (start, used) = pool.iter_mut().find(|(_, used)| EARLY_PIECE - *used >= len)?;
     let want = *start + *used;
@@ -260,12 +256,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             FAILED_AT_MS.store(now, Relaxed);
             let n = FAILURES.fetch_add(1, Relaxed) + 1;
             if n.is_power_of_two() {
-                tracing::warn!(
-                    bytes = len,
-                    error,
-                    times = n,
-                    "no room left below 2^37 for memory shaders read by address; none looked for again for a second"
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-upload-no-room-left-below-2-37-for", {}, bytes = len, error, times = n,);
             }
             None
         }
@@ -296,11 +287,11 @@ impl Upload {
                     // Better than null, which the title throws on, ending
                     // the game: its shaders may read zeros from this.
                     static TOLD: std::sync::Once = std::sync::Once::new();
-                    TOLD.call_once(|| tracing::warn!(bytes = len, "an upload from the process heap instead: ray tracing may miss some of it"));
+                    TOLD.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-upload-an-upload-from-the-process-heap-instead", {}, bytes = len,));
                     return Self::from_heap(len);
                 };
                 crate::shadow::register(at, at as u64, bytes as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-upload-memory-for-lists-uploads-where-shaders-reach", {}, at = format_args!("{at:#x}"), bytes,);
                 arenas.push(Arena { at, ends: vec![0; blocks] });
                 (arenas.len() - 1, 0)
             }

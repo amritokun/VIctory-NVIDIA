@@ -811,7 +811,8 @@ impl Spans {
                 // replacement from a neighbour in one launch's log.
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
-                    tracing::info!(
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-a-placed-texture-view-makes-older-views",
+                        {},
                         slot = index,
                         start = format_args!("{start:#x}"),
                         end = format_args!("{end:#x}"),
@@ -819,7 +820,6 @@ impl Spans {
                         stale_end = format_args!("{old_end:#x}"),
                         stale_slots = slots.len(),
                         rule = ?rule,
-                        "a placed texture view makes older views of other memory stale"
                     );
                 }
                 for slot in slots {
@@ -2908,11 +2908,7 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
-        tracing::info!(
-            views,
-            raw_twins = twins,
-            "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-host-view-heaps-hold-views-views-view", {"views" => (views).to_string()}, views, raw_twins = twins,);
         victory_shader::emit::set_view_heap_limit(views - 1);
     });
 }
@@ -2996,11 +2992,11 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     if clamped {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            tracing::warn!(
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-victory-dynamic-slots-capped-within-portable-views",
+                {},
                 requested = requested.unwrap_or(0),
                 capped = extra,
                 null,
-                "VICTORY_DYNAMIC_SLOTS capped within PORTABLE_VIEWS to preserve title descriptor slots"
             );
         });
     }
@@ -3061,7 +3057,7 @@ impl HostHeap {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-host-descriptor-heap", {}, error = %e, count, sampler,);
                     return None;
                 }
             }
@@ -3073,18 +3069,13 @@ impl HostHeap {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 let fitted = null - extra;
-                tracing::warn!(
-                    count,
-                    fitted,
-                    dynamic = extra,
-                    "host view heap capped at {size} ({fitted} title + {extra} dynamic slots); views past {fitted} read a null slot"
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-host-view-heap-capped-at-size-fitted", {"size" => (size).to_string(), "fitted" => (fitted).to_string(), "extra" => (extra).to_string()}, count, fitted, dynamic = extra,);
                 fitted
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, size, "no host view heap");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-host-view-heap", {}, error = %e, count, size,);
                     return None;
                 }
             }
@@ -3096,7 +3087,7 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        tracing::debug!(count, sampler, "host descriptor heap");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-host-host-descriptor-heap", {}, count, sampler,);
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -3180,9 +3171,9 @@ impl HostHeap {
         // null instead.
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
-            tracing::warn!(error = %e, "host descriptor heap not made null");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-host-descriptor-heap-not-made-null", {}, error = %e,);
         }
-        tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-host-host-descriptor-heap-made-null", {}, ms = started.elapsed().as_millis(),);
         Some(h)
     }
 
@@ -3333,7 +3324,7 @@ impl HostHeap {
         let Some(first) = slots.alloc(n) else {
             drop(slots);
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            ONCE.call_once(|| victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-free-dynamic-descriptor-slots-a-table", {}, n,));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -4229,11 +4220,14 @@ impl HostHeap {
                     let all = LATE[1].fetch_add(frames, Relaxed) + frames;
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
-                        tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
-                            all as f64 / n as f64,
-                            LATE[3].load(Relaxed),
-                            LATE[4].load(Relaxed)
+                        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slots-shown-after-their-texture-s-upload",
+                            {
+                                "n" => (n).to_string(),
+                                "value1" => format!("{:.2}", all as f64 / n as f64),
+                                "most" => (most).to_string(),
+                                "value2" => (LATE[3].load(Relaxed)).to_string(),
+                                "value3" => (LATE[4].load(Relaxed)).to_string(),
+                            },
                         );
                     }
                 } else {
@@ -5430,12 +5424,7 @@ impl HostHeap {
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
-                tracing::warn!(
-                    index,
-                    count = self.count,
-                    for_draw,
-                    "title slot past the host heap"
-                );
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-title-slot-past-the-host-heap", {}, index, count = self.count, for_draw,);
             }
             return None;
         }
@@ -5731,7 +5720,7 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                         ..Default::default()
                     })
                 }
-                .inspect_err(|e| tracing::warn!(error = %e, "no heap to make views in: they are made in place"))
+                .inspect_err(|e| victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-no-heap-to-make-views-in-they", {}, error = %e,))
                 .ok()
             };
             let kinds = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER];
@@ -6598,12 +6587,7 @@ fn make_twinned(
                         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                         if seen.len() < 64 && !seen.contains(&(own, *desc)) {
                             seen.push((own, *desc));
-                            tracing::info!(
-                                ?resource,
-                                texture_format = own,
-                                view = ?desc,
-                                "shader view of a depth-stencil texture"
-                            );
+                            victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-shader-view-of-a-depth-stencil-texture", {}, ?resource, texture_format = own, view = ?desc,);
                         }
                     }
                 }
@@ -6675,11 +6659,7 @@ fn make_twinned(
             if crate::resource::depth_and_unordered(resource) {
                 static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 512 {
-                    tracing::info!(
-                        ?resource,
-                        view = ?desc,
-                        "unordered access view of a depth texture"
-                    );
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-unordered-access-view-of-a-depth-texture", {}, ?resource, view = ?desc,);
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);
@@ -6750,12 +6730,14 @@ fn make_twinned(
                     let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
                     if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
-                        tracing::warn!(
+                        victory_i18n::log!(tracing::Level::WARN, "log-gpu-host-placed-texture-view-not-mirrored-null-resource",
+                            {
+                                "resource" => format!("{:?}", resource),
+                                "value1" => format!("{:?}", &desc[..10]),
+                            },
                             address = format_args!("{at:#x}"),
                             unordered = *unordered,
                             times,
-                            "placed texture view not mirrored (null): resource {resource:?}, view {:?}",
-                            &desc[..10]
                         );
                     }
                 }
@@ -6966,15 +6948,16 @@ fn rewritten(kin: Kin, kept: bool) {
     REWRITTEN[4].fetch_add(u64::from(kept), Relaxed);
     let n: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     if n.is_multiple_of(5000) {
-        tracing::info!(
-            "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile (VICTORY_KEEP_SHOWN); moved ones checked: {} with the same bytes kept, {} with other bytes shown neutral (VICTORY_KEEP_SHOWN=checked)",
-            REWRITTEN[0].load(Relaxed),
-            REWRITTEN[1].load(Relaxed),
-            REWRITTEN[2].load(Relaxed),
-            REWRITTEN[3].load(Relaxed),
-            REWRITTEN[4].load(Relaxed),
-            CHECKED[0].load(Relaxed),
-            CHECKED[1].load(Relaxed)
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slots-that-showed-a-texture-and-were",
+            {
+                "value1" => (REWRITTEN[0].load(Relaxed)).to_string(),
+                "value2" => (REWRITTEN[1].load(Relaxed)).to_string(),
+                "value3" => (REWRITTEN[2].load(Relaxed)).to_string(),
+                "value4" => (REWRITTEN[3].load(Relaxed)).to_string(),
+                "value5" => (REWRITTEN[4].load(Relaxed)).to_string(),
+                "value6" => (CHECKED[0].load(Relaxed)).to_string(),
+                "value7" => (CHECKED[1].load(Relaxed)).to_string(),
+            },
         );
     }
 }
@@ -7011,9 +6994,15 @@ fn same_bytes(old: u64, new: u64) {
     let n: u64 = SEEN.iter().map(|n| n.load(Relaxed)).sum();
     if n.is_multiple_of(1000) {
         let seen: Vec<u64> = SEEN.iter().map(|n| n.load(Relaxed)).collect();
-        tracing::info!(
-            "slots that went on showing another texture until the new one came, since the start: of one of the same kind elsewhere {} had the new one's bytes, {} others, {} not known; of others {}, {}, {}",
-            seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-host-slots-that-went-on-showing-another-texture",
+            {
+                "value1" => (seen[0]).to_string(),
+                "value2" => (seen[1]).to_string(),
+                "value3" => (seen[2]).to_string(),
+                "value4" => (seen[3]).to_string(),
+                "value5" => (seen[4]).to_string(),
+                "value6" => (seen[5]).to_string(),
+            },
         );
     }
 }

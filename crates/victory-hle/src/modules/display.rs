@@ -63,7 +63,7 @@ type This = *const Object;
 // `TODO.md`); report enabled, with the host display's luminance, once the
 // swap chain can present HDR.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-display-hdr-mode-disabled-sdr-presentation", {}, preference,);
     if !info.is_null() {
         // An SDR display's range, chosen rather than measured: 0 to 100 nits
         // (zeros would leave a title's tone mapping dividing by zero).
@@ -90,7 +90,7 @@ pub struct HdrModeInfo {
 /// Nothing launches URIs for the title: no store, browser or console app
 /// exists here, and the console's are online services.
 extern "system" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char) -> HRESULT {
-    tracing::info!(uri = text(uri).unwrap_or_default(), "URI not launched");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-display-uri-not-launched", {}, uri = text(uri).unwrap_or_default(),);
     NOT_SUPPORTED
 }
 
@@ -186,7 +186,7 @@ extern "system" fn take_screenshot(
         TAKEN.fetch_add(1, Ordering::Relaxed)
     );
     let path = crate::runtime::title().screenshots().join(&name);
-    tracing::info!(path = %path.display(), "screenshot asked for: the next frame shown");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-display-screenshot-asked-for-the-next-frame-shown", {}, path = %path.display(),);
     victory_gpu::screenshot::request(path);
     let mut out = ScreenshotResult {
         local_id: [0; 250],
@@ -204,7 +204,7 @@ extern "system" fn take_screenshot(
     _user: *const c_void,
     _result: *mut ScreenshotResult,
 ) -> HRESULT {
-    tracing::info!("screenshot not taken");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-display-screenshot-not-taken", {});
     NOT_SUPPORTED
 }
 

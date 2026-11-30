@@ -87,12 +87,7 @@ fn shown(value: Option<u32>) -> String {
 /// it with a blue screen.
 pub(crate) fn log() {
     let tdr = Tdr::read();
-    tracing::info!(
-        level = %shown(tdr.level),
-        delay = %shown(tdr.delay),
-        ddi_delay = %shown(tdr.ddi_delay),
-        "GPU timeout detection (TdrLevel, TdrDelay, TdrDdiDelay)"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-tdr-gpu-timeout-detection-tdrlevel-tdrdelay-tdrddidelay", {}, level = %shown(tdr.level), delay = %shown(tdr.delay), ddi_delay = %shown(tdr.ddi_delay),);
     if let Some(warning) = tdr.warning() {
         tracing::warn!("{warning}");
     }

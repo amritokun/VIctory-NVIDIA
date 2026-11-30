@@ -21,7 +21,11 @@ param(
     [switch]$FaceMeshFix
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'victory-protocol.ps1')
+. (Join-Path $PSScriptRoot 'victory-i18n.ps1')
 $repo = Split-Path $PSScriptRoot -Parent
+$menuFile = if ($env:VICTORY_HOME) { Join-Path $env:VICTORY_HOME 'victory-settings.txt' } else { Join-Path $repo 'victory-settings.txt' }
+$script:VictoryLanguage = Resolve-VictoryLanguage $menuFile
 
 # 标题管线哈希：前者负责人脸网格重定位，后者负责热浪/折射。
 # 默认启动为了性能会同时跳过两者；FaceMeshFix 只保留热浪跳过。
@@ -50,18 +54,18 @@ function Find-GameDir {
 
 if (-not $GameDir) { $GameDir = Find-GameDir }
 if (-not (Test-GameDir $GameDir)) {
-    Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
+    Write-Host (Get-VictoryMessage framegen-game-folder)
     exit 1
 }
 $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 
 switch ($Mode) {
-    '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
-    '2' { $opts = @{}; $what = 'Series X 2560x1440, DLSS Quality, no frame generation' }
-    '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = 'Series S, DLSS Quality, frame generation 2x' }
-    '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Performance, frame generation 2x' }
-    '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
-    '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, DLSS Performance, frame generation 2x, no cap, big pools, High priority' }
+    '1' { $opts = @{ FrameGen = $true }; $what = (Get-VictoryMessage framegen-mode-1) }
+    '2' { $opts = @{}; $what = (Get-VictoryMessage framegen-mode-2) }
+    '3' { $opts = @{ SeriesS = $true; FrameGen = $true }; $what = (Get-VictoryMessage framegen-mode-3) }
+    '4' { $opts = @{ Dlss = 'performance'; FrameGen = $true }; $what = (Get-VictoryMessage framegen-mode-4) }
+    '5' { $opts = @{ SeriesS = $true; Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = (Get-VictoryMessage framegen-mode-5) }
+    '6' { $opts = @{ Dlss = 'performance'; FrameGen = $true; Fps = 1000 }; $what = (Get-VictoryMessage framegen-mode-6) }
 }
 $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
 $victory = Join-Path $repo 'target\release\victory.exe'
@@ -81,7 +85,6 @@ $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue 
 # because play-foxhound.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
 if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
-$menuFile = Join-Path $repo 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
         if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
@@ -91,55 +94,55 @@ if (Test-Path -LiteralPath $menuFile) {
 $needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
 $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
 $fsrText = if ($hasFsr) {
-    "present ($fx)"
+    Get-VictoryMessage framegen-check-fsr-present @{path = $fx}
 } elseif ($needsFsr) {
-    'not yet (downloaded at first start: frame generation on this card needs it)'
+    Get-VictoryMessage framegen-check-fsr-required
 } else {
-    'not needed (this card does DLSS frame generation)'
+    Get-VictoryMessage framegen-check-fsr-optional
 }
 $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
 $isWin11 = [Environment]::OSVersion.Version.Build -ge 22000
 $hagsOn = ($hags -eq 2) -or ($null -eq $hags -and $isWin11)
 $hagsOff = -not $hagsOn
 $hagsText = if ($hags -eq 2) {
-    'on'
+    Get-VictoryMessage rig-on
 } elseif ($null -eq $hags -and $isWin11) {
-    'default (on in Windows 11)'
+    Get-VictoryMessage framegen-check-hags-default
 } else {
-    'off: frame generation needs it (Settings > Display > Graphics)'
+    Get-VictoryMessage framegen-check-hags-off
 }
 
 if ($Check) {
-    Write-Host "repo:    $repo"
-    Write-Host "game:    $gameExe"
-    Write-Host "mode:    $Mode ($what)"
-    Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
-    Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no NVIDIA card found' })"
-    Write-Host "FSR 3:   $fsrText"
-    Write-Host "built:   $(if (Test-Path $victory) { 'yes' } else { 'no (built at first start)' })"
-    Write-Host "HAGS:    $hagsText"
+    $dlssText = if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { Get-VictoryMessage framegen-check-dlss-present } else { Get-VictoryMessage framegen-check-dlss-download }
+    $gpuText = if ($gpuName) { $gpuName } else { Get-VictoryMessage framegen-check-no-nvidia }
+    $buildText = if (Test-Path $victory) { Get-VictoryMessage framegen-check-built } else { Get-VictoryMessage framegen-check-build-required }
+    Write-Host (Get-VictoryMessage framegen-check-repo @{path = $repo})
+    Write-Host (Get-VictoryMessage framegen-check-game @{path = $gameExe})
+    Write-Host (Get-VictoryMessage framegen-check-mode @{mode = $Mode; description = $what})
+    Write-Host (Get-VictoryMessage framegen-check-dlss @{status = $dlssText})
+    Write-Host (Get-VictoryMessage framegen-check-gpu @{gpu = $gpuText})
+    Write-Host (Get-VictoryMessage framegen-check-fsr @{status = $fsrText})
+    Write-Host (Get-VictoryMessage framegen-check-build @{status = $buildText})
+    Write-Host (Get-VictoryMessage framegen-check-hags @{status = $hagsText})
     exit 0
 }
-if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
+if (Get-Process victory -ErrorAction SilentlyContinue) { Write-Host (Get-VictoryMessage framegen-already-running); exit 1 }
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
     # Ask the runner in the same working directory as play-foxhound so path overrides
     # and victory.toml select the same saves for backup and play.
     Push-Location $repo
-    $encoding = [Console]::OutputEncoding
     try {
-        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $config = if (Test-Path $victory) { & $victory config }
-                  else { cargo run --quiet --locked --release -p victory -- config }
-        $dataLine = $config | Select-String '^data_dir\s+: (.+)$'
-        if ($LASTEXITCODE -ne 0 -or -not $dataLine) { throw 'Could not determine the save directory for backup.' }
+        if (-not (Test-Path -LiteralPath $victory)) {
+            cargo build --quiet --locked --release -p victory
+            if ($LASTEXITCODE -ne 0) { throw (Get-VictoryMessage framegen-save-dir-error) }
+        }
+        $config = Get-VictoryConfig $victory $repo
+        if (-not $config.data_dir) { throw (Get-VictoryMessage framegen-save-dir-error) }
         $src = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
-            (Join-Path $dataLine.Matches[0].Groups[1].Value '7952987A'))
-    } finally {
-        [Console]::OutputEncoding = $encoding
-        Pop-Location
-    }
+            (Join-Path $config.data_dir '7952987A'))
+    } finally { Pop-Location }
     if (Test-Path -LiteralPath $src) {
         $root = if (Test-Path 'D:\') { 'D:\victory-save-backups' } else { Join-Path $env:USERPROFILE 'victory-save-backups' }
         $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
@@ -153,38 +156,38 @@ if (-not $NoBackup) {
                 if (-not (Test-Path -LiteralPath $t) -or (Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $t).Hash) { $bad++ }
             } catch { $bad++ }
         }
-        if ($bad) { Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."; exit 1 }
-        Write-Host "Saves backed up and checked: $dst ($($files.Count) files)"
+        if ($bad) { Write-Host (Get-VictoryMessage framegen-backup-invalid @{bad = $bad; total = $files.Count}); exit 1 }
+        Write-Host (Get-VictoryMessage framegen-backup-complete @{path = $dst; count = $files.Count})
     }
 }
 
 # 3. NVIDIA's DLSS and frame generation files, once.
 if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
-    Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
+    Write-Host (Get-VictoryMessage framegen-nvidia-download)
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
-    catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
+    catch { Write-Host (Get-VictoryMessage framegen-nvidia-download-error @{error = $_.Exception.Message}) }
 }
 # 3b. AMD's FSR 3 files, once, where frame generation would use them: a card before RTX 40, or FSR 3 chosen
 # in the F1 menu. They are AMD's own, under AMD's licence, and each is checked against the SHA-256 of the
 # copy this fork was tested with (scripts\get-amd-fsr.ps1).
 if ($opts.FrameGen -and $needsFsr -and -not $hasFsr) {
     if ($fgType -eq 'fsr') {
-        Write-Host "FSR 3 frame generation is chosen: getting AMD's files for it (about 30 MB, once) ..."
+        Write-Host (Get-VictoryMessage framegen-amd-download-fsr)
     } else {
-        Write-Host "This card has no DLSS frame generation ($gpuName): getting AMD's FSR 3 files for it (about 30 MB, once) ..."
+        Write-Host (Get-VictoryMessage framegen-amd-download-card @{gpu = $gpuName})
     }
     try {
         & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1')
         $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
-    } catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without frame generation." }
-    if (-not $hasFsr) { Write-Host "AMD's files are still not in ${fx}: frame generation stays off. Get-AMD-FSR.cmd gets them on its own." }
+    } catch { Write-Host (Get-VictoryMessage framegen-amd-download-error @{error = $_.Exception.Message}) }
+    if (-not $hasFsr) { Write-Host (Get-VictoryMessage framegen-amd-files-missing @{path = $fx}) }
 }
-if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
+if ($hagsOff) { Write-Host (Get-VictoryMessage framegen-hags-required) }
 
 # 4. Start (play-foxhound.ps1 builds target\release\victory.exe the first time).
-if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
-Write-Host "Starting GTA VI: $what"
-Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
+if (-not (Test-Path $victory)) { Write-Host (Get-VictoryMessage framegen-first-build) }
+Write-Host (Get-VictoryMessage framegen-start @{mode = $what})
+Write-Host (Get-VictoryMessage framegen-shortcuts)
 $env:VICTORY_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-foxhound.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
@@ -195,11 +198,11 @@ if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREA
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
-if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
-else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
+if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host (Get-VictoryMessage framegen-defaults) }
+else { Write-Host (Get-VictoryMessage framegen-tuning @{cpus = $cpus; values = (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')}) }
 if ($FaceMeshFix) {
     $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
-    Write-Host "Face mesh relocation enabled (kept $FACE_MESH_RELOCATION_HASH; heat haze remains skipped)."
+    Write-Host (Get-VictoryMessage framegen-faces-fix @{hash = $FACE_MESH_RELOCATION_HASH})
 }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
@@ -211,7 +214,7 @@ if ($opts.FrameGen) {
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     if ($needsFsr) { $fgx = 2 }
     $fgKind = if ($needsFsr) { 'AMD FSR 3' } else { 'DLSS' }
-    Write-Host ('GPU: {0}; frame generation: {1} {2}x' -f $gpuName, $fgKind, $fgx)
+    Write-Host (Get-VictoryMessage framegen-gpu-info @{gpu = $gpuName; type = $fgKind; rate = $fgx})
 }
 if ($Mode -in @('5', '6')) {
     # Raise the game to High priority once it is up (the submitting thread is the limit).
@@ -224,6 +227,6 @@ if ($Mode -in @('5', '6')) {
             Start-Sleep -Seconds 2
         }
     }
-    Write-Host 'Extreme: the game process goes to High priority once it starts.'
+    Write-Host (Get-VictoryMessage framegen-high-priority)
 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts

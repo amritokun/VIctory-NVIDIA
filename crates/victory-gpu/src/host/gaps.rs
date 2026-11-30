@@ -123,7 +123,8 @@ pub(super) fn report() {
             notified,
             submit_work,
         ] = bins;
-        tracing::info!(
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-gaps-graphics-queue-gap-window-microseconds",
+            {},
             unknown,
             no_entries,
             recording,
@@ -133,7 +134,6 @@ pub(super) fn report() {
             notified,
             submit_work,
             observed_empty = bins.iter().sum::<u64>(),
-            "graphics queue gap window (microseconds)"
         );
     }
 }

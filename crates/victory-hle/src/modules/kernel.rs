@@ -252,11 +252,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
-        tracing::warn!(
-            module = m.name,
-            ordinal = name as usize,
-            "GetProcAddress by ordinal"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-kernel-getprocaddress-by-ordinal", {}, module = m.name, ordinal = name as usize,);
         return std::ptr::null_mut();
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
@@ -264,7 +260,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     match m.exports.iter().find(|e| e.name == name) {
         Some(e) => e.address as *mut c_void,
         None => {
-            tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-kernel-getprocaddress-not-implemented", {}, module = m.name, %name,);
             std::ptr::null_mut()
         }
     }
@@ -363,7 +359,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
-    tracing::warn!(code, from = %host::callers(), "title exits");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-kernel-title-exits", {}, code, from = %host::callers(),);
     host::exit(code)
 }
 
@@ -373,7 +369,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// nothing and only our notices can. The CRT's atexit functions do not run,
 /// as Windows does not run them for `ExitProcess`.
 pub extern "system" fn ExitProcess(code: u32) -> ! {
-    tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-kernel-title-calls-exitprocess", {}, code, from = %host::callers(),);
     #[cfg(windows)]
     victory_loader::exit_notices();
     host::exit_process(code)
@@ -381,20 +377,20 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
-    tracing::error!(from = %host::callers(), "title aborts");
+    victory_core::i18n::log!(tracing::Level::ERROR, "log-hle-kernel-title-aborts", {}, from = %host::callers(),);
     host::abort()
 }
 
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
-    tracing::error!(from = %host::callers(), "title calls terminate");
+    victory_core::i18n::log!(tracing::Level::ERROR, "log-hle-kernel-title-calls-terminate", {}, from = %host::callers(),);
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
-    tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    victory_core::i18n::log!(tracing::Level::ERROR, "log-hle-kernel-title-passed-an-invalid-parameter", {}, from = %host::callers(),);
     host::abort()
 }
 
@@ -423,7 +419,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
-        tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-kernel-title-terminates-the-process", {}, code, from = %host::callers(),);
     }
     host::terminate_process(process, code)
 }
@@ -545,7 +541,7 @@ fn resolve(file: &str, ask: Ask, title_dir: Option<&std::path::Path>) -> Found {
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
             Err(error) => {
-                tracing::error!(dll = file, %error, "mapping a title DLL failed");
+                victory_core::i18n::log!(tracing::Level::ERROR, "log-hle-kernel-mapping-a-title-dll-failed", {}, dll = file, %error,);
                 host::set_last_error(ERROR_MOD_NOT_FOUND);
                 return Found::Module(std::ptr::null_mut());
             }
@@ -558,7 +554,7 @@ fn resolve(file: &str, ask: Ask, title_dir: Option<&std::path::Path>) -> Found {
     let host_dll = HostPolicy::default().allows(file);
     if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(file)) {
         if load {
-            tracing::info!(dll = file, "loaded as a pseudo module");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-loaded-as-a-pseudo-module", {}, dll = file,);
         }
         return Found::Module(handle(m));
     }
@@ -589,11 +585,11 @@ fn answer(file: &str, found: Found) -> ModuleLookup {
         Found::Module(module) => return ModuleLookup::Resolved(module),
         Found::Host => return ModuleLookup::Host(file.to_owned()),
         Found::DataFile(path, flags) => {
-            tracing::debug!(dll = file, flags, "a title DLL loaded as data by the host");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-kernel-a-title-dll-loaded-as-data-by", {}, dll = file, flags,);
             let (path, none) = (wide_path(&path), std::ptr::null_mut());
             return ModuleLookup::Resolved(host::load_library_ex_w(path.as_ptr(), none, flags));
         }
-        Found::NotLoaded => tracing::debug!(dll = file, "a title DLL not loaded yet"),
+        Found::NotLoaded => victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-kernel-a-title-dll-not-loaded-yet", {}, dll = file,),
         Found::Refused => refuse(file),
     }
     host::set_last_error(ERROR_MOD_NOT_FOUND);
@@ -616,7 +612,7 @@ fn refuse(file: &str) {
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
-        tracing::info!(dll = file, "a host DLL outside the host policy: refused");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-a-host-dll-outside-the-host-policy", {}, dll = file,);
         refused.push(file);
     }
 }
@@ -659,7 +655,7 @@ fn argv() -> &'static TitleArgv {
         // The program's name stays what the host says (as it was before).
         let program = std::env::args_os().next().unwrap_or_default();
         let args = runtime::title_args();
-        tracing::info!(?args, "the title's arguments");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-the-title-s-arguments", {}, ?args,);
         title_argv(&program.to_string_lossy(), args)
     })
 }
@@ -727,7 +723,7 @@ fn title_command_line() -> &'static (std::ffi::CString, Vec<u16>) {
     LINE.get_or_init(|| {
         let program = std::env::args_os().next().unwrap_or_default();
         let line = command_line(&program.to_string_lossy(), runtime::title_args());
-        tracing::info!(%line, "the title's command line");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-the-title-s-command-line", {}, %line,);
         let wide: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();
         (host::ansi(&wide), wide)
     })
@@ -802,10 +798,7 @@ fn startup_window() -> Option<std::time::Duration> {
             .ok()
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(std::time::Duration::from_secs_f64)?;
-        tracing::info!(
-            seconds = window.as_secs_f64(),
-            "title threads raised at startup, and held at normal at most"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-title-threads-raised-at-startup-and-held", {}, seconds = window.as_secs_f64(),);
         std::thread::Builder::new()
             .name("startup-priorities".into())
             .spawn(move || {
@@ -868,11 +861,7 @@ fn give_back_startup_raises() {
             CloseHandle(thread as _);
         }
     }
-    tracing::info!(
-        threads,
-        at = run_time().as_secs_f64(),
-        "startup raise of title threads ended"
-    );
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-startup-raise-of-title-threads-ended", {}, threads, at = run_time().as_secs_f64(),);
 }
 
 /// [`title_priority`]. Each value the title asks for is logged once.
@@ -915,11 +904,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if !asked.contains(&priority) {
         asked.push(priority);
-        tracing::info!(
-            asked = priority,
-            given,
-            "a title thread asks for this priority (logged once per value)"
-        );
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-kernel-a-title-thread-asks-for-this-priority", {}, asked = priority, given,);
     }
     drop(asked);
     // SAFETY: the title passes a thread handle.

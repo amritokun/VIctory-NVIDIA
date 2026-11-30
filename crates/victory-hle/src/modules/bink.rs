@@ -61,10 +61,7 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
         "1" => Mode::NotLooping,
         v if v.eq_ignore_ascii_case("all") => Mode::All,
         v => {
-            tracing::warn!(
-                value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-bink-victory-skip-bink-expected-1-or-all", {}, value = v,);
             Mode::Off
         }
     }
@@ -141,7 +138,7 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     let mode = *FROM_ENV.get_or_init(|| {
         let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
         if mode != Mode::Off {
-            tracing::info!(?mode, "Bink movies are skipped");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-bink-bink-movies-are-skipped", {}, ?mode,);
         }
         mode
     });
@@ -161,7 +158,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
     // One Bink DLL: the wrappers call the first one's exports.
     let first = ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
     if first.is_err_and(|bound| bound != address) {
-        tracing::warn!(dll, name, "a second Bink DLL: its movies are not skipped");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-bink-a-second-bink-dll-its-movies-are", {}, dll, name,);
         return address;
     }
     MODE.store(mode as u8, Ordering::Relaxed);
@@ -218,16 +215,11 @@ fn skipped(movie: *mut Movie) -> bool {
             // between wrapped calls. Keep frame generation off for all of it.
             victory_gpu::streamline::bink_movie_opened();
             if !plausible(m) {
-                tracing::warn!(
-                    width = m.width,
-                    height = m.height,
-                    frames = m.frames,
-                    "a Bink movie whose structure is not the one known here (another Bink version?): not skipped"
-                );
+                victory_core::i18n::log!(tracing::Level::WARN, "log-hle-bink-a-bink-movie-whose-structure-is-not", {}, width = m.width, height = m.height, frames = m.frames,);
                 return false;
             }
             let skip = mode != Mode::Off as u8 && (!looping || mode == Mode::All as u8);
-            tracing::info!(width = m.width, height = m.height, frames = m.frames, looping, skip, "Bink movie");
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-bink-bink-movie", {}, width = m.width, height = m.height, frames = m.frames, looping, skip,);
             first = skip;
             skip
         })

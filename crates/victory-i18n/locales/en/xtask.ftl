@@ -1,0 +1,16 @@
+xtask-i18n-check-failed = Localization check failed:
+xtask-i18n-read = Could not read { $path }
+xtask-i18n-rust-parse = { $path }: could not read Rust tokens: { $error }
+xtask-i18n-unregistered = unregistered message { $id }
+xtask-i18n-untranslated = untranslated display text in { $sink }: { $text }
+xtask-i18n-powershell-skipped = PowerShell localization check skipped because pwsh is unavailable.
+xtask-i18n-script-start = Could not start { $program } for the script localization check
+xtask-i18n-script-failed = { $program } could not check script localization: { $error }
+xtask-i18n-script-result = Could not read the script check result from { $program }
+xtask-i18n-resource-mismatch = { $locale }/{ $id }: unknown message or different arguments
+xtask-i18n-missing-messages = { $locale }: missing messages: { $ids }
+xtask-i18n-script-stale = The script catalog is stale. Run cargo xtask i18n generate.
+xtask-i18n-resource-parse = { $path }: could not parse Fluent resource: { $error }
+xtask-i18n-duplicate = { $path }: duplicate message { $id }
+xtask-i18n-script-empty = Script message { $id } has no value
+xtask-i18n-script-complex = Script message { $id } must use text and named arguments only

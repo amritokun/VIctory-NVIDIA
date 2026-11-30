@@ -153,11 +153,7 @@ pub extern "system" fn add_ref(_: *const Object) -> u32 {
 pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
     // SAFETY: title code calls methods on objects we handed out.
     let area = unsafe { (*this).area };
-    tracing::warn!(
-        area,
-        slot = format_args!("{:#x}", SLOT * 8),
-        "runtime method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xgameruntime-runtime-method-not-implemented", {}, area, slot = format_args!("{:#x}", SLOT * 8),);
     xasync::E_NOTIMPL
 }
 
@@ -233,12 +229,12 @@ pub(crate) fn assert_room<const N: usize>(methods: &'static Methods<N>, old_len:
 }
 
 pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
-    tracing::info!("XGameRuntimeInitialize");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-xgameruntimeinitialize", {});
     S_OK
 }
 
 pub extern "system" fn XGameRuntimeUninitialize() {
-    tracing::info!("XGameRuntimeUninitialize");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-xgameruntimeuninitialize", {});
 }
 
 /// The build of the runtime stub the title was linked with (major in the
@@ -260,13 +256,13 @@ fn note_build(build: u64) {
 
 /// The arguments identify the title's build of the stub; not checked.
 pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
-    tracing::info!(version, build, "InitializeApiImpl");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-initializeapiimpl", {}, version, build,);
     note_build(build);
     S_OK
 }
 
 pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
-    tracing::info!(version, build, flags, "InitializeApiImplEx");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-initializeapiimplex", {}, version, build, flags,);
     note_build(build);
     S_OK
 }
@@ -280,13 +276,13 @@ pub extern "system" fn InitializeApiImplEx2(
     flags: u64,
     options: *const c_void,
 ) -> HRESULT {
-    tracing::info!(version, build, flags, ?options, "InitializeApiImplEx2");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-initializeapiimplex2", {}, version, build, flags, ?options,);
     note_build(build);
     S_OK
 }
 
 pub extern "system" fn UninitializeApiImpl() {
-    tracing::info!("UninitializeApiImpl");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-uninitializeapiimpl", {});
 }
 
 /// The object for an implemented (provider, interface id); others fail,
@@ -316,7 +312,7 @@ pub extern "system" fn QueryApiImpl(
         let from = super::kernel::callers();
         let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
         if !calls.contains(&from) {
-            tracing::debug!(%provider, %iid, %from, "runtime call");
+            victory_core::i18n::log!(tracing::Level::DEBUG, "log-hle-xgameruntime-runtime-call", {}, %provider, %iid, %from,);
             calls.push(from);
         }
     }
@@ -333,14 +329,14 @@ pub extern "system" fn QueryApiImpl(
     match queried.iter_mut().find(|(p, i, _)| (*p, *i) == (provider, iid)) {
         None => {
             queried.push((provider, iid, 1));
-            tracing::warn!(%provider, %iid, "runtime API area not implemented");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xgameruntime-runtime-api-area-not-implemented", {}, %provider, %iid,);
         }
         // At 2, 4, 8, ... asks, to see one rise with each line of dialogue.
         Some((_, _, calls)) => {
             *calls += 1;
             #[cfg(feature = "diagnostics")]
             if calls.is_power_of_two() {
-                tracing::info!(%provider, %iid, calls = *calls, "runtime API area not implemented, asked again");
+                victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-runtime-api-area-not-implemented-asked-again", {}, %provider, %iid, calls = *calls,);
             }
         }
     }
@@ -354,7 +350,7 @@ pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
         // SAFETY: a non-null message is a NUL-terminated string.
         unsafe { CStr::from_ptr(message) }.to_string_lossy()
     };
-    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), message = %text, "XErrorReport");
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xgameruntime-xerrorreport", {}, hr = format_args!("{:#010x}", hr as u32), message = %text,);
     let callback = *ERROR_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((callback, context)) = callback {
         // SAFETY: the title's callback, as it set it.
@@ -403,7 +399,7 @@ extern "system" fn error_set_callback(
 /// shortcut: logged, not acted on; our own reports are not all ones the
 /// console would make, and failing fast on them would end the title.
 extern "system" fn error_set_options(_: *const Object, debugger: u32, no_debugger: u32) {
-    tracing::info!(debugger, no_debugger, "XErrorSetOptions: logged only");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xgameruntime-xerrorsetoptions-logged-only", {}, debugger, no_debugger,);
 }
 static ERROR_METHODS: Methods<6> = Methods([
     missing::<0> as *const (),

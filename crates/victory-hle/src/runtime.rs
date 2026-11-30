@@ -320,7 +320,7 @@ fn ahead_of_other_programs() {
     }
     // SAFETY: a plain process setting.
     let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    tracing::info!(set, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-runtime-the-process-runs-above-normal-priority-victory", {}, set,);
 }
 
 #[cfg(test)]

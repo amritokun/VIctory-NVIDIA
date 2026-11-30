@@ -117,10 +117,7 @@ pub(crate) fn save(
     let f = footprint.Footprint;
     let (width, height, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let Some(kind) = Kind::of(f.Format) else {
-        tracing::warn!(
-            format = f.Format.0,
-            "screenshot not saved: the frame is not 8- or 10-bit colour"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-screenshot-screenshot-not-saved-the-frame-is-not", {}, format = f.Format.0,);
         return;
     };
     let mut data = std::ptr::null_mut();
@@ -128,7 +125,7 @@ pub(crate) fn save(
     // mapping spans the footprint's rows.
     let rows = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            tracing::warn!("screenshot not saved: the read-back buffer did not map");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-screenshot-screenshot-not-saved-the-read-back-buffer", {});
             return;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * height).to_vec();
@@ -146,8 +143,8 @@ pub(crate) fn save(
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, png));
         match written {
-            Ok(()) => tracing::info!(path = %path.display(), width, height, "screenshot saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot not saved"),
+            Ok(()) => victory_i18n::log!(tracing::Level::INFO, "log-gpu-screenshot-screenshot-saved", {}, path = %path.display(), width, height,),
+            Err(e) => victory_i18n::log!(tracing::Level::WARN, "log-gpu-screenshot-screenshot-not-saved", {}, error = %e, path = %path.display(),),
         }
     });
 }

@@ -501,11 +501,12 @@ mod sites {
             .collect();
         let top: Vec<String> =
             all.iter().take(8).map(|s| format!("{:#x} {} {:.0}", s.1, NAMES[s.2], s.0 as f64 / seconds)).collect();
-        tracing::info!(
-            "console CPU instructions that fault, a second: {}; places replaced so far: {}; the busiest places: {}",
-            kinds.join(", "),
-            PATCHED.load(Relaxed),
-            top.join(", ")
+        victory_core::i18n::log!(tracing::Level::INFO, "log-loader-console-insn-console-cpu-instructions-that-fault-a-second",
+            {
+                "value1" => (kinds.join(", ")).to_string(),
+                "value2" => (PATCHED.load(Relaxed)).to_string(),
+                "value3" => (top.join(", ")).to_string(),
+            },
         );
     }
 }
@@ -597,7 +598,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     {
         seen.push(std::mem::discriminant(&what));
         if what != ConsoleOnly::Ud2 {
-            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-loader-console-insn-a-console-cpu-instruction-this-cpu-lacks",
+                {},
+                instruction = ?what,
+                at = format_args!("{rip:#x}"),
+            );
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -758,11 +763,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // How often this runs at all (each one is an exception: a trip into Windows and back).
     let emulated = EMULATED.fetch_add(1, Relaxed) + 1;
     if emulated >= 1 << 16 && emulated.is_power_of_two() {
-        tracing::info!(
+        victory_core::i18n::log!(tracing::Level::INFO, "log-loader-console-insn-console-cpu-instructions-emulated-so-far-the",
+            {},
             emulated,
             asked = ASKED.load(Relaxed),
             zeroed_mb = ZEROED.load(Relaxed) >> 20,
-            "console CPU instructions emulated so far, the times Windows was asked about memory for them, and what clzero loops zeroed"
         );
     }
     CONTINUE_EXECUTION

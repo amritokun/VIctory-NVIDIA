@@ -164,10 +164,7 @@ pub fn hooked(base: usize, size: usize, stubs: Vec<(usize, usize, usize)>, mirro
     let n = stubs.len();
     stubs_made(base, size, stubs);
     HOOKED.store(true, Release);
-    tracing::info!(
-        stores = n,
-        "heap hooks: the title's stores into its view heap are hooked; the heap's memory is guarded, a write no hook takes is traced (VICTORY_HEAP_HOOKS; VICTORY_HEAP_HOOKS_STRICT=1 stops the process there)"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-the-title-s-stores-into", {}, stores = n,);
 }
 
 /// The image at `base` (`size` bytes) and stubs of hooked stores in it (span, stub, its
@@ -184,10 +181,7 @@ pub(crate) fn stubs_made(base: usize, size: usize, stubs: Vec<(usize, usize, usi
 /// whose bytes differ: another build of the title). The heaps are synced by
 /// their pages, as without the switch.
 pub fn refused(why: &str) {
-    tracing::warn!(
-        why,
-        "heap hooks: off for this executable, the view heap is synced by its pages (VICTORY_HEAP_HOOKS=1)"
-    );
+    victory_i18n::log!(tracing::Level::WARN, "log-gpu-heap-hooks-heap-hooks-off-for-this-executable-the", {}, why,);
 }
 
 /// Whether a heap may be adopted: asked for, and the title's stores hooked.
@@ -216,19 +210,11 @@ pub(crate) fn adopt(start: u64, count: u32) -> bool {
 fn adopt_now(start: usize, count: usize) -> bool {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.is_some() {
-        tracing::info!(
-            start = format_args!("{start:#x}"),
-            count,
-            "heap hooks: another placed view heap, synced by its pages as before"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-another-placed-view-heap-synced", {}, start = format_args!("{start:#x}"), count,);
         return false;
     }
     if !start.is_multiple_of(BLOCK) || count == 0 {
-        tracing::warn!(
-            start = format_args!("{start:#x}"),
-            count,
-            "heap hooks: a view heap that does not begin on 64 KiB, synced by its pages as before"
-        );
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-heap-hooks-heap-hooks-a-view-heap-that-does", {}, start = format_args!("{start:#x}"), count,);
         return false;
     }
     let len = count * SLOT;
@@ -262,12 +248,7 @@ fn adopt_now(start: usize, count: usize) -> bool {
         slots,
         marks,
     });
-    tracing::info!(
-        start = format_args!("{start:#x}"),
-        count,
-        blocks,
-        "heap hooks: the title's view heap is synced by what its hooked writers note, not by its pages; its memory stays guarded (VICTORY_HEAP_HOOKS)"
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-the-title-s-view-heap", {}, start = format_args!("{start:#x}"), count, blocks,);
     true
 }
 
@@ -278,10 +259,7 @@ pub(crate) fn let_go(start: u64) {
         mirror(start, 0);
         CELLS.len.store(0, Release);
         *adopted = None;
-        tracing::info!(
-            start = format_args!("{start:#x}"),
-            "heap hooks: the hooked view heap went"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-the-hooked-view-heap-went", {}, start = format_args!("{start:#x}"),);
     }
 }
 
@@ -933,7 +911,7 @@ fn write_trace_of(kind: u8, path: &std::path::Path) {
         ));
     }
     if let Err(e) = std::fs::write(path, out) {
-        tracing::warn!(path = %path.display(), %e, "heap hooks: the writers' trace could not be written");
+        victory_i18n::log!(tracing::Level::WARN, "log-gpu-heap-hooks-heap-hooks-the-writers-trace-could-not", {}, path = %path.display(), %e,);
     }
 }
 
@@ -974,12 +952,14 @@ pub(crate) fn guard_fault(
     } else {
         format!(" (through another address of its page, {at:#x})")
     };
-    tracing::error!(
+    victory_i18n::log!(tracing::Level::ERROR, "log-gpu-heap-hooks-heap-hooks-a-write-into-the-hooked",
+        {
+            "through" => (through).to_string(),
+        },
         writer,
         caller,
         slot,
         at = format_args!("{heap_at:#x}"),
-        "heap hooks: a write into the hooked view heap that no hook took{through}; the process stops (VICTORY_HEAP_HOOKS=1: hook this writer, or turn the hooks off)"
     );
     crate::host::fail(format_args!(
         "heap hooks: {writer} (called from {caller}) wrote slot {slot} of the hooked view heap at {heap_at:#x}{through}, and no hook took it"
@@ -1075,34 +1055,36 @@ pub(crate) fn line(frames: f64) {
     }
     if !working() {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::info!("heap hooks (VICTORY_HEAP_HOOKS=1): not working, the title's stores were not hooked (the launcher's log says why)"));
+        SAID.call_once(|| victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-victory-heap-hooks-1-not", {}));
         return;
     }
     let c: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
-    tracing::info!(
-        "heap hooks (VICTORY_HEAP_HOOKS=1) per frame: slots taken {:.0} records, {:.0} no records, {:.0} given back; {:.1} blocks in {:.0} runs, {:.1} takings; \
-         {:.2} blocks guarded again, {:.1} ranges changed by others; {:.0} records of ours, {:.0} title copies into the heap; {:.2} ways to our view found, {:.2} not; {:.1} blocks told to the watch",
-        c[RECORDS],
-        c[OTHERS],
-        c[FREES],
-        c[BLOCKS],
-        c[RUNS],
-        c[TAKES],
-        c[REGUARDED],
-        c[CHANGED],
-        c[OURS],
-        c[COPIES],
-        c[WAYS],
-        c[NO_WAY],
-        c[TOLD]
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-victory-heap-hooks-1-per",
+        {
+            "value1" => format!("{:.0}", c[RECORDS]),
+            "value2" => format!("{:.0}", c[OTHERS]),
+            "value3" => format!("{:.0}", c[FREES]),
+            "value4" => format!("{:.1}", c[BLOCKS]),
+            "value5" => format!("{:.0}", c[RUNS]),
+            "value6" => format!("{:.1}", c[TAKES]),
+            "value7" => format!("{:.2}", c[REGUARDED]),
+            "value8" => format!("{:.1}", c[CHANGED]),
+            "value9" => format!("{:.0}", c[OURS]),
+            "value10" => format!("{:.0}", c[COPIES]),
+            "value11" => format!("{:.2}", c[WAYS]),
+            "value12" => format!("{:.2}", c[NO_WAY]),
+            "value13" => format!("{:.1}", c[TOLD]),
+        },
     );
     // The writes no hook took, by writer: once a line, and their trace every
     // ten lines.
     let writers = writers_line(HEAP_WRITER);
     if !writers.is_empty() {
-        tracing::info!(
-            "heap hooks: writes no hook took, {:.1} per frame, taken and traced (VICTORY_HEAP_HOOKS_STRICT=1: stop instead): {writers}",
-            c[DYNAMIC]
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-heap-hooks-heap-hooks-writes-no-hook-took-1",
+            {
+                "value1" => format!("{:.1}", c[DYNAMIC]),
+                "writers" => (writers).to_string(),
+            },
         );
     }
     static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

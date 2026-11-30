@@ -37,18 +37,20 @@ pub(crate) fn compile_compute_by(
     match system_compile(name, source) {
         Ok(code) => Ok((code, Compiler::System)),
         Err((e, messages)) => {
-            tracing::info!(
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-hlsl-name-the-system-s-hlsl-compiler-refused",
+                {
+                    "name" => (name).to_string(),
+                    "value1" => (messages.trim()).to_string(),
+                },
                 error = %e,
-                "{name}: the system's HLSL compiler refused it ({}); trying DXC",
-                messages.trim()
             );
             match dxc_compile(name, source) {
                 Ok(code) => {
-                    tracing::info!("{name}: compiled by DXC");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-hlsl-name-compiled-by-dxc", {"name" => (name).to_string()});
                     Ok((code, Compiler::Dxc))
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "{name}: DXC failed too (VICTORY_DXC names dxcompiler.dll or its folder)");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-hlsl-name-dxc-failed-too-victory-dxc-names", {"name" => (name).to_string()}, error = %e,);
                     Err(e)
                 }
             }
@@ -66,15 +68,35 @@ pub(crate) fn compile_for(name: &str, source: &str, entry: &str, target: &str) -
     match system_compile_for(name, source, entry, target) {
         Ok(code) => Ok(code),
         Err((e, messages)) => {
-            tracing::info!(error = %e, "{name} ({entry}, {target}): the system's HLSL compiler refused it ({}); trying DXC", messages.trim());
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-hlsl-name-entry-target-the-system-s-hlsl",
+                {
+                    "name" => (name).to_string(),
+                    "entry" => (entry).to_string(),
+                    "target" => (target).to_string(),
+                    "value1" => (messages.trim()).to_string(),
+                },
+                error = %e,
+            );
             let six = target.replacen("_5_1", "_6_0", 1).replacen("_5_0", "_6_0", 1);
             match dxc_compile_for(name, source, entry, &six) {
                 Ok(code) => {
-                    tracing::info!("{name} ({entry}): compiled by DXC as {six}");
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-hlsl-name-entry-compiled-by-dxc-as-six",
+                        {
+                            "name" => (name).to_string(),
+                            "entry" => (entry).to_string(),
+                            "six" => (six).to_string(),
+                        },
+                    );
                     Ok(code)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "{name} ({entry}): DXC failed too (VICTORY_DXC names dxcompiler.dll or its folder)");
+                    victory_i18n::log!(tracing::Level::WARN, "log-gpu-hlsl-name-entry-dxc-failed-too-victory-dxc",
+                        {
+                            "name" => (name).to_string(),
+                            "entry" => (entry).to_string(),
+                        },
+                        error = %e,
+                    );
                     Err(e)
                 }
             }
@@ -284,7 +306,7 @@ pub(crate) fn dxc_compile_for(name: &str, source: &str, entry: &str, target: &st
                     errors.GetBufferPointer().cast::<u8>(),
                     errors.GetBufferSize(),
                 );
-                tracing::warn!("{name}: DXC: {}", String::from_utf8_lossy(text).trim());
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-hlsl-name-dxc", {"name" => (name).to_string(), "value1" => (String::from_utf8_lossy(text).trim()).to_string()});
             }
             return Err(e);
         }

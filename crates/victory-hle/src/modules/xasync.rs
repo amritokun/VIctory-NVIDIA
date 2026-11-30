@@ -738,10 +738,7 @@ unsafe extern "system" fn waiter_signaled(waiter: *mut c_void, _timed_out: bool)
         .queue
         .submit(w.port, 0, Task::new(w.context as *mut c_void, w.callback));
     if hr < 0 {
-        tracing::warn!(
-            hr = format_args!("{:#010x}", hr as u32),
-            "a signaled waiter's callback was refused"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xasync-a-signaled-waiter-s-callback-was-refused", {}, hr = format_args!("{:#010x}", hr as u32),);
     }
 }
 
@@ -1527,7 +1524,13 @@ mod log {
         }
         // SAFETY: the block being begun is valid.
         let queue = describe(unsafe { (*block).queue });
-        tracing::info!("async {id} begins: {what} on {queue}");
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xasync-async-id-begins-what-on-queue",
+            {
+                "id" => (id).to_string(),
+                "what" => (what).to_string(),
+                "queue" => (queue).to_string(),
+            },
+        );
         lock(&WATCHED).insert(
             id,
             Watched {
@@ -1560,14 +1563,23 @@ mod log {
             w.completed = Some(Instant::now());
             w.late = false;
             lock(&ROUTINES).insert(block as usize, id);
-            tracing::info!(
-                "async {id} completes {:#010x} after {ms} ms, routine to {}",
-                result as u32,
-                describe(handle)
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xasync-async-id-completes-010x-after-ms-ms",
+                {
+                    "id" => (id).to_string(),
+                    "value1" => format!("{:#010x}", result as u32),
+                    "ms" => (ms).to_string(),
+                    "value2" => (describe(handle)).to_string(),
+                },
             );
         } else {
             watched.remove(&id);
-            tracing::info!("async {id} completes {:#010x} after {ms} ms, no routine", result as u32);
+            victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xasync-async-id-completes-010x-after-ms-ms-2",
+                {
+                    "id" => (id).to_string(),
+                    "value1" => format!("{:#010x}", result as u32),
+                    "ms" => (ms).to_string(),
+                },
+            );
         }
     }
 
@@ -1586,9 +1598,12 @@ mod log {
             return;
         };
         let waited = w.completed.map_or(0, |c| c.elapsed().as_millis());
-        tracing::info!(
-            "async {id} routine done {waited} ms after completing, {} ms after begin",
-            w.begun.elapsed().as_millis()
+        victory_core::i18n::log!(tracing::Level::INFO, "log-hle-xasync-async-id-routine-done-waited-ms-after",
+            {
+                "id" => (id).to_string(),
+                "waited" => (waited).to_string(),
+                "value1" => (w.begun.elapsed().as_millis()).to_string(),
+            },
         );
     }
 
@@ -1606,11 +1621,16 @@ mod log {
                 }
                 w.late = true;
                 let state = if w.completed.is_some() { "routine not run" } else { "still pending" };
-                tracing::warn!(
-                    "async {id} {state} after {} ms: {} on {} ({pending} pending, {waiting} routines waiting)",
-                    since.as_millis(),
-                    w.what,
-                    w.queue
+                victory_core::i18n::log!(tracing::Level::WARN, "log-extra-hle-xasync-async-id-state-after-ms-on-pending",
+                    {
+                        "id" => (id).to_string(),
+                        "state" => (state).to_string(),
+                        "value1" => (since.as_millis()).to_string(),
+                        "value2" => (w.what).to_string(),
+                        "value3" => (w.queue).to_string(),
+                        "pending" => (pending).to_string(),
+                        "waiting" => (waiting).to_string(),
+                    },
                 );
             }
         }

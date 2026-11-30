@@ -165,11 +165,7 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
             .get_or_insert_with(HashSet::new)
             .insert((scheme.clone(), host.clone()))
         {
-            tracing::warn!(
-                scheme,
-                host,
-                "media: refused a URL that is not a local file"
-            );
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-media-media-refused-a-url-that-is-not", {}, scheme, host,);
         }
         UNSUPPORTED_SCHEME
     })
@@ -253,10 +249,7 @@ type Unknown = *mut c_void;
 
 /// Past the methods we know: a newer title's.
 extern "system" fn beyond<const SLOT: usize>(_: *mut Resolver) -> HRESULT {
-    tracing::warn!(
-        slot = format_args!("{SLOT:#x}"),
-        "source resolver method not implemented"
-    );
+    victory_core::i18n::log!(tracing::Level::WARN, "log-hle-media-source-resolver-method-not-implemented", {}, slot = format_args!("{SLOT:#x}"),);
     E_NOTIMPL
 }
 
@@ -658,10 +651,7 @@ fn no_gpu_video(call: &'static str) {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&call) {
         said.push(call);
-        tracing::warn!(
-            call,
-            "media: the title asked for video on the GPU, which is not served (its device and textures are not the host's); refused with MF_E_UNSUPPORTED_D3D_TYPE"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-media-media-the-title-asked-for-video-on", {}, call,);
     }
 }
 

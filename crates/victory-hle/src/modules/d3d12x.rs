@@ -56,7 +56,7 @@ extern "system" fn get_debug_interface(iid: *const Iid, out: *mut *mut c_void) -
     }
     // SAFETY: the title passes an id (null tolerated).
     let iid = unsafe { iid.as_ref() }.map(victory_gpu::object::guid_text);
-    tracing::info!(?iid, "D3D12GetDebugInterface: no debug layer");
+    victory_core::i18n::log!(tracing::Level::INFO, "log-hle-d3d12x-d3d12getdebuginterface-no-debug-layer", {}, ?iid,);
     E_NOINTERFACE
 }
 
@@ -69,10 +69,7 @@ static DEBUG_FLAGS: AtomicU32 = AtomicU32::new(0);
 extern "system" fn set_process_debug_flags(flags: u32) -> HRESULT {
     DEBUG_FLAGS.store(flags, Ordering::Relaxed);
     if flags != 0 {
-        tracing::warn!(
-            flags = format_args!("{flags:#x}"),
-            "D3D12 process debug flags kept but not acted on (no debug layer)"
-        );
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-d3d12x-d3d12-process-debug-flags-kept-but-not", {}, flags = format_args!("{flags:#x}"),);
     }
     S_OK
 }

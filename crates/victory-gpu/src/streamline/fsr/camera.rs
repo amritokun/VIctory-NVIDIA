@@ -170,7 +170,7 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
         return;
     };
     static FIRST_SAMPLE: std::sync::Once = std::sync::Once::new();
-    FIRST_SAMPLE.call_once(|| tracing::info!(?viewport, "FSR 4: decoded first velocity-pass camera"));
+    FIRST_SAMPLE.call_once(|| victory_i18n::log!(tracing::Level::INFO, "log-gpu-camera-fsr-4-decoded-first-velocity-pass-camera", {}, ?viewport,));
     list.record_framegen_camera(|recording| add_sample(&mut recording.after, sample));
 }
 

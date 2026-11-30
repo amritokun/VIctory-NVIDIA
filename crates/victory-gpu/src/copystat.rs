@@ -383,7 +383,12 @@ fn barrier_next() {
     let start = *START.get_or_init(std::time::Instant::now);
     let mode = (start.elapsed().as_secs() / secs % 4) as u8;
     if BARRIER_TEST.swap(mode, Relaxed) != mode {
-        tracing::info!("barrier experiment {mode} from here (cycle of {secs} s each)");
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-barrier-experiment-mode-from-here-cycle-of",
+            {
+                "mode" => (mode).to_string(),
+                "secs" => (secs).to_string(),
+            },
+        );
     }
 }
 
@@ -796,11 +801,12 @@ fn log_memory_map() {
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))
         .collect();
-    tracing::info!(
-        "memory map ({} regions, {} ms): {}",
-        regions.len(),
-        started.elapsed().as_millis(),
-        text.join("; ")
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-map-regions-ms",
+        {
+            "value1" => (regions.len()).to_string(),
+            "value2" => (started.elapsed().as_millis()).to_string(),
+            "value3" => (text.join("; ")).to_string(),
+        },
     );
     // The private allocations the kinds above leave as "other" (and the
     // write-combined ones), grouped by their size: the sizes name their
@@ -818,11 +824,12 @@ fn log_memory_map() {
         }
     }
     let (total, biggest) = format_biggest_groups(&by_allocation, &whole, &present_by_base, 20);
-    tracing::info!(
-        "memory map, other private allocations by size, the {} biggest groups of {total} \
-         (committed, in memory): {}",
-        biggest.len(),
-        biggest.join("; ")
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-map-other-private-allocations-by-size",
+        {
+            "value1" => (biggest.len()).to_string(),
+            "total" => (total).to_string(),
+            "value2" => (biggest.join("; ")).to_string(),
+        },
     );
     log_console_private(&regions, &whole);
 }
@@ -943,14 +950,17 @@ fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole:
             format!("{:#x}: {} of {} MB, protection {protect:#x}", *base, mb(bytes), mb(size as u64))
         })
         .collect();
-    tracing::info!(
-        "memory map, the title's heaps by maker: write-watched (the title's allocations, our arenas) {ours} \
-         allocations, {} MB; others {} allocations, {} MB, by size and protection, the {shown} biggest groups of \
-         {kinds}: {by_size}; the biggest: {}",
-        mb(ours_bytes),
-        others.len(),
-        mb(others_bytes),
-        biggest.join("; ")
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-map-the-title-s-heaps-by",
+        {
+            "ours" => (ours).to_string(),
+            "value1" => (mb(ours_bytes)).to_string(),
+            "value2" => (others.len()).to_string(),
+            "value3" => (mb(others_bytes)).to_string(),
+            "shown" => (shown).to_string(),
+            "kinds" => (kinds).to_string(),
+            "by_size" => (by_size).to_string(),
+            "value4" => (biggest.join("; ")).to_string(),
+        },
     );
     static BEFORE: Mutex<Option<HashMap<usize, (u64, u32, usize)>>> = Mutex::new(None);
     let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -978,13 +988,16 @@ fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole:
             }
         }
         let (_, _, came_by_size) = group(&mut came.iter().copied(), 8);
-        tracing::info!(
-            "memory map, the title's heaps not write-watched since the last map: {} allocations came, {} MB \
-             ({came_by_size}); {grew} grew by {} MB; {went} went, {} MB",
-            came.len(),
-            mb(came_bytes),
-            mb(grew_bytes),
-            mb(went_bytes)
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-map-the-title-s-heaps-not",
+            {
+                "value1" => (came.len()).to_string(),
+                "value2" => (mb(came_bytes)).to_string(),
+                "came_by_size" => (came_by_size).to_string(),
+                "grew" => (grew).to_string(),
+                "value3" => (mb(grew_bytes)).to_string(),
+                "went" => (went).to_string(),
+                "value4" => (mb(went_bytes)).to_string(),
+            },
         );
     }
     *before = Some(others);
@@ -1028,191 +1041,195 @@ fn log_memory() {
         }
     }
     let kept = crate::pipeline::kept();
-    tracing::info!(
-        "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
-        kept[0],
-        mb(kept[1]),
-        kept[2],
-        mb(kept[3]),
-        mb(kept[4]),
-        mb(kept[5]),
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-kept-beside-the-lines-below-shader",
+        {
+            "value1" => (kept[0]).to_string(),
+            "value2" => format!("{:.0}", mb(kept[1])),
+            "value3" => (kept[2]).to_string(),
+            "value4" => format!("{:.0}", mb(kept[3])),
+            "value5" => format!("{:.0}", mb(kept[4])),
+            "value6" => format!("{:.0}", mb(kept[5])),
+        },
     );
-    tracing::info!(
-        "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
-         host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
-         fills: {} alive {:.0} MB ({} of them placed), {} let go {:.0} MB and {} made again \
-         {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
-         room: {}; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory \
-         shared with it in use",
-        census[2],
-        mb(census[3]),
-        census[0],
-        mb(census[1]),
-        census[4],
-        mb(census[5]),
-        census[6],
-        kinds[2],
-        mb(kinds[3]),
-        kinds[4],
-        mb(kinds[5]),
-        kinds[6],
-        crate::draw::HEAP_TEXTURES_FULL.load(Relaxed),
-        mb(card[1]),
-        mb(card[0]),
-        mb(card[3]),
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-of-textures-title-textures-have-no",
+        {
+            "value1" => (census[2]).to_string(),
+            "value2" => format!("{:.0}", mb(census[3])),
+            "value3" => (census[0]).to_string(),
+            "value4" => format!("{:.0}", mb(census[1])),
+            "value5" => (census[4]).to_string(),
+            "value6" => format!("{:.0}", mb(census[5])),
+            "value7" => (census[6]).to_string(),
+            "value8" => (kinds[2]).to_string(),
+            "value9" => format!("{:.0}", mb(kinds[3])),
+            "value10" => (kinds[4]).to_string(),
+            "value11" => format!("{:.0}", mb(kinds[5])),
+            "value12" => (kinds[6]).to_string(),
+            "value13" => (crate::draw::HEAP_TEXTURES_FULL.load(Relaxed)).to_string(),
+            "value14" => format!("{:.0}", mb(card[1])),
+            "value15" => format!("{:.0}", mb(card[0])),
+            "value16" => format!("{:.0}", mb(card[3])),
+        },
     );
     {
         let out = crate::resource::STREAMED_OUT.each_ref().map(|n| n.load(Relaxed));
         let gone = crate::descriptor::host::GONE_NEUTRAL.each_ref().map(|n| n.load(Relaxed));
-        tracing::info!(
-            "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
-             now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
-             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
-             shown the neutral texture, {} of them put first in the queue when their memory came back \
-             (VICTORY_GONE_NEUTRAL=0: null, as before)",
-            mb(census[8]),
-            mb(census[9]),
-            out[0],
-            mb(out[1]),
-            gone[0],
-            gone[1],
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-of-streamed-out-textures-host-copies",
+            {
+                "value1" => format!("{:.0}", mb(census[8])),
+                "value2" => format!("{:.0}", mb(census[9])),
+                "value3" => (out[0]).to_string(),
+                "value4" => format!("{:.0}", mb(out[1])),
+                "value5" => (gone[0]).to_string(),
+                "value6" => (gone[1]).to_string(),
+            },
         );
-        tracing::info!(
-            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
-            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
-            crate::resource::SOFT_SWEEPS.load(Relaxed),
-            crate::pool::spares_now(),
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-texture-memory-kept-soft-budget-victory-texture",
+            {
+                "value1" => (crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20))).to_string(),
+                "value2" => (crate::resource::SOFT_SWEEPS.load(Relaxed)).to_string(),
+                "value3" => (crate::pool::spares_now()).to_string(),
+            },
         );
         let h = crate::resource::unmapped_holders();
-        tracing::info!(
-            "what holds host copies of placed textures whose memory is not mapped now (every 4th): all {} {:.0} MB; \
-             a list not reset {} {:.0} MB; another reference (slot, transition, twin) {} {:.0} MB; never asked for {} \
-             {:.0} MB; asked for within 5 s {} {:.0} MB; within 5-30 s {} {:.0} MB; written by the host {} {:.0} MB; \
-             held by nothing, idle 30 s+ {} {:.0} MB",
-            h[0],
-            mb(h[1]),
-            h[2],
-            mb(h[3]),
-            h[4],
-            mb(h[5]),
-            h[6],
-            mb(h[7]),
-            h[8],
-            mb(h[9]),
-            h[10],
-            mb(h[11]),
-            h[12],
-            mb(h[13]),
-            h[14],
-            mb(h[15]),
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-what-holds-host-copies-of-placed-textures",
+            {
+                "value1" => (h[0]).to_string(),
+                "value2" => format!("{:.0}", mb(h[1])),
+                "value3" => (h[2]).to_string(),
+                "value4" => format!("{:.0}", mb(h[3])),
+                "value5" => (h[4]).to_string(),
+                "value6" => format!("{:.0}", mb(h[5])),
+                "value7" => (h[6]).to_string(),
+                "value8" => format!("{:.0}", mb(h[7])),
+                "value9" => (h[8]).to_string(),
+                "value10" => format!("{:.0}", mb(h[9])),
+                "value11" => (h[10]).to_string(),
+                "value12" => format!("{:.0}", mb(h[11])),
+                "value13" => (h[12]).to_string(),
+                "value14" => format!("{:.0}", mb(h[13])),
+                "value15" => (h[14]).to_string(),
+                "value16" => format!("{:.0}", mb(h[15])),
+            },
         );
         let s = crate::resource::SWEEP_LIMITED.each_ref().map(|n| n.load(Relaxed));
-        tracing::info!(
-            "sweeps with a limit since the start (card over its line): {}, asked to let go {:.0} MB, let go {:.0} MB, \
-             {} old enough copies looked at",
-            s[0],
-            mb(s[1]),
-            mb(s[2]),
-            s[3],
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-sweeps-with-a-limit-since-the-start",
+            {
+                "value1" => (s[0]).to_string(),
+                "value2" => format!("{:.0}", mb(s[1])),
+                "value3" => format!("{:.0}", mb(s[2])),
+                "value4" => (s[3]).to_string(),
+            },
         );
     }
     {
         let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-in-blocks-victory-texture-pool-0",
+            {
+                "textures" => (textures).to_string(),
+                "staging" => (staging).to_string(),
+            },
+        );
         let [q0, q1, q2, q3] = crate::pool::texture_fullness();
-        tracing::info!(
-            "texture blocks by how full they are (VICTORY_POOL_FULLEST=0: pieces from the first block with room): \
-             under 25 % {q0}, 25-50 % {q1}, 50-75 % {q2}, 75 % and more {q3}"
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-texture-blocks-by-how-full-they-are",
+            {
+                "q0" => (q0).to_string(),
+                "q1" => (q1).to_string(),
+                "q2" => (q2).to_string(),
+                "q3" => (q3).to_string(),
+            },
         );
     {
         let [copies, bytes] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();
-        tracing::info!(
-            "host memory reclamation since the start: {copies} unmapped texture copies let go under host pressure ({:.0} MB); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
-            mb(bytes),
-            mb(block_bytes)
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-host-memory-reclamation-since-the-start-copies",
+            {
+                "copies" => (copies).to_string(),
+                "value1" => format!("{:.0}", mb(bytes)),
+                "blocks" => (blocks).to_string(),
+                "value2" => format!("{:.0}", mb(block_bytes)),
+            },
         );
     }
     }
     let targets = crate::resource::targets_census();
     let [targets_made, targets_released] = crate::resource::TARGET_TEXTURES.each_ref().map(|n| n.load(Relaxed));
-    tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB. Of the first, {} whose title memory has a newer target now {:.0} MB and {} whose title          memory is not mapped now, placed or not, {:.0} MB; title textures the host renders to or writes since the          start: {targets_made} made, {targets_released} released",
-        targets[0],
-        mb(targets[1]),
-        targets[10],
-        mb(targets[11]),
-        targets[2],
-        mb(targets[3]),
-        targets[4],
-        mb(targets[5]),
-        targets[6],
-        mb(targets[7]),
-        targets[8],
-        mb(targets[9]),
-        targets[12],
-        mb(targets[13]),
-        targets[14],
-        mb(targets[15]),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-host-copies-the-sweep-never-lets-go",
+        {
+            "value1" => (targets[0]).to_string(),
+            "value2" => format!("{:.0}", mb(targets[1])),
+            "value3" => (targets[10]).to_string(),
+            "value4" => format!("{:.0}", mb(targets[11])),
+            "value5" => (targets[2]).to_string(),
+            "value6" => format!("{:.0}", mb(targets[3])),
+            "value7" => (targets[4]).to_string(),
+            "value8" => format!("{:.0}", mb(targets[5])),
+            "value9" => (targets[6]).to_string(),
+            "value10" => format!("{:.0}", mb(targets[7])),
+            "value11" => (targets[8]).to_string(),
+            "value12" => format!("{:.0}", mb(targets[9])),
+            "value13" => (targets[12]).to_string(),
+            "value14" => format!("{:.0}", mb(targets[13])),
+            "value15" => (targets[14]).to_string(),
+            "value16" => format!("{:.0}", mb(targets[15])),
+            "targets_made" => (targets_made).to_string(),
+            "targets_released" => (targets_released).to_string(),
+        },
     );
     let w = crate::shadow::windows_by_use();
-    tracing::info!(
-        "windows outside buffers by use (idle: no draw for 10 s, no list or slot): on the card {} in use {:.0} MB, {} idle {:.0} MB; in the PC's memory {} in use {:.0} MB, {} idle {:.0} MB; turned away from the card since the start {} {:.0} MB (VICTORY_CARD_WINDOWS_IDLE_MS lets idle ones on the card go sooner)",
-        w[0],
-        mb(w[1]),
-        w[2],
-        mb(w[3]),
-        w[4],
-        mb(w[5]),
-        w[6],
-        mb(w[7]),
-        w[8],
-        mb(w[9])
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-windows-outside-buffers-by-use-idle-no",
+        {
+            "value1" => (w[0]).to_string(),
+            "value2" => format!("{:.0}", mb(w[1])),
+            "value3" => (w[2]).to_string(),
+            "value4" => format!("{:.0}", mb(w[3])),
+            "value5" => (w[4]).to_string(),
+            "value6" => format!("{:.0}", mb(w[5])),
+            "value7" => (w[6]).to_string(),
+            "value8" => format!("{:.0}", mb(w[7])),
+            "value9" => (w[8]).to_string(),
+            "value10" => format!("{:.0}", mb(w[9])),
+        },
     );
-    tracing::info!(
-        "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
-         {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
-        windows[0],
-        mb(windows[1]),
-        stagings[0],
-        mb(stagings[1]),
-        mb(windows[2]),
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-let-go-since-the-start-windows",
+        {
+            "value1" => (windows[0]).to_string(),
+            "value2" => format!("{:.0}", mb(windows[1])),
+            "value3" => (stagings[0]).to_string(),
+            "value4" => format!("{:.0}", mb(stagings[1])),
+            "value5" => format!("{:.0}", mb(windows[2])),
+        },
     );
-    tracing::info!(
-        "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
-         left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
-         outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
-         textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
-         {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
-         {:.0} MB, {} card buffers {:.0} MB",
-        mb(private),
-        mb(working),
-        mb(free),
-        mb(left),
-        copies[0],
-        mb(copies[1]),
-        copies[2],
-        mb(copies[3]),
-        copies[4],
-        mb(copies[5]),
-        staged[0],
-        mb(staged[1]),
-        staged[2],
-        textures[0],
-        mb(textures[1]),
-        crate::resource::placed_textures(),
-        made[0],
-        mb(made[1]),
-        made[2],
-        mb(made[3]),
-        made[4],
-        mb(made[5]),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-memory-0-mb-private-0-mb-of",
+        {
+            "value1" => format!("{:.0}", mb(private)),
+            "value2" => format!("{:.0}", mb(working)),
+            "value3" => format!("{:.0}", mb(free)),
+            "value4" => format!("{:.0}", mb(left)),
+            "value5" => (copies[0]).to_string(),
+            "value6" => format!("{:.0}", mb(copies[1])),
+            "value7" => (copies[2]).to_string(),
+            "value8" => format!("{:.0}", mb(copies[3])),
+            "value9" => (copies[4]).to_string(),
+            "value10" => format!("{:.0}", mb(copies[5])),
+            "value11" => (staged[0]).to_string(),
+            "value12" => format!("{:.0}", mb(staged[1])),
+            "value13" => (staged[2]).to_string(),
+            "value14" => (textures[0]).to_string(),
+            "value15" => format!("{:.0}", mb(textures[1])),
+            "value16" => (crate::resource::placed_textures()).to_string(),
+            "value17" => (made[0]).to_string(),
+            "value18" => format!("{:.0}", mb(made[1])),
+            "value19" => (made[2]).to_string(),
+            "value20" => format!("{:.0}", mb(made[3])),
+            "value21" => (made[4]).to_string(),
+            "value22" => format!("{:.0}", mb(made[5])),
+        },
     );
-    tracing::info!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
-        crate::resource::placed_filler_twins()
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-memory-placed-textures-of-them-were-asked",
+        {
+            "value1" => (crate::resource::placed_filler_twins()).to_string(),
+        },
     );
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
@@ -1221,84 +1238,76 @@ fn log_memory() {
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
-    tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
-        alive[0],
-        alive[1],
-        mb(alive[2]),
-        alive[3],
-        mb(alive[4]),
-        alive[5],
-        alive[6],
-        mb(alive[7]),
-        window[7] >> 10,
-        mb(window[0]),
-        window[1],
-        mb(window[2]),
-        window[3],
-        mb(window[4]),
-        window[5],
-        mb(window[6]),
-        crate::draw::HEAP_VIEWS_ELSEWHERE.load(Relaxed),
-        views[0],
-        views[1],
-        mb(views[2]),
-        mb(own[..4].iter().sum()),
-        own[4..].iter().sum::<u64>(),
-        mb(own[0]),
-        own[4],
-        mb(own[1]),
-        own[5],
-        mb(own[2]),
-        own[6],
-        mb(own[3]),
-        own[7],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-memory-what-holds-it-host-lists-alive",
+        {
+            "value1" => (alive[0]).to_string(),
+            "value2" => (alive[1]).to_string(),
+            "value3" => format!("{:.0}", mb(alive[2])),
+            "value4" => (alive[3]).to_string(),
+            "value5" => format!("{:.0}", mb(alive[4])),
+            "value6" => (alive[5]).to_string(),
+            "value7" => (alive[6]).to_string(),
+            "value8" => format!("{:.0}", mb(alive[7])),
+            "value9" => (window[7] >> 10).to_string(),
+            "value10" => format!("{:.0}", mb(window[0])),
+            "value11" => (window[1]).to_string(),
+            "value12" => format!("{:.0}", mb(window[2])),
+            "value13" => (window[3]).to_string(),
+            "value14" => format!("{:.0}", mb(window[4])),
+            "value15" => (window[5]).to_string(),
+            "value16" => format!("{:.0}", mb(window[6])),
+            "value17" => (crate::draw::HEAP_VIEWS_ELSEWHERE.load(Relaxed)).to_string(),
+            "value18" => (views[0]).to_string(),
+            "value19" => (views[1]).to_string(),
+            "value20" => format!("{:.0}", mb(views[2])),
+            "value21" => format!("{:.0}", mb(own[..4].iter().sum())),
+            "value22" => (own[4..].iter().sum::<u64>()).to_string(),
+            "value23" => format!("{:.0}", mb(own[0])),
+            "value24" => (own[4]).to_string(),
+            "value25" => format!("{:.0}", mb(own[1])),
+            "value26" => (own[5]).to_string(),
+            "value27" => format!("{:.0}", mb(own[2])),
+            "value28" => (own[6]).to_string(),
+            "value29" => format!("{:.0}", mb(own[3])),
+            "value30" => (own[7]).to_string(),
+        },
     );
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
-    tracing::info!(
-        "memory, more: views named whole in their records since the start: {} constant buffer \
-         views, {} views of placed memory; of the view table's entries {} are constant buffer \
-         views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them ({} alive), private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
-         placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
-         them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
-        views[6],
-        views[7],
-        views[3],
-        views[4],
-        views[5],
-        lists[0],
-        lists[1],
-        crate::host::PRELUDES_ALIVE.load(Relaxed),
-        lists[2] as i64 as f64 / (1 << 20) as f64,
-        mb(census[7]),
-        mb(census[8]),
-        mb(census[9]),
-        mb(kept[6]),
-        big_blocks(),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-memory-more-views-named-whole-in-their",
+        {
+            "value1" => (views[6]).to_string(),
+            "value2" => (views[7]).to_string(),
+            "value3" => (views[3]).to_string(),
+            "value4" => (views[4]).to_string(),
+            "value5" => (views[5]).to_string(),
+            "value6" => (lists[0]).to_string(),
+            "value7" => (lists[1]).to_string(),
+            "value8" => (crate::host::PRELUDES_ALIVE.load(Relaxed)).to_string(),
+            "value9" => format!("{:.0}", lists[2] as i64 as f64 / (1 << 20) as f64),
+            "value10" => format!("{:.0}", mb(census[7])),
+            "value11" => format!("{:.0}", mb(census[8])),
+            "value12" => format!("{:.0}", mb(census[9])),
+            "value13" => format!("{:.0}", mb(kept[6])),
+            "value14" => (big_blocks()).to_string(),
+        },
     );
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
-    tracing::info!(
-        "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}; windows grown (VICTORY_WINDOW_GROW): {} since the start, \
-         {} taken over and still held {:.0} MB, {} slots of the heap and {} of draws' tables moved \
-         to the longer one",
-        mb(copies[3]),
-        mb(crate::shadow::window_cover()),
-        lists[3],
-        crate::shadow::GROWN[0].load(Relaxed),
-        crate::shadow::taken_over_held().0,
-        mb(crate::shadow::taken_over_held().1),
-        crate::shadow::GROWN[1].load(Relaxed),
-        crate::shadow::GROWN[2].load(Relaxed),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-memory-windows-the-0-mb-of-windows",
+        {
+            "value1" => format!("{:.0}", mb(copies[3])),
+            "value2" => format!("{:.0}", mb(crate::shadow::window_cover())),
+            "value3" => (lists[3]).to_string(),
+            "value4" => (crate::shadow::GROWN[0].load(Relaxed)).to_string(),
+            "value5" => (crate::shadow::taken_over_held().0).to_string(),
+            "value6" => format!("{:.0}", mb(crate::shadow::taken_over_held().1)),
+            "value7" => (crate::shadow::GROWN[1].load(Relaxed)).to_string(),
+            "value8" => (crate::shadow::GROWN[2].load(Relaxed)).to_string(),
+        },
     );
     if crate::shadow::grow() {
         log_heap_elsewhere();
@@ -1317,40 +1326,37 @@ fn log_heap_elsewhere() {
     let (looks, passes) = (HEAP_LOOKS[0].load(Relaxed), HEAP_LOOKS[1].load(Relaxed));
     let elsewhere = HEAP_VIEWS_ELSEWHERE.load(Relaxed);
     let named = [w(0, 1), w(1, 1), w(2, 1), w(1, 2), w(1, 3), w(3, 1), w(3, 3), (0..5).map(|f| w(4, f)).sum::<u64>()];
-    tracing::info!(
-        "memory, heap slots elsewhere: {elsewhere} in {looks} looks over {passes} passes ({:.3} a pass), \
-         {} distinct slots; still elsewhere after being made again {}; begin outside their buffer {}; \
-         shown -> found: taken over -> window {}, window -> window {}, own bytes -> window {}, \
-         window -> own bytes {}, window -> title buffer {}, title buffer -> window {}, \
-         title buffer -> title buffer {}, let go -> any {}, other {}; made again on the longer window \
-         and left null {}",
-        elsewhere as f64 / passes.max(1) as f64,
-        HEAP_ELSEWHERE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
-        HEAP_VIEWS_STILL_ELSEWHERE.load(Relaxed),
-        HEAP_ELSEWHERE_OUTSIDE.load(Relaxed),
-        named[0],
-        named[1],
-        named[2],
-        named[3],
-        named[4],
-        named[5],
-        named[6],
-        named[7],
-        elsewhere.saturating_sub(named.iter().sum()),
-        HEAP_MADE_AGAIN_NULL.load(Relaxed),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-memory-heap-slots-elsewhere-elsewhere-in-looks",
+        {
+            "elsewhere" => (elsewhere).to_string(),
+            "looks" => (looks).to_string(),
+            "passes" => (passes).to_string(),
+            "value1" => format!("{:.3}", elsewhere as f64 / passes.max(1) as f64),
+            "value2" => (HEAP_ELSEWHERE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).len()).to_string(),
+            "value3" => (HEAP_VIEWS_STILL_ELSEWHERE.load(Relaxed)).to_string(),
+            "value4" => (HEAP_ELSEWHERE_OUTSIDE.load(Relaxed)).to_string(),
+            "value5" => (named[0]).to_string(),
+            "value6" => (named[1]).to_string(),
+            "value7" => (named[2]).to_string(),
+            "value8" => (named[3]).to_string(),
+            "value9" => (named[4]).to_string(),
+            "value10" => (named[5]).to_string(),
+            "value11" => (named[6]).to_string(),
+            "value12" => (named[7]).to_string(),
+            "value13" => (elsewhere.saturating_sub(named.iter().sum())).to_string(),
+            "value14" => (HEAP_MADE_AGAIN_NULL.load(Relaxed)).to_string(),
+        },
     );
     let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
-    tracing::info!(
-        "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
-         making the cell's own ({:.0} MB not made, since the start); of the windows alive, {:.0} MB lie \
-         below the lowest ask's 256 KiB step ({:.0} MB of them in windows asked for without a length: \
-         VICTORY_WINDOW_TAILS=1) and {:.0} MB past the highest ask's 1 MiB line in windows only asked for \
-         with a length (VICTORY_WINDOW_KB=1024)",
-        mb(not_made),
-        mb(below),
-        mb(below_unsized),
-        mb(above),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-memory-windows-cut-nearer-taken-asks-of",
+        {
+            "taken" => (taken).to_string(),
+            "value1" => format!("{:.0}", mb(not_made)),
+            "value2" => format!("{:.0}", mb(below)),
+            "value3" => format!("{:.0}", mb(below_unsized)),
+            "value4" => format!("{:.0}", mb(above)),
+        },
     );
 }
 
@@ -1653,81 +1659,82 @@ pub(crate) fn log(frames: f64) {
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
-    tracing::info!(
-        "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
-         {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
-         {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
-         unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
-         changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} changes the guard did not see",
-        c[C::Submissions as usize],
-        c[C::Copies as usize],
-        mb(c[C::CopyBytes as usize]),
-        c[C::Refreshes as usize],
-        mb(c[C::RefreshBytes as usize]),
-        c[C::Skipped as usize],
-        mb(c[C::SkippedBytes as usize]),
-        c[C::Runs as usize],
-        ms(c[C::RunUs as usize]),
-        c[C::Queries as usize],
-        ms(c[C::QueryUs as usize]),
-        ms(c[C::MoveUs as usize]),
-        mb(c[C::Unmapped as usize]),
-        faults as f64 / frames,
-        c[C::Watches as usize],
-        ms(c[C::WatchUs as usize]),
-        mb(c[C::Checked as usize]),
-        mb(c[C::Unchanged as usize]),
-        c[C::Fallbacks as usize],
-        c[C::GuardFaults as usize],
-        mb(c[C::TexWatched as usize]),
-        mb(c[C::TexHashed as usize]),
-        mb(c[C::TexChanged as usize]),
-        c[C::TexHot as usize],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-copies-per-frame-1-submissions-0-title",
+        {
+            "value1" => format!("{:.1}", c[C::Submissions as usize]),
+            "value2" => format!("{:.0}", c[C::Copies as usize]),
+            "value3" => format!("{:.1}", mb(c[C::CopyBytes as usize])),
+            "value4" => format!("{:.0}", c[C::Refreshes as usize]),
+            "value5" => format!("{:.1}", mb(c[C::RefreshBytes as usize])),
+            "value6" => format!("{:.0}", c[C::Skipped as usize]),
+            "value7" => format!("{:.1}", mb(c[C::SkippedBytes as usize])),
+            "value8" => format!("{:.0}", c[C::Runs as usize]),
+            "value9" => format!("{:.1}", ms(c[C::RunUs as usize])),
+            "value10" => format!("{:.0}", c[C::Queries as usize]),
+            "value11" => format!("{:.2}", ms(c[C::QueryUs as usize])),
+            "value12" => format!("{:.2}", ms(c[C::MoveUs as usize])),
+            "value13" => format!("{:.2}", mb(c[C::Unmapped as usize])),
+            "value14" => format!("{:.0}", faults as f64 / frames),
+            "value15" => format!("{:.0}", c[C::Watches as usize]),
+            "value16" => format!("{:.2}", ms(c[C::WatchUs as usize])),
+            "value17" => format!("{:.1}", mb(c[C::Checked as usize])),
+            "value18" => format!("{:.1}", mb(c[C::Unchanged as usize])),
+            "value19" => format!("{:.1}", c[C::Fallbacks as usize]),
+            "value20" => format!("{:.0}", c[C::GuardFaults as usize]),
+            "value21" => format!("{:.1}", mb(c[C::TexWatched as usize])),
+            "value22" => format!("{:.1}", mb(c[C::TexHashed as usize])),
+            "value23" => format!("{:.1}", mb(c[C::TexChanged as usize])),
+            "value24" => format!("{:.1}", c[C::TexHot as usize]),
+        },
     );
-    tracing::info!(
-        "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
-         threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
-         refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
-         {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
-         guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
-         sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
-         {:.0} steps {:.1} MB left out",
-        c[C::RecordCalls as usize],
-        c[C::RecordNs as usize] / 1e6,
-        ms(c[C::PipelineWaitUs as usize]),
-        c[C::DynamicAsked as usize],
-        c[C::DynamicRefused as usize],
-        c[C::DynamicNs as usize] / 1e6,
-        c[C::NoteNs as usize] / 1e6,
-        c[C::GpuWrites as usize],
-        c[C::BackSubmissions as usize],
-        ms(c[C::SnapshotUs as usize]),
-        mb(c[C::BackCompared as usize]),
-        ms(c[C::SparseUs as usize]),
-        ms(c[C::GuardUs as usize]),
-        mb(c[C::WholeBytes as usize]),
-        c[C::PaceWaits as usize],
-        ms(c[C::PaceUs as usize]),
-        c[C::GpuWritesLeftOut as usize],
-        mb(c[C::GpuWritesLeftOutBytes as usize]),
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-recording-per-frame-frames-0-frames-0",
+        {
+            "frames" => format!("{:.0}", frames),
+            "value1" => format!("{:.0}", c[C::RecordCalls as usize]),
+            "value2" => format!("{:.1}", c[C::RecordNs as usize] / 1e6),
+            "value3" => format!("{:.1}", ms(c[C::PipelineWaitUs as usize])),
+            "value4" => format!("{:.0}", c[C::DynamicAsked as usize]),
+            "value5" => format!("{:.0}", c[C::DynamicRefused as usize]),
+            "value6" => format!("{:.1}", c[C::DynamicNs as usize] / 1e6),
+            "value7" => format!("{:.1}", c[C::NoteNs as usize] / 1e6),
+            "value8" => format!("{:.0}", c[C::GpuWrites as usize]),
+            "value9" => format!("{:.1}", c[C::BackSubmissions as usize]),
+            "value10" => format!("{:.1}", ms(c[C::SnapshotUs as usize])),
+            "value11" => format!("{:.1}", mb(c[C::BackCompared as usize])),
+            "value12" => format!("{:.1}", ms(c[C::SparseUs as usize])),
+            "value13" => format!("{:.1}", ms(c[C::GuardUs as usize])),
+            "value14" => format!("{:.1}", mb(c[C::WholeBytes as usize])),
+            "value15" => format!("{:.1}", c[C::PaceWaits as usize]),
+            "value16" => format!("{:.1}", ms(c[C::PaceUs as usize])),
+            "value17" => format!("{:.0}", c[C::GpuWritesLeftOut as usize]),
+            "value18" => format!("{:.1}", mb(c[C::GpuWritesLeftOutBytes as usize])),
+        },
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
-    tracing::info!(
-        "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
-         {written} views opened by a write through another, {mapped} ranges opened because a view of them was mapped"
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-guards-over-several-views-of-a-page",
+        {
+            "together" => (together).to_string(),
+            "written" => (written).to_string(),
+            "mapped" => (mapped).to_string(),
+        },
     );
-    tracing::info!(
-        "waits for the write trackers' locks per frame, all threads (number, time): {}",
-        crate::watch::lock_waits(frames)
-    );
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-waits-for-the-write-trackers-locks-per", {"value1" => (crate::watch::lock_waits(frames)).to_string()});
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
-    tracing::info!(
-        "the title's writes beside the guards, since the start: {copies} copies (VICTORY_COPY_BESIDE=1), {blocks} blocks, {opened} opened; \
-         {stores} stores (VICTORY_STORE_BESIDE=1), {unknown} not understood, {full} blocks opened for too many; left out for changing nothing: {stayed} stores, {copied_same} parts of copies, {records} copies of descriptors; \
-         the busiest stores (left out/changed): {}",
-        crate::titlewrite::busiest()
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-the-title-s-writes-beside-the-guards",
+        {
+            "copies" => (copies).to_string(),
+            "blocks" => (blocks).to_string(),
+            "opened" => (opened).to_string(),
+            "stores" => (stores).to_string(),
+            "unknown" => (unknown).to_string(),
+            "full" => (full).to_string(),
+            "stayed" => (stayed).to_string(),
+            "copied_same" => (copied_same).to_string(),
+            "records" => (records).to_string(),
+            "value1" => (crate::titlewrite::busiest()).to_string(),
+        },
     );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
@@ -1740,79 +1747,78 @@ pub(crate) fn log(frames: f64) {
         *last = (user, kernel);
         (spent.0 as f64 / 1e3 / frames, spent.1 as f64 / 1e3 / frames)
     };
-    tracing::info!(
-        "frame account per frame: after a present {:.1} ms until the first list call and {:.1} ms \
-         until the first submission; {:.1} ms from the last submission to the present call; \
-         lists reset in {:.1} ms; the process ran {user:.0} ms user + {kernel:.0} ms kernel on \
-         all threads; what shaders wrote: {:.1} ms finding {:.0} pieces that differ, {:.1} ms \
-         putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
-         submissions run at the present with their waits not met; waits for memory values: \
-         {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \
-         ran alone that the next part could have run with",
-        ms(c[C::UntilRecordUs as usize]),
-        ms(c[C::UntilSubmitUs as usize]),
-        ms(c[C::TailUs as usize]),
-        c[C::ResetNs as usize] / 1e6,
-        ms(c[C::BackScanUs as usize]),
-        c[C::BackDiffer as usize],
-        ms(c[C::BackSyncUs as usize]),
-        c[C::TexUploads as usize],
-        c[C::TexSkipped as usize],
-        c[C::Forced as usize],
-        c[C::WaitChecks as usize],
-        c[C::WaitCheckNs as usize] / 1e6,
-        c[C::HostLists as usize],
-        c[C::HostListNs as usize] / 1e6,
-        c[C::PartsTogether as usize],
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-frame-account-per-frame-after-a-present",
+        {
+            "value1" => format!("{:.1}", ms(c[C::UntilRecordUs as usize])),
+            "value2" => format!("{:.1}", ms(c[C::UntilSubmitUs as usize])),
+            "value3" => format!("{:.1}", ms(c[C::TailUs as usize])),
+            "value4" => format!("{:.1}", c[C::ResetNs as usize] / 1e6),
+            "user" => format!("{:.0}", user),
+            "kernel" => format!("{:.0}", kernel),
+            "value5" => format!("{:.1}", ms(c[C::BackScanUs as usize])),
+            "value6" => format!("{:.0}", c[C::BackDiffer as usize]),
+            "value7" => format!("{:.1}", ms(c[C::BackSyncUs as usize])),
+            "value8" => format!("{:.0}", c[C::TexUploads as usize]),
+            "value9" => format!("{:.0}", c[C::TexSkipped as usize]),
+            "value10" => format!("{:.1}", c[C::Forced as usize]),
+            "value11" => format!("{:.0}", c[C::WaitChecks as usize]),
+            "value12" => format!("{:.1}", c[C::WaitCheckNs as usize] / 1e6),
+            "value13" => format!("{:.0}", c[C::HostLists as usize]),
+            "value14" => format!("{:.1}", c[C::HostListNs as usize] / 1e6),
+            "value15" => format!("{:.0}", c[C::PartsTogether as usize]),
+        },
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut whole: Vec<_> = whole.into_iter().flatten().collect();
     whole.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
-    tracing::info!(
-        "  copied whole (memory not watched): {:.1} ms per frame in {} ranges; the largest follow",
-        ms(c[C::WholeUs as usize]),
-        whole.len()
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-copied-whole-memory-not-watched-1-ms",
+        {
+            "value1" => format!("{:.1}", ms(c[C::WholeUs as usize])),
+            "value2" => (whole.len()).to_string(),
+        },
     );
     for ((src, len), (n, us)) in whole.into_iter().take(6) {
-        tracing::info!(
-            "  copied whole from {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
-            n as f64 / frames,
-            (len as u64 * n) as f64 / 1e6 / frames,
-            us as f64 / 1e3 / frames
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-copied-whole-from-src-x-len-x",
+            {
+                "src" => format!("{:#x}", src),
+                "len" => format!("{:#x}", len),
+                "value1" => format!("{:.1}", n as f64 / frames),
+                "value2" => format!("{:.2}", (len as u64 * n) as f64 / 1e6 / frames),
+                "value3" => format!("{:.2}", us as f64 / 1e3 / frames),
+            },
         );
     }
     // The waiting for the card: many short waits or a few long ones, how
     // much of it is for submissions the title gets nothing back from, and
     // the longest one.
     let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(|e| e.into_inner()));
-    tracing::info!(
-        "  waiting for the card per frame: {:.1} submissions under 2 ms ({:.1} ms), {:.1} of 2-8 ms \
-         ({:.1} ms), {:.1} of 8-32 ms ({:.1} ms), {:.1} longer ({:.1} ms); {:.1} submissions hand \
-         nothing back to the title ({:.1} ms of the waiting); the longest since the last line: \
-         {:.1} ms, {}",
-        c[C::CardUnder2 as usize],
-        ms(c[C::CardUnder2Us as usize]),
-        c[C::Card2To8 as usize],
-        ms(c[C::Card2To8Us as usize]),
-        c[C::Card8To32 as usize],
-        ms(c[C::Card8To32Us as usize]),
-        c[C::CardOver32 as usize],
-        ms(c[C::CardOver32Us as usize]),
-        c[C::NothingBack as usize],
-        ms(c[C::NothingBackUs as usize]),
-        longest.0 as f64 / 1e3,
-        longest.1
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-waiting-for-the-card-per-frame-1",
+        {
+            "value1" => format!("{:.1}", c[C::CardUnder2 as usize]),
+            "value2" => format!("{:.1}", ms(c[C::CardUnder2Us as usize])),
+            "value3" => format!("{:.1}", c[C::Card2To8 as usize]),
+            "value4" => format!("{:.1}", ms(c[C::Card2To8Us as usize])),
+            "value5" => format!("{:.1}", c[C::Card8To32 as usize]),
+            "value6" => format!("{:.1}", ms(c[C::Card8To32Us as usize])),
+            "value7" => format!("{:.1}", c[C::CardOver32 as usize]),
+            "value8" => format!("{:.1}", ms(c[C::CardOver32Us as usize])),
+            "value9" => format!("{:.1}", c[C::NothingBack as usize]),
+            "value10" => format!("{:.1}", ms(c[C::NothingBackUs as usize])),
+            "value11" => format!("{:.1}", longest.0 as f64 / 1e3),
+            "value12" => (longest.1).to_string(),
+        },
     );
     let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
     for (what, (n, us)) in by.into_iter().take(12) {
-        tracing::info!(
-            "  the card's time by what ran: {:.1} ms a frame in {:.1} submissions a frame: {}",
-            us as f64 / 1e3 / frames,
-            n as f64 / frames,
-            what.chars().take(700).collect::<String>()
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-the-card-s-time-by-what-ran",
+            {
+                "value1" => format!("{:.1}", us as f64 / 1e3 / frames),
+                "value2" => format!("{:.1}", n as f64 / frames),
+                "value3" => (what.chars().take(700).collect::<String>()).to_string(),
+            },
         );
     }
     let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1835,20 +1841,23 @@ pub(crate) fn log(frames: f64) {
         let all: u64 = kinds.iter().map(|k| k.2).sum();
         let text: Vec<String> =
             kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
-        tracing::info!(
-            "  the card's time by command (timing run), all {} kinds together: {:.1} ms a frame; by first word: {}",
-            by.len(),
-            all as f64 / 1e3 / frames,
-            text.join(", ")
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-the-card-s-time-by-command-timing",
+            {
+                "value1" => (by.len()).to_string(),
+                "value2" => format!("{:.1}", all as f64 / 1e3 / frames),
+                "value3" => (text.join(", ")).to_string(),
+            },
         );
     }
     let mut sizes = COMMAND_SIZES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     for (i, (what, (n, us, longest))) in by.into_iter().take(40).enumerate() {
-        tracing::info!(
-            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
-            us as f64 / 1e3 / frames,
-            n as f64 / frames,
-            longest as f64 / 1e3
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-the-card-s-time-by-command-timing-2",
+            {
+                "value1" => format!("{:.2}", us as f64 / 1e3 / frames),
+                "value2" => format!("{:.1}", n as f64 / frames),
+                "value3" => format!("{:.2}", longest as f64 / 1e3),
+                "what" => (what).to_string(),
+            },
         );
         // The sizes of the ten heaviest: is one pass heavy for its size, or
         // asked for more groups than the others?
@@ -1864,55 +1873,67 @@ pub(crate) fn log(frames: f64) {
                 format!("{size}: {:.1}x {:.2} ms", *n as f64 / frames, *us as f64 / 1e3 / frames)
             })
             .collect();
-        tracing::info!("    by size, {} sizes: {}", by_size.len(), text.join(", "));
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-by-size-sizes",
+            {
+                "value1" => (by_size.len()).to_string(),
+                "value2" => (text.join(", ")).to_string(),
+            },
+        );
     }
-    tracing::info!(
-        "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
-         for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each), {:.0} batched clamps ended by a record written since the last; {:.0} of all these after nothing that writes; barrier experiment {}",
-        c[C::WaitsForGroups as usize],
-        c[C::WaitsForBuffers as usize],
-        c[C::IndirectBounded as usize],
-        c[C::BatchArgsWritten as usize],
-        c[C::WaitsQuiet as usize],
-        barrier_test()
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-waits-for-every-earlier-shader-write-per",
+        {
+            "value1" => format!("{:.0}", c[C::WaitsForGroups as usize]),
+            "value2" => format!("{:.0}", c[C::WaitsForBuffers as usize]),
+            "value3" => format!("{:.0}", c[C::IndirectBounded as usize]),
+            "value4" => format!("{:.0}", c[C::BatchArgsWritten as usize]),
+            "value5" => format!("{:.0}", c[C::WaitsQuiet as usize]),
+            "value6" => (barrier_test()).to_string(),
+        },
     );
-    tracing::info!(
-        "  the title's barrier group calls, per frame: {:.0} end an unordered access, {:.0} only begin one, \
-         {:.0} name none",
-        c[C::GroupsEndWrites as usize],
-        c[C::GroupsBeginWrites as usize],
-        c[C::GroupsOther as usize]
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-the-title-s-barrier-group-calls-per",
+        {
+            "value1" => format!("{:.0}", c[C::GroupsEndWrites as usize]),
+            "value2" => format!("{:.0}", c[C::GroupsBeginWrites as usize]),
+            "value3" => format!("{:.0}", c[C::GroupsOther as usize]),
+        },
     );
-    tracing::info!(
-        "  root views, per frame: {:.0} bound as the list bound them before, {:.0} looked up (VICTORY_ROOT_SAME)",
-        c[C::RootSameHit as usize],
-        c[C::RootSameMiss as usize]
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-root-views-per-frame-0-bound-as",
+        {
+            "value1" => format!("{:.0}", c[C::RootSameHit as usize]),
+            "value2" => format!("{:.0}", c[C::RootSameMiss as usize]),
+        },
     );
-    tracing::info!(
-        "  root SRV tables, per frame: {:.0} bytes of host copy asked, {:.0} of them left out as an earlier tail covered them (VICTORY_ROOT_TAILS)",
-        c[C::RootTailAsked as usize],
-        c[C::RootTailCovered as usize]
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-root-srv-tables-per-frame-0-bytes",
+        {
+            "value1" => format!("{:.0}", c[C::RootTailAsked as usize]),
+            "value2" => format!("{:.0}", c[C::RootTailCovered as usize]),
+        },
     );
-    tracing::info!(
-        "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (VICTORY_TABLE_SAME)",
-        c[C::TableEntries as usize],
-        c[C::TableEntriesSame as usize]
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-table-entries-not-made-afresh-per-frame",
+        {
+            "value1" => format!("{:.0}", c[C::TableEntries as usize]),
+            "value2" => format!("{:.0}", c[C::TableEntriesSame as usize]),
+        },
     );
-    tracing::info!(
-        "  tables with no room that read the same records' run of another table, per frame: {:.0}, {:.0} \
-         slots",
-        c[C::FreshSameUsed as usize],
-        c[C::FreshSameUsedSlots as usize]
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-tables-with-no-room-that-read-the",
+        {
+            "value1" => format!("{:.0}", c[C::FreshSameUsed as usize]),
+            "value2" => format!("{:.0}", c[C::FreshSameUsedSlots as usize]),
+        },
     );
     let barriers = GROUP_BARRIERS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut barriers: Vec<_> = barriers.into_iter().flatten().collect();
     barriers.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     for ((kind, [sync_before, sync_after, before, after]), n) in barriers.into_iter().take(24) {
-        tracing::info!(
-            "  barriers in groups: {:.1} a frame of kind {kind} (0 global, 1 texture, 2 buffer), sync \
-             {sync_before:#x} -> {sync_after:#x}, access {before:#x} -> {after:#x}",
-            n as f64 / frames
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-barriers-in-groups-1-a-frame-of",
+            {
+                "value1" => format!("{:.1}", n as f64 / frames),
+                "kind" => (kind).to_string(),
+                "sync_before" => format!("{:#x}", sync_before),
+                "sync_after" => format!("{:#x}", sync_after),
+                "before" => format!("{:#x}", before),
+                "after" => format!("{:#x}", after),
+            },
         );
     }
     barrier_next();
@@ -1921,31 +1942,34 @@ pub(crate) fn log(frames: f64) {
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut compared: Vec<_> = compared.into_iter().flatten().collect();
     compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
-    tracing::info!("  compared after submissions: {} ranges; the largest follow", compared.len());
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-compared-after-submissions-ranges-the-largest-follow", {"value1" => (compared.len()).to_string()});
     for ((src, len), (n, written)) in compared.into_iter().take(8) {
-        tracing::info!(
-            "  compared {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.3} MB/frame of it written back",
-            n as f64 / frames,
-            (len as u64 * n) as f64 / 1e6 / frames,
-            written as f64 / 1e6 / frames
+        victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-copystat-compared-src-x-len-x-1-x",
+            {
+                "src" => format!("{:#x}", src),
+                "len" => format!("{:#x}", len),
+                "value1" => format!("{:.1}", n as f64 / frames),
+                "value2" => format!("{:.2}", (len as u64 * n) as f64 / 1e6 / frames),
+                "value3" => format!("{:.3}", written as f64 / 1e6 / frames),
+            },
         );
     }
     let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
-        tracing::info!(
-            "  thread {id} submitted {:.1}x/frame: between its submissions {:.1} ms (running \
-             {:.1} ms user + {:.1} ms kernel; {:.1} ms in list calls), in them running {:.1} ms \
-             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock",
-            s.submissions as f64 / frames,
-            per(s.between),
-            per(s.between_user),
-            per(s.between_kernel),
-            s.between_ours as f64 / 1e6 / frames,
-            per(s.inside_user),
-            per(s.inside_kernel),
-            per(s.lock),
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-thread-id-submitted-1-x-frame-between",
+            {
+                "id" => (id).to_string(),
+                "value1" => format!("{:.1}", s.submissions as f64 / frames),
+                "value2" => format!("{:.1}", per(s.between)),
+                "value3" => format!("{:.1}", per(s.between_user)),
+                "value4" => format!("{:.1}", per(s.between_kernel)),
+                "value5" => format!("{:.1}", s.between_ours as f64 / 1e6 / frames),
+                "value6" => format!("{:.1}", per(s.inside_user)),
+                "value7" => format!("{:.1}", per(s.inside_kernel)),
+                "value8" => format!("{:.1}", per(s.lock)),
+            },
         );
     }
     let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1955,7 +1979,12 @@ pub(crate) fn log(frames: f64) {
         .take(6)
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
-    tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-list-calls-by-thread-threads",
+        {
+            "value1" => (recorders.len()).to_string(),
+            "value2" => (busiest.join(", ")).to_string(),
+        },
+    );
     if call_stats_on() {
         let mut all = std::mem::take(&mut *BY_METHOD.lock().unwrap_or_else(|e| e.into_inner()));
         all.sort_by_key(|c| std::cmp::Reverse(c.2));
@@ -1972,7 +2001,7 @@ pub(crate) fn log(frames: f64) {
                 )
             })
             .collect();
-        tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-list-calls-by-method-all-threads-victory", {"value1" => (top.join(", ")).to_string()});
     }
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1985,11 +2014,15 @@ pub(crate) fn log(frames: f64) {
         // SAFETY: a valid out pointer of the right size.
         unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
         let kind = info.Type;
-        tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
-            n as f64 / frames,
-            bytes as f64 / 1e6 / frames,
-            us as f64 / 1e3 / frames
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-copystat-copied-from-src-x-len-x-memory",
+            {
+                "src" => format!("{:#x}", src),
+                "len" => format!("{:#x}", len),
+                "kind" => format!("{:#x}", kind),
+                "value1" => format!("{:.1}", n as f64 / frames),
+                "value2" => format!("{:.2}", bytes as f64 / 1e6 / frames),
+                "value3" => format!("{:.2}", us as f64 / 1e3 / frames),
+            },
         );
     }
 }

@@ -377,12 +377,7 @@ fn card_limits() -> (u64, u64) {
         if card_all() {
             min_bytes = 0;
         }
-        tracing::info!(
-            vram_budget_mb = vram_budget.map(|b| b >> 20),
-            card_buffers_min_kb = min_bytes >> 10,
-            card_buffers_max_mb = max_bytes >> 20,
-            "card buffer limits"
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-card-buffer-limits", {}, vram_budget_mb = vram_budget.map(|b| b >> 20), card_buffers_min_kb = min_bytes >> 10, card_buffers_max_mb = max_bytes >> 20,);
         (min_bytes, max_bytes)
     })
 }
@@ -584,18 +579,18 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
         if n <= 64 || n.is_multiple_of(32) {
-            tracing::info!(
-                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
-                size >> 10,
-                used >> 20,
-                budget >> 20,
-                (budget / 100 * hundredths) >> 20,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
-                most >> 20,
-                n,
-                bytes >> 20,
-                crate::frame::current()
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-no-card-copy-for-a-title-buffer",
+                {
+                    "value1" => (size >> 10).to_string(),
+                    "value2" => (used >> 20).to_string(),
+                    "value3" => (budget >> 20).to_string(),
+                    "value4" => ((budget / 100 * hundredths) >> 20).to_string(),
+                    "value5" => (CARD_BYTES[0].load(Ordering::Relaxed) >> 20).to_string(),
+                    "value6" => (most >> 20).to_string(),
+                    "n" => (n).to_string(),
+                    "value8" => (bytes >> 20).to_string(),
+                    "value9" => (crate::frame::current()).to_string(),
+                },
             );
         }
         return None;
@@ -642,7 +637,7 @@ fn window_card_most() -> u64 {
         let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
         let mb = asked.unwrap_or_else(|| default_window_card_mb(budget()));
-        tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-card-room-for-windows", {}, window_card_mb = mb, asked = asked.is_some(),);
         mb << 20
     })
 }
@@ -2387,10 +2382,7 @@ pub(crate) fn wait_spin() -> u64 {
     *MOST.get_or_init(|| {
         let most = std::env::var("VICTORY_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(2000);
         if most > 0 {
-            tracing::info!(
-                micros = most,
-                "the thread that spreads work over helpers waits awake for the last of it (VICTORY_WAIT_SPIN)"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-the-thread-that-spreads-work-over-helpers", {}, micros = most,);
         }
         most
     })
@@ -2406,7 +2398,7 @@ fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-threads-kept-for-refreshes-on-several-threads", {}, n,);
         Some(n)
     });
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
@@ -2810,7 +2802,7 @@ pub(crate) fn wide_chunk() -> usize {
         let chunk =
             std::env::var("VICTORY_WIDE_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 256);
         if chunk > 1 {
-            tracing::info!(chunk, "refreshes of copies go to the kept threads several at a time (VICTORY_WIDE_CHUNK)");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-refreshes-of-copies-go-to-the-kept", {}, chunk,);
         }
         chunk
     })
@@ -3155,17 +3147,16 @@ pub(crate) fn back_line(frames: f64) {
         return;
     }
     let mb = |v: f64| v / (1 << 20) as f64;
-    tracing::info!(
-        "shader writes looked for on the CPU per frame: {:.1} MB compared in {:.0} ranges of windows outside buffers ({:.1} MB \
-         snapshotted), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB snapshotted), of them {:.1} MB in copies \
-         of 1 MiB or more (VICTORY_CARD_BUFFERS_MIN_MB=1 would have the card look there)",
-        mb(c[2]),
-        c[5],
-        mb(c[0]),
-        mb(c[3]),
-        c[6],
-        mb(c[1]),
-        mb(c[4]),
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-shader-writes-looked-for-on-the-cpu",
+        {
+            "value1" => format!("{:.1}", mb(c[2])),
+            "value2" => format!("{:.0}", c[5]),
+            "value3" => format!("{:.1}", mb(c[0])),
+            "value4" => format!("{:.1}", mb(c[3])),
+            "value5" => format!("{:.0}", c[6]),
+            "value6" => format!("{:.1}", mb(c[1])),
+            "value7" => format!("{:.1}", mb(c[4])),
+        },
     );
 }
 
@@ -3682,11 +3673,12 @@ pub fn title_memory_gpu_readonly(at: usize, len: usize) {
     *all = merged;
     update_gpu_ro_bounds(&all);
     drop(all);
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-gpu-read-only-title-memory-noted-victory",
+        {
+            "value1" => (u8::from(gpu_ro_skip())).to_string(),
+        },
         start = format_args!("{start:#x}"),
         len = format_args!("{len:#x}"),
-        "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP={})",
-        u8::from(gpu_ro_skip())
     );
 }
 
@@ -5109,33 +5101,31 @@ fn same_bytes() {
         reach = reach.max(end);
     }
     let mb = |v: u64| v >> 20;
-    tracing::info!(
-        "memory, the same bytes in host copies of title memory (VICTORY_DUP_CENSUS, once, {} ms): {} copies {} MB read, \
-         {mapped} windows in card memory the CPU maps not read; {alike_copies} copies the same as another whole, {} MB \
-         ({} MB windows, {} MB buffers, {} MB card copies); of 64 KiB pieces, the same as another: {} MB in windows, \
-         {} MB in buffers, {} MB in copies in the card's memory, and {} MB all zeros ({} MB windows, {} MB buffers, \
-         {} MB card copies); title memory under more than one copy: {} MB; host buffers {} MB for {} MB of title memory, \
-         of them {small} under 64 KiB {} MB for {} KB (on 4 KiB lines {} KB)",
-        started.elapsed().as_millis(),
-        copies.len(),
-        mb(b[0]),
-        mb(b[5]),
-        mb(alike_in[0]),
-        mb(alike_in[1]),
-        mb(alike_in[2]),
-        mb(b[1]),
-        mb(b[2]),
-        mb(b[3]),
-        mb(b[4]),
-        mb(zero_in[0]),
-        mb(zero_in[1]),
-        mb(zero_in[2]),
-        mb(b[0] - under),
-        mb(b[6]),
-        mb(b[0]),
-        mb(b[8]),
-        b[7] >> 10,
-        b[9] >> 10,
+    victory_i18n::log!(tracing::Level::INFO, "log-extra-gpu-shadow-memory-the-same-bytes-in-host-copies",
+        {
+            "value1" => (started.elapsed().as_millis()).to_string(),
+            "value2" => (copies.len()).to_string(),
+            "value3" => (mb(b[0])).to_string(),
+            "mapped" => (mapped).to_string(),
+            "alike_copies" => (alike_copies).to_string(),
+            "value4" => (mb(b[5])).to_string(),
+            "value5" => (mb(alike_in[0])).to_string(),
+            "value6" => (mb(alike_in[1])).to_string(),
+            "value7" => (mb(alike_in[2])).to_string(),
+            "value8" => (mb(b[1])).to_string(),
+            "value9" => (mb(b[2])).to_string(),
+            "value10" => (mb(b[3])).to_string(),
+            "value11" => (mb(b[4])).to_string(),
+            "value12" => (mb(zero_in[0])).to_string(),
+            "value13" => (mb(zero_in[1])).to_string(),
+            "value14" => (mb(zero_in[2])).to_string(),
+            "value15" => (mb(b[0] - under)).to_string(),
+            "value16" => (mb(b[6])).to_string(),
+            "small" => (small).to_string(),
+            "value18" => (mb(b[8])).to_string(),
+            "value19" => (b[7] >> 10).to_string(),
+            "value20" => (b[9] >> 10).to_string(),
+        },
     );
 }
 
@@ -5405,11 +5395,11 @@ impl Shadow {
                 let set = seen.get_or_insert_with(Default::default);
                 if set.len() < 64 && set.insert((address, len)) {
                     let kept_desc: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
-                    tracing::info!(
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-shader-uav-write-clipped-gpu-read-only",
+                        {},
                         declared = format_args!("{address:#x}..{:#x}", address + len),
                         clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
                         kept = kept_desc.join(", "),
-                        "shader UAV write clipped GPU-read-only prefix/sub-range (VICTORY_GPU_RO_SKIP=0 disables)"
                     );
                 }
             }
@@ -5440,11 +5430,7 @@ impl Shadow {
                 let wc = is_write_combined(self.start, self.len);
                 self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
                 if wc {
-                    tracing::info!(
-                        start = format_args!("{:#x}", self.start),
-                        len = format_args!("{:#x}", self.len),
-                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
-                    );
+                    victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-write-combined-title-memory-what-shaders-write", {}, start = format_args!("{:#x}", self.start), len = format_args!("{:#x}", self.len),);
                 }
                 wc
             }
@@ -5591,13 +5577,13 @@ impl Shadow {
             static WARNED: AtomicU64 = AtomicU64::new(0);
             let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
-                tracing::warn!(
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-shadow-victory-gpu-ro-check-gpu-write-merged",
+                    {},
                     hit = n,
                     path,
                     range = format_args!("{at:#x}..{:#x}", at + len),
                     shadow = format_args!("{:#x}+{:#x}", self.start, self.len),
                     card = self.card.is_some(),
-                    "VICTORY_GPU_RO_CHECK: GPU write merged into a GPU-read-only region"
                 );
             }
         }
@@ -6468,7 +6454,8 @@ fn say_not_watched(from: usize, to: usize) {
         }
         seen.push(base);
     }
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-memory-a-copy-found-not-write-watched",
+        {},
         range = format_args!("{from:#x}+{:#x}", to - from),
         allocation = format_args!("{base:#x}"),
         region = format_args!("{:#x}+{:#x}", info.BaseAddress as usize, info.RegionSize),
@@ -6476,7 +6463,6 @@ fn say_not_watched(from: usize, to: usize) {
         state = format_args!("{:#x}", info.State),
         protect = format_args!("{:#x}", info.Protect),
         allocation_protect = format_args!("{:#x}", info.AllocationProtect),
-        "memory a copy found not write-watched (copied whole at every refresh)"
     );
 }
 
@@ -6518,7 +6504,8 @@ impl Shadow {
                     if *times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
-                            tracing::warn!(
+                            victory_i18n::log!(tracing::Level::WARN, "log-gpu-shadow-a-host-copy-of-title-memory-is",
+                                {},
                                 said,
                                 copy = self.id,
                                 copy_start = format_args!("{start:#x}"),
@@ -6527,7 +6514,6 @@ impl Shadow {
                                 refreshed = format_args!("{from:#x}..{to:#x}"),
                                 on_the_card = self.card.is_some(),
                                 window = self.window,
-                                "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
                             );
                         }
                     }
@@ -7076,11 +7062,11 @@ impl Shadow {
                 .take(32)
                 .collect();
             if !buffers.is_empty() {
-                tracing::info!(
+                victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-walls-trace-shader-written-card-buffers-merged",
+                    {},
                     frame = seen.0,
                     count = seen.1.len(),
                     buffers = ?buffers,
-                    "walls trace: shader-written card buffers merged into title memory in this frame"
                 );
             }
             seen.1.clear();
@@ -7906,11 +7892,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
             });
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a write-combined buffer's host copy is in card memory the CPU maps"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-a-write-combined-buffer-s-host-copy", {}, start = format_args!("{:#x}", key.0), len,);
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
@@ -7925,7 +7907,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             if let Some(cpu) = staging.shared() {
                 crate::host::name(cpu, || format!("title buffer {:#x}+{len:#x}", key.0));
             }
-            tracing::info!(start = format_args!("{:#x}", key.0), len, "a buffer's host copy is in the card's memory");
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-a-buffer-s-host-copy-is-in", {}, start = format_args!("{:#x}", key.0), len,);
             Card {
                 staging,
                 before: std::sync::OnceLock::new(),
@@ -7942,17 +7924,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-large-buffer-copied-to-the-host", {}, start = format_args!("{:#x}", key.0), len,);
         } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+            victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-shadow-buffer-copied-to-the-host", {}, start = format_args!("{:#x}", key.0), len,);
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
@@ -8463,11 +8437,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if card.is_none() { crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}")); }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        "loose memory copied to the host"
-    );
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-shadow-loose-memory-copied-to-the-host", {}, start = format_args!("{start:#x}"), len,);
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
@@ -9052,13 +9022,15 @@ pub(crate) fn exact_line(frames: f64) {
         return;
     }
     let (kept, quarantined, pooled_bytes) = EXACT.snapshot();
-    tracing::info!(
-        "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} new + {:.1} recycled copies per frame, {kept} kept ({quarantined} quarantined, {} MiB pooled)",
-        asked as f64 / frames,
-        made as f64 / frames,
-        reused as f64 / frames,
-        pooled_bytes >> 20,
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-shadow-buffer-views-off-their-copy-s-elements",
+        {
+            "value1" => format!("{:.1}", asked as f64 / frames),
+            "value2" => format!("{:.1}", made as f64 / frames),
+            "value3" => format!("{:.1}", reused as f64 / frames),
+            "kept" => (kept).to_string(),
+            "quarantined" => (quarantined).to_string(),
+            "value4" => (pooled_bytes >> 20).to_string(),
+        },
     );
 }
 

@@ -64,7 +64,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::debug!(initial, flags, "fence");
+    victory_i18n::log!(tracing::Level::DEBUG, "log-gpu-fence-fence", {}, initial, flags,);
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
@@ -219,23 +219,19 @@ fn block_until(this: This, value: u64) -> HRESULT {
         if let Some(limit) = limit
             && waited >= limit
         {
-            tracing::warn!(value, current, ?waited, "blocking fence wait gave up (VICTORY_FENCE_WAIT_MS)");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fence-blocking-fence-wait-gave-up-victory-fence", {}, value, current, ?waited,);
             return WAIT_FAILED;
         }
         if !forced && waited >= FORCE_AFTER {
             forced = true;
-            tracing::warn!(
-                value,
-                current,
-                "blocking fence wait not met: what queues hold runs now, as at a present"
-            );
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fence-blocking-fence-wait-not-met-what-queues", {}, value, current,);
             crate::queue::force_held();
             settle();
             continue;
         }
         if waited >= told + Duration::from_secs(5) {
             told = waited;
-            tracing::warn!(value, current, ?waited, "a blocking fence wait is still waiting");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-fence-a-blocking-fence-wait-is-still-waiting", {}, value, current, ?waited,);
         }
         // SAFETY: waits on the fence's value until a signal wakes it
         // (`WakeByAddressAll` in `set`) or 10 ms pass.
@@ -258,7 +254,7 @@ fn block_until(this: This, value: u64) -> HRESULT {
 /// wait is refused rather than blocking for good.
 #[cfg(not(windows))]
 fn block_until(_: This, value: u64) -> HRESULT {
-    tracing::warn!(value, "blocking fence wait without a host");
+    victory_i18n::log!(tracing::Level::WARN, "log-gpu-fence-blocking-fence-wait-without-a-host", {}, value,);
     WAIT_FAILED
 }
 /// Moves the fence to `value` and sets the events that waited for it.

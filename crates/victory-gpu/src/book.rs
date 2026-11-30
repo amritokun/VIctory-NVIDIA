@@ -562,11 +562,16 @@ fn walk() {
                     continue;
                 }
                 *quota += 1;
-                tracing::warn!(
-                    "slot check: view slot {slot} names {part} {base:#x} ({:?}), {text}; seen since {:.1} s; {}",
-                    decode(&was),
-                    since as f64 / 1e3,
-                    crate::descriptor::host::slot_story(slot)
+                victory_i18n::log!(tracing::Level::WARN, "log-gpu-book-slot-check-view-slot-slot-names-part",
+                    {
+                        "slot" => (slot).to_string(),
+                        "part" => (part).to_string(),
+                        "base" => format!("{:#x}", base),
+                        "value1" => format!("{:?}", decode(&was)),
+                        "text" => (text).to_string(),
+                        "value2" => format!("{:.1}", since as f64 / 1e3),
+                        "value3" => (crate::descriptor::host::slot_story(slot)).to_string(),
+                    },
                 );
             }
         }
@@ -575,10 +580,19 @@ fn walk() {
             at = 0;
             let f = [0, 1, 2, 3, 4, 5].map(|i| FOUND[i].swap(0, Relaxed));
             let (live, gone, unknown) = with(|b| (b.live.len(), b.gone.len(), b.unknown.clone()));
-            tracing::info!(
-                "slot check: a round of the view heap in {:.1} s: {} slots, {} null, {} textures, {} buffers; {} name what is gone, {} what the book never had; the book has {live} things alive and {gone} gone; textures without an address {unknown:?}",
-                round.elapsed().as_secs_f64(),
-                f[0], f[1], f[2], f[3], f[4], f[5]
+            victory_i18n::log!(tracing::Level::INFO, "log-gpu-book-slot-check-a-round-of-the-view",
+                {
+                    "value1" => format!("{:.1}", round.elapsed().as_secs_f64()),
+                    "value2" => (f[0]).to_string(),
+                    "value3" => (f[1]).to_string(),
+                    "value4" => (f[2]).to_string(),
+                    "value5" => (f[3]).to_string(),
+                    "value6" => (f[4]).to_string(),
+                    "value7" => (f[5]).to_string(),
+                    "live" => (live).to_string(),
+                    "gone" => (gone).to_string(),
+                    "unknown" => format!("{:?}", unknown),
+                },
             );
             round = std::time::Instant::now();
             std::thread::sleep(std::time::Duration::from_millis(50));

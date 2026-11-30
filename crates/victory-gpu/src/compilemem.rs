@@ -67,11 +67,7 @@ fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_COMPILE_MEMORY").is_none_or(|v| v != "0");
-        tracing::info!(
-            on,
-            "compile memory: a driver compile starts only while the PC's commit, less what the compiles running are expected to take (first guess {} MB each, then learned), stays over the commit floor; under the soft floor of free memory they go one at a time (VICTORY_COMPILE_MEMORY=0 turns it off)",
-            FIRST_GUESS >> 20
-        );
+        victory_i18n::log!(tracing::Level::INFO, "log-gpu-compilemem-compile-memory-a-driver-compile-starts-only", {"value1" => (FIRST_GUESS >> 20).to_string()}, on,);
         on
     })
 }
@@ -212,7 +208,7 @@ fn gate() -> &'static Gate {
     let g = GATE.get_or_init(|| Gate { state: Mutex::new(State::default()), changed: Condvar::new() });
     SAMPLER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-compile-memory".into()).spawn(sampler) {
-            tracing::warn!(error = %e, "no compile memory sampler");
+            victory_i18n::log!(tracing::Level::WARN, "log-gpu-compilemem-no-compile-memory-sampler", {}, error = %e,);
         }
     });
     g
@@ -323,19 +319,16 @@ static LINES: AtomicU64 = AtomicU64::new(0);
 fn line(g: &Gate) {
     let p = process_memory();
     let sys = crate::memguard::figures_now();
-    let text = {
+    let (compiles, biggest) = {
         let mut s = g.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.running.is_empty() && s.started_since_line == 0 {
             return;
         }
         s.started_since_line = 0;
         let biggest: Vec<String> = s.biggest.iter().map(|(b, n)| format!("{n} {} MB", b >> 20)).collect();
-        format!(
-            "{} running (most at once {}), {} started, {} finished, {} waited to start ({} ms in all), {} put off after waiting; \
-             one is expected to take {} MB (first guess {} MB; learned from {}: the mean {} MB, the biggest lately {} MB); \
-             biggest measured: {}",
-            s.running.len(),
-            s.most_at_once,
+        ([
+            s.running.len() as u64,
+            s.most_at_once as u64,
             s.started,
             s.finished,
             s.waited,
@@ -346,21 +339,25 @@ fn line(g: &Gate) {
             s.estimator.samples,
             (s.estimator.mean as u64) >> 20,
             (s.estimator.peak as u64) >> 20,
-            if biggest.is_empty() { "none yet".to_owned() } else { biggest.join(", ") },
-        )
+        ], biggest.join(", "))
     };
     let mb = |b: u64| b >> 20;
     let n = LINES.fetch_add(1, Ordering::Relaxed) + 1;
-    tracing::info!(
+    victory_i18n::log!(tracing::Level::INFO, "log-gpu-compilemem-compile-memory-process-mb-private-mb-in",
+        {
+            "value1" => (mb(p.private)).to_string(),
+            "value2" => (mb(p.working)).to_string(),
+            "value3" => (sys.map_or(0, |f| mb(f.free_physical))).to_string(),
+            "value4" => (sys.map_or(0, |f| mb(f.free_commit))).to_string(),
+            "value5" => (mb(crate::shadow::live_span_bytes())).to_string(),
+            "value6" => (mb(crate::texture::live_staging_bytes())).to_string(),
+            "running" => compiles[0], "concurrent" => compiles[1], "started" => compiles[2], "finished" => compiles[3],
+            "waiting" => compiles[4], "waitMs" => compiles[5], "deferred" => compiles[6], "estimate" => compiles[7],
+            "initial" => compiles[8], "samples" => compiles[9], "average" => compiles[10], "peak" => compiles[11],
+            "measured" => if biggest.is_empty() { "none" } else { "present" }, "largest" => biggest,
+        },
         n,
         pressured = crate::residency::pressured(),
-        "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
-        mb(p.private),
-        mb(p.working),
-        sys.map_or(0, |f| mb(f.free_physical)),
-        sys.map_or(0, |f| mb(f.free_commit)),
-        mb(crate::shadow::live_span_bytes()),
-        mb(crate::texture::live_staging_bytes()),
     );
 }
 

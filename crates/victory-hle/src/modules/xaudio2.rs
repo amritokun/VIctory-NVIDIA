@@ -188,7 +188,7 @@ extern "system" fn create_source_voice(
     let xma2 = unsafe { format.cast::<Xma2Format>().read_unaligned() };
     let Some(streams) = streams(xma2.wfx.channels, xma2.streams) else {
         let (channels, streams) = (xma2.wfx.channels, xma2.streams);
-        tracing::warn!(channels, streams, "XAudio2: an XMA2 format with channels and streams that do not fit");
+        victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xaudio2-xaudio2-an-xma2-format-with-channels-and", {}, channels, streams,);
         return E_INVALIDARG;
     };
     let (channels, rate) = (xma2.wfx.channels, xma2.wfx.rate);
@@ -459,7 +459,7 @@ fn keep_com() {
             keep(&mut 0)
         });
         if hr < 0 {
-            tracing::warn!(hr = format_args!("{hr:#x}"), "XAudio2: the multithreaded apartment was not kept; a mastering voice may fail");
+            victory_core::i18n::log!(tracing::Level::WARN, "log-hle-xaudio2-xaudio2-the-multithreaded-apartment-was-not-kept", {}, hr = format_args!("{hr:#x}"),);
         }
     });
 }

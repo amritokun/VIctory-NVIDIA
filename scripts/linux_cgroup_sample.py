@@ -8,8 +8,11 @@ import csv
 import datetime as dt
 import os
 from pathlib import Path
+from runpy import run_path
 import sys
 import time
+
+message = run_path(str(Path(__file__).with_name("victory_i18n.py")))["message"]
 
 
 CGROUP_FILES = {
@@ -63,12 +66,12 @@ class HostRecorder:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=message("python-cgroup-help"))
     parser.add_argument("cgroup", type=Path)
     parser.add_argument("--seconds", type=int, default=90)
     args = parser.parse_args()
     if args.seconds < 1:
-        parser.error("--seconds must be positive")
+        parser.error(message("python-cgroup-seconds"))
     fd = os.open(args.cgroup, os.O_RDONLY | os.O_DIRECTORY)
     try:
         recorder = HostRecorder(sys.stdout)
