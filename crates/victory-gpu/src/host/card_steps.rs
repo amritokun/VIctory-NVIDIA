@@ -1247,6 +1247,17 @@ mod late {
         }
     }
 
+    /// Forgets what was learned of `[from, to)`: a test's memory may lie where another
+    /// test's, freed since, was learned (the pages stay learned for the process).
+    #[cfg(test)]
+    pub(super) fn forget(from: usize, to: usize) {
+        if let Some(pages) = PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                pages.remove(&page);
+            }
+        }
+    }
+
     fn learn(from: usize, to: usize, by: &str) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
@@ -2109,6 +2120,9 @@ mod tests {
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page, page + 4096 + 64);
+        // (`fills_done_on_the_cpu_are_learned_too` learns the second page of its memory, and
+        // the allocator may give that block out again here: with `--test-threads=1` it did.)
+        late::forget(page, page + 2 * 4096);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
         let sent = [(kept, 32, 0), (changed, 240, 256)];
@@ -2131,6 +2145,8 @@ mod tests {
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
+        // (As in `places_written_after_sending_are_learned`: the block may have been learned.)
+        late::forget(page, page + 2 * 4096);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
         let up = upload.as_ptr() as usize;
@@ -2437,6 +2453,7 @@ mod tests {
             order: Vec::new(),
             card: None,
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
+            dirty: None,
             own: None,
             texture_back_ranges: vec![(start + 256, start + 512)],
         })];

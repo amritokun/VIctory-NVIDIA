@@ -42,6 +42,11 @@ pub struct Regs {
 
 /// Called before the hooked code, with the saved registers.
 pub type Before = unsafe extern "C" fn(*mut Regs);
+/// xmm0 to xmm5 as the thunk saved them (and restores them from), low lane first.
+pub type Xmm = [[f32; 4]; 6];
+/// [`Before`] that also sees, and may change, xmm0-5 ([`hook_entry_xmm`]): the function's
+/// floating-point arguments, which it then reads as the routine left them.
+pub type BeforeXmm = unsafe extern "C" fn(*mut Regs, *mut Xmm);
 /// Called when a function whose return an [`after_stub`] took returns:
 /// its `rax`, and the slot to write the real return address into.
 pub type After = unsafe extern "C" fn(u64, *mut u64);
@@ -56,12 +61,21 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    thunk(before, replaced, resume, false)
+}
+
+/// [`before_thunk`]; `xmm`: the routine's second argument (rdx) is the saved
+/// xmm0-5, which are restored from there ([`BeforeXmm`]).
+fn thunk(before: usize, replaced: &[u8], resume: usize, xmm: bool) -> Vec<u8> {
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
     c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
     }
     c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
+    if xmm {
+        c.extend([0x48, 0x8D, 0x54, 0x24, 0x20]); // lea rdx, [rsp+0x20]: the saved xmm0-5
+    }
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
@@ -171,6 +185,28 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
     let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
+/// [`hook_entry`] with a routine that also sees and may change xmm0-5
+/// ([`BeforeXmm`]): what it leaves there is what the function reads.
+///
+/// # Safety
+/// As [`hook_entry`].
+pub unsafe fn hook_entry_xmm(entry: usize, prologue: &[u8], before: BeforeXmm) -> Result<()> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let thunk = place(entry, &thunk(before as usize, prologue, entry + prologue.len(), true))?;
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
@@ -330,5 +366,36 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    /// Doubles the second floating-point argument (xmm1), and notes the first integer one.
+    unsafe extern "C" fn double_second(regs: *mut Regs, xmm: *mut Xmm) {
+        // SAFETY: the thunk's saved registers.
+        let (r, x) = unsafe { (&*regs, &mut *xmm) };
+        XMM_SEEN.lock().unwrap().push((r.rcx, x[0][0], x[1][0]));
+        x[1][0] *= 2.0;
+    }
+
+    static XMM_SEEN: Mutex<Vec<(u64, f32, f32)>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn an_xmm_entry_hook_changes_a_float_argument_and_keeps_the_rest() {
+        // push rsi; sub rsp,0x20 | addss xmm0,xmm1 | add rsp,0x20; pop rsi; ret
+        let prologue = [0x56, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0xF3, 0x0F, 0x58, 0xC1, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3]);
+        let entry = code_page(double_second as *const () as usize, &code);
+        // SAFETY: our page, not running; the wrong prologue is refused and changes nothing.
+        assert!(unsafe { hook_entry_xmm(entry, &[0x57, 0x48, 0x83, 0xEC, 0x20], double_second) }.is_err());
+        // SAFETY: our page, not running.
+        unsafe { hook_entry_xmm(entry, &prologue, double_second) }.unwrap();
+        // SAFETY: our committed executable page, whose code keeps the C convention
+        // (xmm0 + xmm1 in xmm0).
+        let f: extern "C" fn(f32, f32) -> f32 = unsafe { std::mem::transmute(entry) };
+        XMM_SEEN.lock().unwrap().clear();
+        assert_eq!(f(1.0, 2.0), 5.0);
+        assert_eq!(f(0.5, -1.0), -1.5);
+        let seen = XMM_SEEN.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(), [(1.0, 2.0), (0.5, -1.0)]);
     }
 }

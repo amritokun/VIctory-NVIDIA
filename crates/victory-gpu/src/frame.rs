@@ -238,6 +238,10 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        // NVIDIA Reflex: the frame's sleep and its simulation start, after our clock and
+        // before the title has the token (the frame it simulates next; `streamline::reflex`).
+        #[cfg(windows)]
+        crate::streamline::reflex::frame_begins(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

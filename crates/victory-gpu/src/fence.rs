@@ -266,8 +266,21 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let diag = crate::timeline::fence_diagnostic_enabled();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let lock_start = if diag { crate::timeline::ticks() } else { 0 };
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let lock_end = if diag { crate::timeline::ticks() } else { 0 };
+    // A diagnostic observation only; the release store and its ordering stay unchanged.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let old = if diag { fence.value.load(Ordering::Relaxed) } else { 0 };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let store_start = if diag { crate::timeline::ticks() } else { 0 };
     fence.value.store(value, Ordering::Release);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let store_end = if diag { crate::timeline::ticks() } else { 0 };
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -276,10 +289,25 @@ pub(crate) fn set(this: This, value: u64) {
         !reached
     });
     drop(waiters);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let wake_start = if diag { crate::timeline::ticks() } else { 0 };
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if diag {
+        let wake_end = crate::timeline::ticks();
+        crate::timeline::fence_observation(crate::timeline::FenceObservation {
+            object: this as u64,
+            value_address: (&raw const fence.value) as u64,
+            old,
+            new: value,
+            lock: (lock_start, lock_end),
+            store: (store_start, store_end),
+            wake: (wake_start, wake_end),
+        });
     }
 }
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed

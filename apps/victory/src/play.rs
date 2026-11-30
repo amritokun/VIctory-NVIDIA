@@ -132,6 +132,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Render targets of the title not aliased onto shared card pages: with them aliased, DLSS
+    // frame generation showed flicker and block artefacts (upstream #1917, #2247; gone with 0 in
+    // a 4X game test, 2026-11-29). F1 ALIASED RENDER TARGETS, ON, turns it on again.
+    ("VICTORY_ALIAS_TARGETS", "0"),
+    // NVIDIA Reflex on (low latency, also without frame generation; victory-gpu
+    // streamline/reflex.rs). F1 NVIDIA REFLEX picks on + boost or off.
+    ("VICTORY_REFLEX", "on"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -394,6 +401,48 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
 }
 
+/// The F1 menu's lines that only the menu reads (its language, HELP, LOGGING, the feeder's ReShade
+/// log): put back as saved, for the menu to show (`settings`).
+const MENU_SHOWN: [&str; 4] = ["VICTORY_MENU_LANG", "VICTORY_MENU_HELP", "VICTORY_MENU_LOGGING", "VICTORY_MENU_RESHADE_LOG"];
+
+/// Whether a start's settings have F1's LOGGING OFF (`VICTORY_MENU_LOGGING=0`).
+pub(crate) fn logging_off(s: &BTreeMap<String, String>) -> bool {
+    s.get("VICTORY_MENU_LOGGING").is_some_and(|v| v == "0")
+}
+
+/// The standard output and error this process had before [`hush`].
+static HUSHED: std::sync::Mutex<Option<[isize; 2]>> = std::sync::Mutex::new(None);
+
+/// With logging off, this process's console is given nothing more: its standard output and error
+/// go to `NUL` (the game's own lines and ours, printed after `prepare`; Rust's `print!` asks
+/// Windows for the handle at each write). The handles they had are kept for [`speak`].
+pub(crate) fn hush() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    let Ok(nul) = std::fs::OpenOptions::new().write(true).open("NUL") else { return };
+    // SAFETY: plain queries and settings of this process's standard handles; the NUL handle is
+    // kept open for the rest of the run (leaked on purpose), as a standard handle must be.
+    unsafe {
+        let was = [GetStdHandle(STD_OUTPUT_HANDLE) as isize, GetStdHandle(STD_ERROR_HANDLE) as isize];
+        let handle = nul.as_raw_handle();
+        std::mem::forget(nul);
+        SetStdHandle(STD_OUTPUT_HANDLE, handle as _);
+        SetStdHandle(STD_ERROR_HANDLE, handle as _);
+        *HUSHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(was);
+    }
+}
+
+/// Puts back what [`hush`] took, for an error that must still be read.
+pub(crate) fn speak() {
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    let Some(was) = HUSHED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    // SAFETY: the handles this process had, never closed.
+    unsafe {
+        SetStdHandle(STD_OUTPUT_HANDLE, was[0] as _);
+        SetStdHandle(STD_ERROR_HANDLE, was[1] as _);
+    }
+}
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -478,6 +527,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
         }
     }
+    // NVIDIA Reflex loads Streamline also with DLSS off: its folder, where there is one (without
+    // it the layer says so and runs without Reflex).
+    if !dlss_on
+        && saved("VICTORY_REFLEX").unwrap_or("on") != "off"
+        && let Some(dir) = streamline
+    {
+        set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
+    }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
     // The layer checks the files and the card and says at the start what runs and why not.
@@ -528,6 +585,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
+    // The menu's own lines, which no switch of the layer stands for: shown as saved (the loop
+    // above leaves every `VICTORY_MENU_` name out, so a saved language or HELP came back unset).
+    for k in MENU_SHOWN {
+        if let Some(v) = saved(k).filter(|v| !v.is_empty()) {
+            set(k, v);
+        }
+    }
+    // F1's LOGGING OFF: nothing logged (`victory_core::logging::off`), and `prepare` names no
+    // log file.
+    if logging_off(&s) {
+        s.insert("VICTORY_LOG".to_owned(), "off".to_owned());
+    }
+    let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !dlss_on {
         let mut off = Vec::new();
         if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
@@ -1298,6 +1368,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     set_restart(&mut s, &program, &exe, o);
+    // F1's LOGGING OFF: no log file, no line for it; the layer logs nothing (`VICTORY_LOG=off`).
+    if logging_off(&s) {
+        for l in no_dlss_note.lines() {
+            println!("{l}");
+        }
+        s.remove("VICTORY_LOG_FILE");
+        return finish(s, exe, series_s, preload);
+    }
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -1315,7 +1393,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
+    finish(s, exe, series_s, preload)
+}
 
+/// The end of [`prepare`]: this start's settings, and only them, in the environment.
+fn finish(s: BTreeMap<String, String>, exe: PathBuf, series_s: bool, preload: bool) -> Result<Ready> {
     let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
@@ -1569,6 +1651,24 @@ mod tests {
         assert!(stale_switch("VICTORY_LOG_FILE"));
     }
 
+    /// F1's LOGGING OFF (`VICTORY_MENU_LOGGING=0`) reaches the layer as `VICTORY_LOG=off`; on (or
+    /// unset) it leaves the log as it was. The menu's own lines come back as saved, for it to show.
+    #[test]
+    fn logging_off_and_the_menus_own_lines_are_read_from_the_saved_file() {
+        let menu = parse_menu("VICTORY_MENU_LOGGING=0\r\nVICTORY_MENU_LANG=de\r\nVICTORY_MENU_HELP=1\r\nVICTORY_MENU_RESHADE_LOG=0\r\n");
+        let (s, _) = settings(&options(), &menu, None);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert!(logging_off(&s));
+        assert_eq!(get("VICTORY_LOG"), Some("off"));
+        assert_eq!((get("VICTORY_MENU_LANG"), get("VICTORY_MENU_HELP")), (Some("de"), Some("1")));
+        assert_eq!((get("VICTORY_MENU_LOGGING"), get("VICTORY_MENU_RESHADE_LOG")), (Some("0"), Some("0")));
+        for on in ["", "VICTORY_MENU_LOGGING=\r\n", "VICTORY_MENU_LOGGING=1\r\n"] {
+            let (s, _) = settings(&options(), &parse_menu(on), None);
+            assert!(!logging_off(&s) && !s.contains_key("VICTORY_LOG"), "{on}");
+            assert!(!s.contains_key("VICTORY_MENU_LANG"), "{on}");
+        }
+    }
+
     #[test]
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
@@ -1655,6 +1755,35 @@ mod tests {
         // DLSS off chosen, at the game's own 720: only frame generation is lost
         let said = note(&o, "VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))).unwrap();
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
+    }
+
+    #[test]
+    fn aliased_render_targets_are_off_unless_the_menu_turns_them_on() {
+        let get = |s: &BTreeMap<String, String>| s.get("VICTORY_ALIAS_TARGETS").cloned();
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(get(&s).as_deref(), Some("0"));
+        // F1's ON saves an empty value: unset, the layer's own default (on).
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_ALIAS_TARGETS=\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s), None);
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_ALIAS_TARGETS=0\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn nvidia_reflex_starts_on_and_the_menu_picks_boost_or_off() {
+        let get = |s: &BTreeMap<String, String>| s.get("VICTORY_REFLEX").cloned();
+        let (s, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(get(&s).as_deref(), Some("on"));
+        for value in ["boost", "off", "on"] {
+            let (s, _) = settings(&options(), &parse_menu(&format!("VICTORY_REFLEX={value}\r\n")), Some(Path::new("x")));
+            assert_eq!(get(&s).as_deref(), Some(value));
+        }
+        // DLSS off: Reflex still finds NVIDIA's folder, unless it is off too.
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=off\r\n"), Some(Path::new("x")));
+        assert_eq!(s.get("VICTORY_STREAMLINE_DIR").map(String::as_str), Some("x"));
+        assert!(!s.contains_key("VICTORY_DLSS"));
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_REFLEX=off\r\n"), Some(Path::new("x")));
+        assert!(!s.contains_key("VICTORY_STREAMLINE_DIR"));
     }
 
     #[test]

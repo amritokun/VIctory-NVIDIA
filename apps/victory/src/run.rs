@@ -612,6 +612,13 @@ pub fn run(
     {
         println!("saves          {line}");
     }
+    // F1's GAME SETTINGS with PERSISTENT on: the kept values written into the game's own
+    // settings file, after the import above (which can replace `storage`), before the title reads it.
+    if let Some(data) = storage.parent()
+        && let Some(line) = victory_hle::game_settings::start(data)
+    {
+        println!("game settings  {line}");
+    }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
@@ -771,11 +778,35 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The handlers stay in every run: the same vectored handler does the Zen 2-only instructions'
+    // work on other CPUs (`victory_loader::crash`). Only the crash log is left out with F1's
+    // LOGGING OFF (`VICTORY_LOG=off`): a crash is then printed to a console nobody reads, and its
+    // cause is not on record.
     victory_loader::report_crashes();
-    victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    if !victory_core::logging::off() {
+        victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    }
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    // The view settings of GAME SETTINGS (FOV, lens flares, vignette live from the menu; the depth
+    // of field at the start). The factor widens the perspectives of the output's shape:
+    // `native_1440p`'s size when that is on (21:9 and the like follow the monitor), else the
+    // title's own 16:9 (Series X 4K, Series S).
+    let output_aspect = if native_1440p { native_1440p::width() as f32 / native_1440p::height() as f32 } else { 16.0 / 9.0 };
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::viewhook::install(image.base(), image.info().size_of_image as usize, output_aspect) };
+    // GAME SETTINGS' UNLOCK HIDDEN SETTINGS: the game's own first-person rows its console build
+    // hides, found now and shown when asked (also later, from the menu).
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::hiddenrows::install(image.base(), image.info().size_of_image as usize) };
+    // GAME SETTINGS' WEATHER FIX: the weather's season follows the story (after VI-Patch's PS5
+    // "Weather fix"); the hook is put in now and does nothing while the switch is off.
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::weatherfix::install(image.base(), image.info().size_of_image as usize) };
+    // GAME SETTINGS' MANUAL WEATHER: the game's weather natives, done through that hook.
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::weatherpick::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

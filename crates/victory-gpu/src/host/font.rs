@@ -61,8 +61,34 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
         b',' => [0, 0, 0, 0, 0b01100, 0b00100, 0b01000],
         b'!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
         b'?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+        // The help notes (menu.rs).
+        b'\'' => [0b00100, 0b00100, 0b01000, 0, 0, 0, 0],
+        b';' => [0, 0b01100, 0b01100, 0, 0b01100, 0b00100, 0b01000],
+        // The GAME SETTINGS sliders (menu.rs).
+        b'[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        b']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        // The German help (menu.rs), at their Latin-1 codes: the dots take the top row, the
+        // letter the six under it, as `A`, `O` and `U` are drawn a row shorter.
+        0xC4 => [0b01010, 0, 0b01110, 0b10001, 0b11111, 0b10001, 0b10001],
+        0xD6 => [0b01010, 0, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110],
+        0xDC => [0b01010, 0, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        0xDF => [0b01100, 0b10010, 0b10010, 0b10110, 0b10001, 0b10001, 0b10110],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
+
+/// The picture of a character of a menu line: as [`glyph`] draws its upper case. The font has
+/// capitals only, so `a` is drawn as `A` and `ä` as `Ä`; `ß` has its own, as German capitals
+/// keep it. Anything else is the box of a missing letter.
+pub(super) const fn letter(c: char) -> [u8; 7] {
+    match c {
+        'Ä' | 'ä' => glyph(0xC4),
+        'Ö' | 'ö' => glyph(0xD6),
+        'Ü' | 'ü' => glyph(0xDC),
+        'ß' | 'ẞ' => glyph(0xDF),
+        c if c.is_ascii() => glyph((c as u8).to_ascii_uppercase()),
+        _ => glyph(b'#'),
     }
 }
 

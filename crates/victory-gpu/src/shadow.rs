@@ -3055,6 +3055,55 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
     find_pieces(scans)
 }
 
+/// [`find_all`], comparing only the 64 KiB pieces `keep` (the copy's
+/// number, the piece's 64 KiB block of title memory) says may differ: the
+/// others are left out as found the same (`crate::host::gpu_dirty`, whose
+/// compare on the card said so). Every piece kept is compared byte by byte
+/// with the snapshot as [`find_all`] compares it, so what is found is what
+/// [`find_all`] finds there. Also the bytes the ranges hold and the bytes
+/// compared.
+pub(crate) fn find_where(work: &[(Arc<Shadow>, usize, usize)], keep: &dyn Fn(u64, usize) -> bool) -> (Vec<Vec<(usize, usize)>>, [u64; 2]) {
+    let mut scans = Vec::new();
+    // Which work item each scan is of.
+    let mut of = Vec::new();
+    let (mut all, mut compared) = (0u64, 0u64);
+    for (i, (shadow, address, end)) in work.iter().enumerate() {
+        let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+        all += to.saturating_sub(from) as u64;
+        // The snapshot's memory stays until the range is done with
+        // (`copy_back_done`), which comes after this.
+        let Some(before) = shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.as_ptr() as usize) else {
+            continue;
+        };
+        let start = shadow.start as usize;
+        let mut run: Option<usize> = None;
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            if keep(shadow.id, (start + at) / PIECE) {
+                run.get_or_insert(at);
+            } else if let Some(a) = run.take() {
+                scans.push((shadow.data as usize, before, start, a, at));
+                of.push(i);
+                compared += (at - a) as u64;
+            }
+            at += n;
+        }
+        if let Some(a) = run {
+            scans.push((shadow.data as usize, before, start, a, to));
+            of.push(i);
+            compared += (to - a) as u64;
+        }
+    }
+    let mut out = vec![Vec::new(); work.len()];
+    // The scans of an item are in its order, and `find_pieces` gives each
+    // scan's pieces in order.
+    for (i, found) in of.into_iter().zip(find_pieces(scans)) {
+        out[i].extend(found);
+    }
+    (out, [all, compared])
+}
+
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
 /// are, the title address the copy starts at, offsets from and to): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
@@ -3167,6 +3216,47 @@ pub(crate) fn back_line(frames: f64) {
         mb(c[1]),
         mb(c[4]),
     );
+}
+
+#[cfg(test)]
+mod find_where_tests {
+    use super::{PIECE, Shadow, find_all, find_where};
+
+    /// Kept pieces are compared as `find_all` compares them, and only those:
+    /// with all kept it finds what `find_all` finds; with some left out their
+    /// changes are not reported; with none kept nothing is read.
+    #[test]
+    fn find_where_finds_what_find_all_finds_in_the_pieces_it_keeps() {
+        // A copy that starts 0x1230 into a 64 KiB block of title memory
+        // (title memory itself is never read here).
+        let start = 0x4000_0000usize + 0x1230;
+        let len = 5 * PIECE;
+        let data: &'static mut [u8] = Box::leak(vec![0u8; len].into_boxed_slice());
+        let shadow = Shadow::unbacked(start as u64, data.as_mut_ptr(), len as u64, false);
+        *shadow.before.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![0u8; len]);
+        // Offsets in the copy of title blocks 1 and 3 of the copy.
+        let block = |k: usize| (start / PIECE + k) * PIECE - start;
+        data[block(1) + 9] = 1;
+        data[block(3) + 70] = 2;
+        let work = vec![(shadow.clone(), start + 16, start + len - 16)];
+        let all = find_all(&work);
+        assert_eq!(all[0], vec![(block(1), PIECE), (block(3), PIECE)]);
+        let (kept, [bytes, compared]) = find_where(&work, &|_, _| true);
+        assert_eq!(kept, all);
+        assert_eq!((bytes, compared), ((len - 32) as u64, (len - 32) as u64));
+        // Only block 3 (and the last, partly in the range) kept.
+        let three = start / PIECE + 3;
+        let last = (start + len - 17) / PIECE;
+        let id = shadow.id();
+        let (some, [_, compared]) = find_where(&work, &|copy, b| copy == id && (b == three || b == last));
+        assert_eq!(some[0], vec![(block(3), PIECE)]);
+        let tail = (start + len - 16) - (last * PIECE);
+        assert_eq!(compared, (PIECE + tail) as u64);
+        // Another copy's number: nothing kept, nothing compared.
+        let (none, [_, compared]) = find_where(&work, &|copy, _| copy != id);
+        assert!(none[0].is_empty());
+        assert_eq!(compared, 0);
+    }
 }
 
 #[cfg(test)]
@@ -4486,6 +4576,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        crate::host::gpu_dirty::forget(self.id);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5188,6 +5279,12 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether the copy holds a snapshot of the ranges its shaders may write
+    /// (`Shadow::writing`).
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.before.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -5341,6 +5438,9 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+    /// (`VICTORY_GPU_DIRTY=1`, `crate::host::gpu_dirty`: the card finds the
+    /// pieces that changed and the CPU compares only those; the snapshot
+    /// stays, as the merge's reference.)
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
@@ -5857,6 +5957,8 @@ impl Shadow {
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
             give_back(bytes);
+            // The next snapshot is of the copy as it is: nothing is owed.
+            crate::host::gpu_dirty::forget(self.id);
         }
     }
 

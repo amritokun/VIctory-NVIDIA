@@ -311,6 +311,243 @@ on, so the launch options are the script's own.
   the title beside it. Its switches are the built-in launcher's own, though,
   and its F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`.
 
+**Experimental: DLSS 5 neural rendering through ReShade (F1 > RENDER PATH)**
+
+An experiment, not a supported feature. It runs NVIDIA's DLSS 5 model over the
+finished picture through three projects of other people, used unchanged and
+only configured for this launcher: [ReShade](https://reshade.me) 6.8.0 (the
+add-on build, as `dxgi.dll`),
+[DLSS5-Feeder](https://github.com/jlrouzies-fr/DLSS5-Feeder) 2.0.0, and the
+RenoDX DLSS 5 consumer 8.5.0-rc10. It works with the script launcher
+(`scripts\play-foxhound.ps1`) only.
+
+1. Set it up once:
+
+   ```powershell
+   .\Get-DLSS5-Feeder.cmd -NeuralRuntime 'C:\path\to\nvngx_dlssnr.dll'
+   ```
+
+   This downloads the three from their authors' releases and checks every file
+   against a pinned SHA-256 before it is used. Nothing it downloads is run: the
+   ReShade installer is only read as the archive it carries. It puts them, with
+   this repository's settings for them (`experiment-feeder-templates\`), in
+   `experiment-feeder\runtime` (`-To` or `VICTORY_FEEDER_DIR` for another
+   folder).
+2. **`nvngx_dlssnr.dll`, NVIDIA's DLSS 5 model, you supply yourself.** It is
+   not downloaded. Name it with `-NeuralRuntime`, or the script looks in the
+   Streamline folder. It is taken only with a valid signature of NVIDIA
+   Corporation. These files belong to NVIDIA and to the projects' authors,
+   under their licences, and are not in this repository.
+
+   Where people get it: the RenoDX Discord, <https://discord.gg/renodx>, under
+   **dlss-5 downloads**, as `nvngx_dlssnr_2026_10_16.zip` (it holds
+   `nvngx_dlssnr.dll`, file version 310.9.16.0). The other files of a DLSS 5
+   setup are also collected by yumlevi's
+   [renodx-dlss-installer](https://github.com/yumlevi/renodx-dlss-installer).
+   Neither is ours or NVIDIA's own download page; the signature check above is
+   what decides whether a DLL is used. For DLSS Super Resolution and frame
+   generation this fork still takes Streamline from NVIDIA itself
+   (`Get-NVIDIA-DLSS.cmd`).
+
+   **Where every file goes** (`<repo>` is the folder of this repository):
+
+   | File | Folder | Put there by |
+   | --- | --- | --- |
+   | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll` | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd` |
+   | `nvngx_dlssnr.dll` (unpacked from the zip) | anywhere, for example `<repo>\nvidia-sdk\Streamline\bin\x64\`; then it is found without `-NeuralRuntime` | you |
+   | `dxgi.dll` (ReShade 6.8.0 add-on build), `dlss5-feed.addon64`, `renodx-dlss5.addon64`, a copy of `nvngx_dlssnr.dll` (and of `nvngx_dlss.dll`, if a signed one is in the Streamline folder), `ReShade.ini`, `ReShadePreset.ini`, `dlss5-feed.cfg` | `<repo>\experiment-feeder\runtime\` | `Get-DLSS5-Feeder.cmd` |
+   | `DLSS5_Feed.fx`, `ReShade.fxh`, `ReShadeUI.fxh` | `<repo>\experiment-feeder\runtime\reshade-shaders\Shaders\` | `Get-DLSS5-Feeder.cmd` |
+   | `victory-menu.exe` (a copy of the built `victory.exe`) | `<repo>\experiment-feeder\runtime\` | the launcher, at each feeder start |
+
+   Do not put any of these next to `game_scarlett_master.exe`, and do not copy
+   `dxgi.dll` into the game's folder: the feeder start runs from
+   `experiment-feeder\runtime`, so ReShade is loaded only there.
+3. In the game, **F1 > RENDER PATH > DLSS5 FEEDER EXPERIMENTAL**, then restart
+   (SAVE AND RESTART NOW). The next start runs the same build with the same
+   settings from the feeder's folder. **DLSS SR** goes back to the usual start.
+4. **Home (Pos1)** opens the ReShade/RenoDX overlay with the DLSS 5 options.
+
+What to expect: in our tests the DLSS 5 pass was active once, not in every
+run, and nothing is promised beyond that. Ray Reconstruction is a separate
+switch (see **DLSS Ray Reconstruction** below).
+If the feeder's files are missing, the start stops and says which one.
+
+**FAST INPUT**
+
+**F1 > FAST INPUT** makes the layer read the controller every 2 ms instead of
+every 8 ms (`VICTORY_FAST_INPUT=1`). The script launcher starts with it on.
+It applies after a restart. It shortens the gap between two reads of the pad;
+we have not measured a lower input latency in the game from it, and it is not
+NVIDIA Reflex.
+
+**ALIASED RENDER TARGETS, off by default**
+
+Both launchers start with `VICTORY_ALIAS_TARGETS=0`: with the title's render
+targets aliased onto shared card memory, DLSS frame generation showed flicker
+and block artefacts (upstream #1917 and #2247); with it off they were gone in
+our 4X test. Off takes more of the card's memory. **F1 > ALIASED RENDER
+TARGETS > ON** turns it back on after a restart.
+
+**F1 > SWAP CHAIN BUFFERS** (`VICTORY_SWAP_BUFFERS=2..8`) sets the swap chain's
+back buffers, and the count DLSS frame generation is told, together. 8, the
+default, is upstream's count since #1233; fewer are for tests only. It
+applies after a restart.
+
+**F1 > NVIDIA REFLEX** (`VICTORY_REFLEX=off|on|boost`) turns NVIDIA Reflex
+on through Streamline, also without DLSS or frame generation. Both launchers
+start with ON; with DLSS frame generation on, OFF is kept at ON, as frame
+generation needs Reflex. It applies after a restart. We have not measured
+its effect on latency in the game yet.
+
+**DLSS Ray Reconstruction (F1 > RAY RECONSTRUCTION)**
+
+DLSS Ray Reconstruction (RR) takes the place of DLSS Super Resolution and also
+replaces the game's own denoising, from the game's G-buffer (albedo, normals,
+roughness, specular). It is off by default (`VICTORY_RR=1` or **F1 > RAY
+RECONSTRUCTION > ON**, applies after a restart) and needs DLSS on. Whenever a
+guide is missing or refused, that frame is upscaled by DLSS SR as before and
+the log says why; RR never leaves a frame without upscaling. A pass of ours
+turns the game's G-buffer into RR's guides each frame (linear albedo, specular
+albedo from the game's F0, world-space normals with roughness from the game's
+packed octahedral normals and gloss). Tried in the game on 2026-11-30 (RTX
+5090, DLSS Quality 1706x960 to 2560x1440): RR took every frame from the first
+in the world on, with no fallback, and the picture looked right. The log says
+`first upscaling recorded in place of DLSS SR` when it takes over.
+
+RR needs two more NVIDIA files from the same official Streamline 2.14.16
+archive. They are fetched and signature-checked like the others:
+
+```powershell
+.\Get-NVIDIA-DLSS.cmd -RayReconstruction
+```
+
+| File | Folder | Put there by |
+| --- | --- | --- |
+| `sl.dlss_d.dll` (2.14.16) | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd -RayReconstruction` |
+| `nvngx_dlssd.dll` (310.9.16) | `<repo>\nvidia-sdk\Streamline\bin\x64\` | `Get-NVIDIA-DLSS.cmd -RayReconstruction` |
+
+The same folder as `sl.interposer.dll` and `nvngx_dlss.dll`; another folder
+can be named with `VICTORY_STREAMLINE_DIR`. Both are taken only with a valid
+NVIDIA signature. Not next to `game_scarlett_master.exe`, and never in this
+repository. `VICTORY_RR_PROBE=300` writes the game's render target bindings to
+`%LOCALAPPDATA%\victory\rr-probe\` (how the G-buffer was found);
+`VICTORY_RR_GBUFFER` names another mapping (see [docs/dlss.md](docs/dlss.md)).
+
+**F1 > GAME SETTINGS, the view lines at the top**
+
+- **FIELD OF VIEW (FOV)**, 0.70 to 1.50 (`VICTORY_FOV`), live: widens or
+  narrows every camera of the picture's shape, the frame before's view too
+  (TAA and DLSS stay consistent), mirrors and other derived views left alone.
+- **LENS FLARES** off (`VICTORY_LENS_FLARE=0`), live: the game's own
+  `PhotoMode_LensFlaresMin` modifier, applied every frame.
+- **VIGNETTE** off (`VICTORY_VIGNETTE=0`), live: every vignette reaches the
+  card with strength 0 (weather, time of day, aiming, effects). The dark
+  gradient at the top and bottom stays.
+- **DEPTH OF FIELD (DOF)** off (`VICTORY_DOF=0`), at the next start: the game
+  sets up no depth of field, cutscenes and scopes included.
+- **UNLOCK HIDDEN SETTINGS** (`VICTORY_HIDDEN_SETTINGS=1`): the 21 rows the
+  console build hides in the game's own settings menu are shown (Camera >
+  first person: field of view on foot and in vehicles, auto level, head bob,
+  first person when knocked down, in cover, in vehicles, hood camera,
+  underwater; Controller > first person aim and look). The game keeps their
+  values itself; nothing of ours is written into its settings. The camera
+  rows have no names in the game:
+- **SHOW MENU NAMES** shows them as a numbered list at the right edge of the
+  screen, in the F1 menu's language, while the game's menu stays usable; F1
+  brings the F1 menu back. The order is the game menu's (checked in the game).
+  Under the list stand the steps into first person, which the game has no
+  switch for and where the camera rows act. It is a glitch players reported for
+  1.0.2.x, not a feature of ours, and not every attempt works:
+  1. In the game's settings, **Controller > View button = Camera**.
+  2. Sit in a car, in the driver's seat.
+  3. Take the phone out (D-pad up), put it away with **B** and at once press
+     **View** quickly several times.
+  4. Repeat a few times until the view stays in first person. Back to third
+     person only by loading a save.
+- **WEATHER FIX** (`VICTORY_WEATHER_FIX=1`, off by default), live: the
+  weather's season follows the story's progress, so it no longer stays in
+  winter weather (hardly any rain, no storms) for days. After VI-Patch by ZiZc3
+  (https://github.com/ZiZc3/VI-Patch), its PS5 "Weather fix", the findings
+  behind it by idarius and TaPiOn-: before each run of the weather's update,
+  the first of five story flags that is set picks a season, and the game's own
+  setter puts the weather there when the game is not changing the weather
+  itself. Missions and scripts that set the weather come first. Found in this
+  build's code and data, not tried in the game yet; once a minute the log says
+  the weather's season and list (`weather fix: the weather now`), on or off.
+  Rockstar's own fix is in update 1.0.2.2.
+- **MANUAL WEATHER**, under it: "rain now, sun now" without the game's cheat
+  (its Cycle Weather comes only after the story and stops saving and
+  achievements). Left/Right picks GAME DECIDES (the default) or one of 20
+  weather types of the game's own weather data: cloudless, clear, sunny,
+  scattered clouds, mixed clouds, cloudy, overcast, hazy and hot, misty, fog,
+  dense fog, sea fog, drizzle, showers, rain, heavy rain, dry thunder,
+  thunderstorm, tropical storm, hurricane. Enter orders it through the
+  functions a mission's script uses, under the same lock, held until GAME
+  DECIDES lets it go the way the game's own "let go" does (at once where the
+  season has that weather, else over 45 seconds). While a mission
+  holds the weather nothing is done (the line says MISSION); a mission that
+  sets its own weather later wins (ENDED). WEATHER FIX keeps out while a weather
+  of yours is held. **WEATHER CHANGE** (`VICTORY_WEATHER_CHANGE`: 0, 10, 30,
+  60 seconds) says how it comes, at once or drawn in. The weather picked is
+  neither in the game's save (the save holds the date and season, no weather
+  ordered) nor in the settings file: after a restart the game decides. Found
+  in this build's code, not tried in the game yet.
+
+All of these change the running game in memory only; no game file is
+touched. Each checks the bytes it changes first and shows NOT ACTIVE instead
+when they differ (another build of the title).
+
+### New in this special version, in short
+
+1. **DLSS 5 render path** through ReShade, DLSS5-Feeder and RenoDX
+   (F1 > RENDER PATH, overlay on Home/Pos1), with `Get-DLSS5-Feeder.cmd`.
+2. **FAST INPUT**: the controller read every 2 ms instead of 8 ms.
+3. **ALIASED RENDER TARGETS** off by default, against frame generation
+   flicker (F1 switch).
+4. **SWAP CHAIN BUFFERS** 2 to 8 in F1.
+5. **NVIDIA REFLEX** off / on / boost, also without DLSS or frame generation.
+6. **DLSS Ray Reconstruction** (F1 > RAY RECONSTRUCTION), with a pass that turns the game's G-buffer into its guides; tried in the game.
+7. **F1 LANGUAGE**: the whole F1 menu in ENGLISH or DEUTSCH.
+8. **F1 HELP** on/off: a longer plain-language explanation of every line,
+   with its default and current value.
+9. **LOGGING** on/off, plus **RESHADE DEBUG LOG** and **RENODX DEBUG LOG**.
+10. **GAME SETTINGS**: the game's `settings.xml` in F1, with sliders and typed
+    input (a point, no comma), the title's own ranges, steps and defaults,
+    SAVE and PERSISTENT.
+11. **Quality levels** including 4 = CUSTOM and 5 = SPECIAL.
+12. **ADVANCED**: about 50 further quality settings of the title with their
+    defaults.
+13. **GPU CHANGE DETECTION** (`VICTORY_GPU_DIRTY`): finding changed memory on
+    the card with D3D12 compute instead of on the CPU.
+14. **FIELD OF VIEW (FOV)** slider, live.
+15. **LENS FLARES** off, live.
+16. **VIGNETTE** off, live.
+17. **DEPTH OF FIELD** off, at the next start.
+18. **UNLOCK HIDDEN SETTINGS**: the game menu's hidden first person rows.
+19. **SHOW MENU NAMES**: their names at the right edge of the screen, with the
+    four steps into first person below them.
+20. **X3D OPTION**: every Ryzen X3D model, AUTO or a manual CPU list; on two-CCD
+    models the hot threads go to the CCD with 3D V-Cache (no effect on one-CCD
+    models such as the 5800X3D, and the page says so).
+21. **VRAM PRESETS**: NVIDIA and AMD tiles, a list of cards with their memory
+    (the installed one detected), presets for 6 to 32 GB.
+22. **VRAM MANUAL (EXPERT)**: a BIOS-style page with 19 memory switches, each
+    explained with examples for 8, 10, 12, 16 and 32 GB (measured values
+    marked, the rest marked as starting points).
+23. **Launcher**: the feeder's copy of `victory.exe` is never stale.
+24. **Diagnostics builds** compile again (`--features diagnostics`).
+25. **WEATHER FIX**: the season follows the story, so the weather no longer
+    stays stuck (after VI-Patch's PS5 "Weather fix", findings by idarius and
+    TaPiOn-).
+26. **MANUAL WEATHER**: 20 weather types of the game on demand, at once or over
+    10/30/60 seconds, without the game's cheat (saving and achievements stay).
+27. **F1 action rows** merged with upstream's SAVE AND CLOSE GAME: the three
+    rows that save stand last, PROFILE 1 SAVE/LOAD kept.
+28. **Diagnostics** (diagnostics builds only): wake, fence and host-fence
+    timeline details, thread sampling, a file-access trace
+    (`VICTORY_FILE_TRACE`), and `START_FRAME_DIAG.ps1`; see
+    [docs/diagnostics.md](docs/diagnostics.md).
+
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 

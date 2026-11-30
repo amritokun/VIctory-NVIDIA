@@ -4388,6 +4388,9 @@ struct Sent {
     number: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// With `VICTORY_GPU_DIRTY`: the passes that find what its shaders
+    /// changed in copies in the PC's memory ([`gpu_dirty`]).
+    dirty: Option<gpu_dirty::Plan>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
     /// Title-memory ranges written when its shader textures are copied back.
@@ -4643,6 +4646,8 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// [`Sent::dirty`], dropped when the flight has landed.
+    dirty: Option<gpu_dirty::Plan>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
@@ -5580,26 +5585,152 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+fn host_diag<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: plain calls; the title's last error is kept across ours.
+    let saved = unsafe { GetLastError() };
+    let result = f();
+    // SAFETY: as above.
+    unsafe { SetLastError(saved) };
+    result
+}
+
+/// This thread's kernel and user CPU time (100 ns units), for
+/// `VICTORY_HOST_FENCE_DIAG`: whether a long fence wait slept or spun.
+#[cfg(feature = "diagnostics")]
+fn host_cpu_times() -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let value = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+    host_diag(|| {
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the current thread's pseudo handle and four FILETIMEs of ours.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0).then(|| (value(kernel), value(user)))
+    })
+}
+
+/// The host queue's `Signal`, as before; with `VICTORY_HOST_FENCE_DIAG=1`
+/// (diagnostics builds, while a timeline records) the call is observed:
+/// which queue and fence, the value and the outcome.
+///
+/// # Safety
+///
+/// As `ID3D12CommandQueue::Signal`: live queue and fence.
+unsafe fn signal_host_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64) -> windows::core::Result<()> {
+    #[cfg(feature = "diagnostics")]
+    let diag = host_diag(crate::timeline::host_fence_enabled);
+    #[cfg(feature = "diagnostics")]
+    let start = if diag { host_diag(crate::timeline::ticks) } else { 0 };
+    // SAFETY: the caller's queue and fence.
+    let result = unsafe { queue.Signal(fence, target) };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let end = crate::timeline::ticks();
+            let hr = result.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64);
+            crate::timeline::host_fence_event("signal: queue, fence", (start, end), queue.as_raw() as u64, fence.as_raw() as u64);
+            crate::timeline::host_fence_event("signal: target, outcome (0=ok; else HRESULT)", (start, end), target, hr);
+        });
+    }
+    result
+}
+
 /// Waits for `target` on `fence` and reports what went wrong instead of
 /// carrying on: a failed wait used to fall through to the landing step with
 /// nothing run, settling flights off an unsent fence value, and a lost
 /// device (a completed value of `u64::MAX`) made every wait pass at once.
 ///
+/// With `VICTORY_HOST_FENCE_DIAG=1` (diagnostics builds, while a timeline
+/// records) each step is an event of its own: the fence's value before,
+/// which queue, fence, value and event the wait is on, the registration's
+/// and the wait's outcome, the thread's CPU time across the wait (did it
+/// sleep or spin), and the value after. For the 250 ms hangs at a present,
+/// whose chain of waits ended with `victory-relay` waiting here.
+///
 /// # Safety
 ///
 /// `event` is the calling thread's own, never closed while it waits.
-unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+unsafe fn wait_host_fence(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = queue;
+    #[cfg(feature = "diagnostics")]
+    let diag = host_diag(crate::timeline::host_fence_enabled);
+    #[cfg(feature = "diagnostics")]
+    let what = |relay: &'static str, helper: &'static str| if context == "relay" { relay } else { helper };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let start = crate::timeline::ticks();
+            // SAFETY: the caller's fence.
+            let completed = unsafe { fence.GetCompletedValue() };
+            let end = crate::timeline::ticks();
+            let label = what("relay precheck: fence, completed", "helper precheck: fence, completed");
+            crate::timeline::host_fence_event(label, (start, end), fence.as_raw() as u64, completed);
+            crate::timeline::host_fence_event("wait identity: queue, fence", (start, start), queue.as_raw() as u64, fence.as_raw() as u64);
+            crate::timeline::host_fence_event("wait identity: target, event", (start, start), target, event.0 as u64);
+        });
+    }
+    #[cfg(feature = "diagnostics")]
+    let set_start = if diag { host_diag(crate::timeline::ticks) } else { 0 };
     // SAFETY: the caller's fence and event, alive for the whole wait.
-    if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+    let registered = unsafe { fence.SetEventOnCompletion(target, event) };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let end = crate::timeline::ticks();
+            let hr = registered.as_ref().err().map_or(0, |e| e.code().0 as u32 as u64);
+            crate::timeline::host_fence_event("SetEventOnCompletion: fence, outcome (0=ok; else HRESULT)", (set_start, end), fence.as_raw() as u64, hr);
+        });
+    }
+    if let Err(e) = registered {
         fail(format_args!(
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
+    #[cfg(feature = "diagnostics")]
+    let cpu_before = if diag { host_cpu_times() } else { None };
+    #[cfg(feature = "diagnostics")]
+    let wait_start = if diag {
+        host_diag(|| {
+            let start = crate::timeline::ticks();
+            let label = what("relay wait begins: fence, target", "helper wait begins: fence, target");
+            crate::timeline::host_fence_event(label, (start, start), fence.as_raw() as u64, target);
+            start
+        })
+    } else {
+        0
+    };
     let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        let wait_end = host_diag(crate::timeline::ticks);
+        let cpu_after = host_cpu_times();
+        host_diag(|| {
+            let label = what("relay wait: fence, WAIT result", "helper wait: fence, WAIT result");
+            crate::timeline::host_fence_event(label, (wait_start, wait_end), fence.as_raw() as u64, status.0 as u64);
+            let delta = match (cpu_before, cpu_after) {
+                (Some(a), Some(b)) => (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1)),
+                _ => (u64::MAX, u64::MAX),
+            };
+            crate::timeline::host_fence_event("wait CPU: kernel, user (100ns; max=unavailable)", (wait_start, wait_end), delta.0, delta.1);
+        });
+    }
     if status != WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
+    #[cfg(feature = "diagnostics")]
+    let completed_start = if diag { host_diag(crate::timeline::ticks) } else { 0 };
     let completed = unsafe { fence.GetCompletedValue() };
+    #[cfg(feature = "diagnostics")]
+    if diag {
+        host_diag(|| {
+            let end = crate::timeline::ticks();
+            crate::timeline::host_fence_event("postcheck: fence, completed", (completed_start, end), fence.as_raw() as u64, completed);
+        });
+    }
     if !fence_reached(completed, target) {
         fail(format_args!("{}", fence_short(context, completed, target)));
     }
@@ -5647,7 +5778,7 @@ fn late_helper() {
         #[cfg(feature = "diagnostics")]
         let _card = crate::timeline::card_wait(Some(target));
         // SAFETY: our fence and event.
-        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
+        unsafe { wait_host_fence(&host.queue, &host.fence, target, event, "late helper") };
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -6021,7 +6152,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                unsafe { wait_host_fence(&host.queue, &host.fence, target, event, "relay") };
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {
@@ -6043,9 +6174,12 @@ fn relay_worker() {
 struct RelayBack {
     work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     found: Option<Vec<Vec<(usize, usize)>>>,
+    /// With `VICTORY_GPU_DIRTY`: what the flights' passes on the card found
+    /// ([`gpu_dirty::cover`]); the CPU compares only what it keeps.
+    cover: Option<gpu_dirty::Cover>,
 }
 
-fn relay_hand_back(back: &[Declared]) -> RelayBack {
+fn relay_hand_back(back: &[Declared], cover: Option<gpu_dirty::Cover>) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
@@ -6058,7 +6192,7 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         }
         work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
     }
-    RelayBack { work, found: None }
+    RelayBack { work, found: None, cover }
 }
 
 impl RelayBack {
@@ -6072,7 +6206,10 @@ impl RelayBack {
         // later flight writing, the title's bytes going in) is found now or
         // by that flight's landing, and the merge looks again under the
         // lock.
-        self.found = Some(crate::shadow::find_all(&self.work));
+        self.found = Some(match &self.cover {
+            Some(cover) => gpu_dirty::find(&self.work, cover),
+            None => crate::shadow::find_all(&self.work),
+        });
         crate::land::spent(stat, scanning);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
@@ -6308,6 +6445,7 @@ mod fill_wait;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+pub(crate) mod gpu_dirty;
 mod lazy;
 #[cfg(test)]
 mod membench;
@@ -6555,9 +6693,11 @@ fn read_backs(list: &HostList) {
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
-/// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
-    if crate::shadow::wide_back() {
+/// into title memory, and the ranges are done with. `cover`: what the passes
+/// on the card found ([`gpu_dirty`]); with it the CPU compares only what it
+/// keeps, the ranges found first as with [`crate::shadow::wide_back`].
+fn hand_back(back: &[Declared], cover: Option<&gpu_dirty::Cover>) {
+    if crate::shadow::wide_back() || cover.is_some() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
@@ -6578,7 +6718,10 @@ fn hand_back(back: &[Declared]) {
         }
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
-        let found = crate::shadow::find_all(&work);
+        let found = match cover {
+            Some(cover) => gpu_dirty::find(&work, cover),
+            None => crate::shadow::find_all(&work),
+        };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
@@ -7974,7 +8117,8 @@ impl Host {
                         }
                     }
                 }
-                let mut hand_back = relay_hand_back(&back);
+                let cover = gpu_dirty::cover(flights.iter().map(|f| (f.back.as_slice(), f.dirty.as_ref())));
+                let mut hand_back = relay_hand_back(&back, cover);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(
                     &plans,
@@ -8203,7 +8347,7 @@ impl Host {
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    signal_host_queue(&self.queue, &self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -8376,6 +8520,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                dirty: sent.dirty,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -8434,6 +8579,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                dirty: sent.dirty,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -8526,7 +8672,7 @@ impl Host {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }
-            self.queue.Signal(&self.fence, h.fence)
+            signal_host_queue(&self.queue, &self.fence, h.fence)
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -8656,7 +8802,11 @@ impl Host {
                         }
                     }
                 }
-                hand_back(&back);
+                let cover = gpu_dirty::cover(items.iter().filter_map(|item| match item {
+                    Late::Run(flight) => Some((flight.back.as_slice(), flight.dirty.as_ref())),
+                    _ => None,
+                }));
+                hand_back(&back, cover.as_ref());
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -9099,6 +9249,20 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // With `VICTORY_GPU_DIRTY`: what shaders change in copies in the PC's
+        // memory is found on the card, by a pass in front of the lists (in a
+        // queue call of its own, `gpu_dirty::send_pre`, sent right before them)
+        // and one behind them (a call of its own too, `gpu_dirty::send_post`,
+        // before the flight's signal; [`gpu_dirty`]). Published submissions
+        // keep the CPU's compare.
+        let dirty = if !gpu_dirty::on() || declared.is_empty() && picked.written.is_empty() {
+            None
+        } else if publish {
+            gpu_dirty::published();
+            None
+        } else {
+            gpu_dirty::plan(self, &crate::picked::with(declared.clone(), &picked.written))
+        };
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
@@ -9129,6 +9293,7 @@ impl Host {
                 number: this_submission,
                 card: None,
                 back,
+                dirty: None,
                 own,
                 texture_back_ranges,
                 writes,
@@ -9181,6 +9346,9 @@ impl Host {
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
+            if let Some(dirty) = &dirty {
+                gpu_dirty::send_pre(&self.queue, dirty);
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -9189,7 +9357,12 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                // The second pass, in a queue call of its own behind the
+                // lists, before the flight's signal ([`gpu_dirty::send_post`]).
+                if let Some(dirty) = &dirty {
+                    gpu_dirty::send_post(&self.queue, dirty);
+                }
+                signal_host_queue(&self.queue, &self.fence, *submitted)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -9214,6 +9387,7 @@ impl Host {
                 number: this_submission,
                 card,
                 back,
+                dirty,
                 own,
                 texture_back_ranges,
                 writes,
@@ -9237,6 +9411,9 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        if let Some(dirty) = &dirty {
+            gpu_dirty::send_pre(&self.queue, dirty);
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -9244,10 +9421,14 @@ impl Host {
             unsafe {
                 before_send(&self.queue);
                 self.queue.ExecuteCommandLists(group);
+                // Behind the last group, before its signal and the wait.
+                if i + 1 == groups.len()
+                    && let Some(dirty) = &dirty
+                {
+                    gpu_dirty::send_post(&self.queue, dirty);
+                }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
+                let waited = signal_host_queue(&self.queue, &self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -9334,7 +9515,9 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         let back = crate::picked::with(declared, &picked.written);
-        hand_back(&back);
+        let cover = dirty.as_ref().and_then(|d| gpu_dirty::cover([(back.as_slice(), Some(d))]));
+        hand_back(&back, cover.as_ref());
+        drop(dirty);
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -13584,12 +13767,67 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// The number of back buffers in the swap chain.
+/// The number of back buffers in the swap chain unless `VICTORY_SWAP_BUFFERS` says otherwise.
 ///
 /// 8 buffers prevent buffer starvation in DXGI flip-discard mode when
 /// multi-frame generation (up to 6X) presents multiple synthesized frames per
-/// engine frame.
+/// engine frame (#1233; before it, 2).
 pub const BUFFERS: u32 = 8;
+/// The values `VICTORY_SWAP_BUFFERS` takes: 2 (DXGI's least for flip-discard, the count before
+/// #1233) to [`BUFFERS`].
+pub const SWAP_BUFFERS_RANGE: std::ops::RangeInclusive<u32> = 2..=BUFFERS;
+
+/// `VICTORY_SWAP_BUFFERS`'s value as a back-buffer count: unset, [`BUFFERS`]; a number in
+/// [`SWAP_BUFFERS_RANGE`], that number; anything else, [`BUFFERS`] and `Err` with what was given.
+fn swap_buffers_from(value: Option<&str>) -> Result<u32, String> {
+    let Some(value) = value else { return Ok(BUFFERS) };
+    match value.trim().parse::<u32>() {
+        Ok(n) if SWAP_BUFFERS_RANGE.contains(&n) => Ok(n),
+        _ => Err(value.to_owned()),
+    }
+}
+
+/// The back buffers of the swap chain, everywhere the count is used together: the swap chain
+/// made (`BufferCount`), its resizes (`ResizeBuffers`) and DLSS Frame Generation's options
+/// (`numBackBuffers`, for its state query and its options alike). `VICTORY_SWAP_BUFFERS=2..8`,
+/// read once; 8 unless set. Nothing else depends on the count: the back buffer drawn into is
+/// asked of the swap chain at each present (`GetCurrentBackBufferIndex`), the FSR 3 swap chain
+/// is made from the same description, and the two copies of the colour without the interface
+/// alternate by copy, not by back buffer.
+pub fn buffers() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let value = std::env::var("VICTORY_SWAP_BUFFERS").ok();
+        match swap_buffers_from(value.as_deref()) {
+            Ok(n) => {
+                tracing::info!(buffers = n, set = value.is_some(), "swap chain: back buffers (VICTORY_SWAP_BUFFERS, 2 to 8; 8 unless set)");
+                n
+            }
+            Err(given) => {
+                tracing::warn!(given, buffers = BUFFERS, "VICTORY_SWAP_BUFFERS is not a number from 2 to 8: the swap chain keeps 8 back buffers");
+                BUFFERS
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod swap_buffers_tests {
+    use super::{BUFFERS, swap_buffers_from};
+
+    #[test]
+    fn swap_buffers_are_eight_unless_a_count_from_two_to_eight_is_set() {
+        assert_eq!(BUFFERS, 8);
+        assert_eq!(swap_buffers_from(None), Ok(8));
+        for n in 2..=8 {
+            assert_eq!(swap_buffers_from(Some(&n.to_string())), Ok(n));
+        }
+        assert_eq!(swap_buffers_from(Some(" 3 ")), Ok(3));
+        for bad in ["", "0", "1", "9", "16", "-2", "two", "2.5", "4x"] {
+            assert_eq!(swap_buffers_from(Some(bad)), Err(bad.to_owned()), "{bad:?}");
+        }
+    }
+}
 
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
@@ -13961,6 +14199,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        gpu_dirty::line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
@@ -14560,7 +14799,7 @@ impl Host {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
                     p.swap_chain
-                        .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                        .ResizeBuffers(buffers(), width, height, format, chain_flags(p.tearing))
                 }
             })?;
             match resized {
@@ -14887,7 +15126,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
+            let mut showing = crate::timeline::span("present: Streamline preparation");
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
                 frame,
@@ -14899,7 +15138,9 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
+            showing.next("present: DXGI call");
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            showing.next("present: result and Streamline completion");
             let mut retry = None;
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
@@ -15026,7 +15267,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()

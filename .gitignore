@@ -88,3 +88,13 @@ Thumbs.db
 /victory-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
+# What the F1 menu's SAVE PROFILE 1 writes beside the settings file
+/victory-profile-*.txt
+# The experimental DLSS5 feeder's runtime (F1 RENDER PATH): someone else's ReShade host, add-ons, DLLs,
+# presets and logs; never part of this repository
+/experiment-feeder/
+*.addon64
+*.addon32
+/ReShade*.ini
+/ReShade*.log
+/reshade-shaders/

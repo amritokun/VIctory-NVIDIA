@@ -39,10 +39,18 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod awake;
+#[cfg(windows)]
+pub mod hiddenrows;
 pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
 mod registry;
+#[cfg(windows)]
+pub mod viewhook;
+#[cfg(windows)]
+pub mod weatherfix;
+#[cfg(windows)]
+pub mod weatherpick;
 pub mod runtime;
 
 pub use host::HostPolicy;
@@ -56,6 +64,8 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// The game's own settings file (F1, GAME SETTINGS), and its kept values written at the start.
+pub use victory_gpu::game_settings;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use victory_gpu::start_notice;
