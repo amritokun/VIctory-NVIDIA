@@ -1322,7 +1322,11 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         DLSS_READY.store(ready, Release);
     }
     let mut queue = None;
-    let mut reflex_set = false;
+    // What `slReflexSetOptions` answered, if frame generation's setup asked
+    // it: Reflex by itself below goes by that answer (the same options) and
+    // does not ask again, so a refusal leaves it off instead of being taken
+    // for options set.
+    let mut reflex_set: Option<i32> = None;
     if plan.framegen {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
@@ -1356,7 +1360,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                     ),
                 }
                 calls().reflex_on = true;
-                reflex_set = true;
+                reflex_set = Some(code);
             }
             queue = proxied_queue(sl, device);
         }
@@ -1379,19 +1383,32 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         }
         match (functions.reflex_set_options, functions.reflex_sleep, functions.pcl_set_marker) {
             (Some(set_options), Some(_), Some(_)) => {
-                if !reflex_set {
+                let code = reflex_set.unwrap_or_else(|| {
                     let options = reflex_options(mode.sl_mode());
                     // SAFETY: filled options; nothing else calls the library yet.
                     let code = unsafe { set_options(&options) };
                     tracing::info!(code, result = abi::result_name(code), mode = mode.name(), "Streamline: Reflex options set (VICTORY_REFLEX)");
+                    code
+                });
+                // Ready only once the mode is set: taken as on after a
+                // refusal, the title threads slept in slReflexSleep and sent
+                // markers for a mode Streamline never took.
+                if code == abi::RESULT_OK {
+                    reflex_ready = true;
+                    tracing::info!(
+                        mode = mode.name(),
+                        frame_generation = plan.framegen,
+                        state_line = functions.reflex_get_state.is_some(),
+                        "Reflex by itself is on: slReflexSleep at input/origin, each latency marker at its own time, state line every 10s"
+                    );
+                } else {
+                    tracing::warn!(
+                        code,
+                        result = abi::result_name(code),
+                        "VICTORY_REFLEX={}: slReflexSetOptions refused the mode; Reflex by itself stays off",
+                        mode.name()
+                    );
                 }
-                reflex_ready = true;
-                tracing::info!(
-                    mode = mode.name(),
-                    frame_generation = plan.framegen,
-                    state_line = functions.reflex_get_state.is_some(),
-                    "Reflex by itself is on: slReflexSleep at input/origin, each latency marker at its own time, state line every 10s"
-                );
             }
             _ => tracing::warn!(
                 "VICTORY_REFLEX={}: a Reflex or latency-marker function is missing; Reflex by itself stays off",
