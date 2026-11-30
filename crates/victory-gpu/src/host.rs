@@ -4541,6 +4541,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// The fills on learned pages done when the card reaches this submission
+    /// ([`card_steps::put_off`]).
+    put_off: Vec<(usize, usize, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -4870,7 +4873,13 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
-    on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
+    if len > SMALL {
+        return false;
+    }
+    if on && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600)) {
+        return true;
+    }
+    card_steps::late_verified_clean(src, src + len) && !crate::watch::landed_lately(src, len, 600)
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -6518,12 +6527,47 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    let deferred = list.deferred();
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    let tex_backs = &deferred.texture_backs;
+    for (idx, back) in tex_backs.iter().enumerate() {
+        let range = back.range();
+        if !tex_backs[idx + 1..].iter().any(|later| later.range() == range) {
+            crate::texback::land(back);
+        }
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    read_linear_backs(&deferred.backs);
+}
+
+/// Runs [`read_backs`] across `order` in a flight, skipping any texture
+/// read-back whose `(at, end)` title allocation is overwritten by a later
+/// texture read-back in the same flight before any fence signal or write.
+fn read_backs_flight(lists: &[crate::list::Detached], order: &[usize]) {
+    for (pos, &i) in order.iter().enumerate() {
+        let deferred = lists[i].host().deferred();
+        let tex_backs = &deferred.texture_backs;
+        for (idx, back) in tex_backs.iter().enumerate() {
+            let range = back.range();
+            let overwritten_later = tex_backs[idx + 1..].iter().any(|later| later.range() == range)
+                || order[pos + 1..].iter().any(|&j| {
+                    lists[j]
+                        .host()
+                        .deferred()
+                        .texture_backs
+                        .iter()
+                        .any(|later| later.range() == range)
+                });
+            if !overwritten_later {
+                crate::texback::land(back);
+            }
+        }
+        read_linear_backs(&deferred.backs);
+    }
+}
+
+fn read_linear_backs(backs: &[(crate::texback::ReadBack, usize, [usize; 3])]) {
+    for (buffer, at, [row, rows, pitch]) in backs {
         let stride = row.next_multiple_of(256);
         let needed = rows.saturating_sub(1) * stride + *row;
         if needed > buffer.capacity() as usize {
@@ -8014,9 +8058,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_flight(&flight.lists, &flight.order);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -8518,6 +8560,15 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // Fills on learned pages, done when the card gets here
+        // ([`card_steps::put_off`]).
+        if !h.put_off.is_empty()
+            && let Some((fence, value)) =
+                card_steps::put_off::send(&self.device, &self.fence, h.fence - 1, h.put_off)
+        {
+            // SAFETY: a live fence its thread always signals.
+            let _ = unsafe { self.queue.Wait(&fence, value) };
+        }
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -8666,11 +8717,12 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_flight(&flight.lists, &flight.order);
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(own) = flight.own {
+                            own.landed();
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -9124,6 +9176,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                put_off: own.as_ref().map(card_steps::Taken::put_off).unwrap_or_default(),
             };
             let sent = Sent {
                 number: this_submission,
@@ -11506,8 +11559,7 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -11555,9 +11607,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     let kept = batch.forwards.iter().any(|f| f.copy == (n, i));
                     match p.prepare(free, kept) {
@@ -12538,12 +12589,38 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// Before a step that writes title memory anywhere: pending refreshes are
+    /// done first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// Before a step that writes title memory in `[dst, dst + len)`: only
+    /// pending fills or refreshes that read `[dst, dst + len)` need to flush
+    /// beforehand, and only `ahead` spans overlapping `[dst, dst + len)` are
+    /// invalidated.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        if self
+            .fills
+            .iter()
+            .any(|&(_, src, f_len)| src < end && dst < src.saturating_add(f_len))
+        {
+            self.fill();
+        }
+        let touches_refresh = self
+            .refreshes
+            .iter()
+            .any(|&(_, from, to)| from < end && dst < to);
+        if touches_refresh || !self.due.is_empty() {
+            self.flush();
+        }
+        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        if !self.textures.is_empty() {
+            self.textures.clear();
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
