@@ -407,6 +407,11 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// The alpha of [`neutral`]: `VICTORY_NEUTRAL_ALPHA` (0-255), else 0x80.
+fn neutral_alpha() -> u8 {
+    std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0x80)
+}
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -419,6 +424,12 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // waited for before what it names goes.
             unsafe {
                 std::ptr::write_bytes(data, 0x80, 256);
+                // Its alpha: 0x80 by default. Foliage cut out by its alpha
+                // drew whole cards, white in the sun, while its texture was
+                // on its way (RTX 3070 Ti, 4.9 GB of budget);
+                // `VICTORY_NEUTRAL_ALPHA=0` leaves such leaves out until it
+                // comes instead.
+                *data.add(3) = neutral_alpha();
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
