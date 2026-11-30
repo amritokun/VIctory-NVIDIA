@@ -162,8 +162,55 @@ fn small_card(bytes: Option<u64>) -> bool {
 
 /// Slots picked by index that slot eviction put back to null, by index,
 /// with the heaps (addresses) they are of.
-static EVICTED: std::sync::Mutex<std::collections::BTreeMap<u32, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+struct Evicted {
+    heaps: std::collections::BTreeMap<u32, Vec<usize>>,
+    // Same lock as heaps: a bit stays set until all heaps at its index are taken.
+    words: Vec<u32>,
+}
+
+impl Evicted {
+    const fn new() -> Self {
+        Self { heaps: std::collections::BTreeMap::new(), words: Vec::new() }
+    }
+
+    fn insert(&mut self, heap: usize, index: u32) -> bool {
+        let w = index as usize / 32;
+        if w >= SAMPLED_MARKS as usize {
+            return false;
+        }
+        let heaps = self.heaps.entry(index).or_default();
+        if heaps.contains(&heap) {
+            return false;
+        }
+        heaps.push(heap);
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        self.words[w] |= 1 << (index % 32);
+        true
+    }
+
+    fn take_marked(&mut self, marks: &[u32]) -> Vec<(usize, u32)> {
+        let mut back = Vec::new();
+        for (w, (&mark, evicted)) in marks.iter().zip(&mut self.words).enumerate() {
+            let mut bits = mark & *evicted;
+            if bits == 0 {
+                continue;
+            }
+            *evicted &= !bits;
+            while bits != 0 {
+                let index = w as u32 * 32 + bits.trailing_zeros();
+                if let Some(heaps) = self.heaps.remove(&index) {
+                    back.extend(heaps.into_iter().map(|heap| (heap, index)));
+                }
+                bits &= bits - 1;
+            }
+        }
+        back
+    }
+}
+
+static EVICTED: std::sync::Mutex<Evicted> = std::sync::Mutex::new(Evicted::new());
 static EVICTED_ANY: AtomicBool = AtomicBool::new(false);
 
 /// Slots woken during [`consume_readback`], drained by [`wake_pending`] after
@@ -178,9 +225,7 @@ pub(crate) static AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// slot eviction: the next mark of it queues it again.
 pub(crate) fn evicted(heap: usize, index: u32) {
     let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
-    let heaps = e.entry(index).or_default();
-    if !heaps.contains(&heap) {
-        heaps.push(heap);
+    if e.insert(heap, index) {
         EVICTED_ANY.store(true, Relaxed);
         AGAIN[0].fetch_add(1, Relaxed);
     }
@@ -275,44 +320,22 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
     let stamp = (frame as u32).max(1);
-    let mut marked = 0u64;
     let watched = EVICTED_ANY.load(Relaxed);
-    let mut again = Vec::new();
     // SAFETY: `readback_ptr` points to `SAMPLED_MARKS` dwords in cached RAM,
     // and the GPU copy fence has already completed.
     let words = unsafe { std::slice::from_raw_parts(m.readback_ptr, used_words()) };
-    for (w, &word) in words.iter().enumerate() {
-        if word == 0 {
-            continue;
-        }
-        let mut bits = word;
-        marked += u64::from(bits.count_ones());
-        while bits != 0 {
-            let slot = w * 32 + bits.trailing_zeros() as usize;
-            m.seen[slot].store(stamp, Relaxed);
-            if watched {
-                again.push(slot as u32);
-            }
-            bits &= bits - 1;
-        }
-    }
+    let marked = record_marks(words, &m.seen, stamp);
     let prev = m.last_consumed_frame.swap(frame.max(1), std::sync::atomic::Ordering::Release);
-    if !again.is_empty() {
-        let back: Vec<(u32, Vec<usize>)> = {
+    if watched && marked != 0 {
+        let back = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
-            let found = again.iter().filter_map(|&i| Some((i, e.remove(&i)?))).collect();
-            if e.is_empty() {
-                EVICTED_ANY.store(false, Relaxed);
-            }
-            found
+            let back = e.take_marked(words);
+            EVICTED_ANY.store(!e.heaps.is_empty(), Relaxed);
+            back
         };
         if !back.is_empty() {
             let mut pending = PENDING_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
-            for (index, heaps) in back {
-                for heap in heaps {
-                    pending.push((heap, index));
-                }
-            }
+            pending.extend(back);
             PENDING_AGAIN_ANY.store(true, Relaxed);
         }
     }
@@ -321,7 +344,7 @@ fn consume_readback(m: &Marks, frame: u64) {
         LAST_LOG_MS.store(now, Relaxed);
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
-        let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).heaps.len();
         let span = if prev == 0 { SWEEP_EVERY } else { frame.saturating_sub(prev).max(1) };
         tracing::info!(
             "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {span} frames; \
@@ -338,6 +361,23 @@ fn consume_readback(m: &Marks, frame: u64) {
             }
         );
     }
+}
+
+fn record_marks(words: &[u32], seen: &[AtomicU32], stamp: u32) -> u64 {
+    let mut marked = 0u64;
+    for (w, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let mut bits = word;
+        marked += u64::from(bits.count_ones());
+        while bits != 0 {
+            let slot = w * 32 + bits.trailing_zeros() as usize;
+            seen[slot].store(stamp, Relaxed);
+            bits &= bits - 1;
+        }
+    }
+    marked
 }
 
 /// Whether a shader marked slot `index` in frame `cutoff` or later; `None`
@@ -383,6 +423,31 @@ mod tests {
         }
         for bytes in [8 << 30, 10 << 30, (10 << 30) + (1 << 20)] {
             assert!(small_card(Some(bytes)));
+        }
+    }
+
+    #[test]
+    fn sparse_and_dense_readbacks_stamp_all_marks_and_wake_every_matching_heap() {
+        use super::*;
+        for last in [1, u32::MAX] {
+            let marks = [1 << 31, last];
+            let seen = [const { AtomicU32::new(0) }; 64];
+            let mut e = Evicted::new();
+            assert!(e.insert(1, 30));
+            assert!(e.insert(1, 32));
+            assert!(e.insert(2, 32));
+            assert!(!e.insert(1, 32));
+            assert!(!e.insert(3, u32::MAX));
+            assert_eq!(record_marks(&marks, &seen, 7), u64::from(1 + last.count_ones()));
+            for (index, stamp) in seen.iter().enumerate() {
+                let marked = marks[index / 32] & (1 << (index % 32)) != 0;
+                assert_eq!(stamp.load(Relaxed), if marked { 7 } else { 0 });
+            }
+            assert_eq!(e.take_marked(&marks), [(1, 32), (2, 32)]);
+            assert_eq!(e.take_marked(&marks).capacity(), 0);
+            assert!(e.insert(3, 32));
+            assert_eq!(e.take_marked(&[1 << 30]), [(1, 30)]);
+            assert_eq!(e.take_marked(&marks), [(3, 32)]);
         }
     }
 
