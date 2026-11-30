@@ -4722,6 +4722,7 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            self.zero_miss_output(list, p);
             return;
         }
         if !self.bind(list, p, true) {
@@ -4803,6 +4804,66 @@ impl State {
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// In place of a left-out dispatch of the reflections' miss program: its
+    /// output (`crate::ambient::MISS_LIGHT`) cleared to zero, so the texels
+    /// the screen-space resolve does not write afterwards hold no reflection
+    /// instead of earlier frames' bytes (coloured blocks and white frost on
+    /// glass, #2440, #2464). `VICTORY_RAYMISS_ZERO=0`: left as it is, as before.
+    fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_ZERO").is_none_or(|v| v != "0")) {
+            return;
+        }
+        let (slot, offset) = crate::ambient::MISS_LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        // The unordered view at a table place, as the title placed it.
+        let unordered_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(resource, _, desc) => Some((resource, desc)),
+                _ => None,
+            }
+        };
+        let usual = t
+            .used
+            .iter()
+            .any(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))
+            .then(|| unordered_at((slot, offset)))
+            .flatten();
+        // Variants of the program bind the rays' image elsewhere in their
+        // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+        let found = usual.or_else(|| {
+            const R11G11B10_FLOAT: i32 = 26;
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
+                .find(|&(resource, _)| {
+                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                    })
+                })
+        });
+        let Some((resource, desc)) = found else {
+            once!("reflections' miss program without a rays' image in its tables: not cleared");
+            return;
+        };
+        if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
+            once!("reflections' miss program left out: its output cleared to zero instead (VICTORY_RAYMISS_ZERO=0: not)");
+        } else {
+            once!("reflections' miss program left out: its output could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
+        }
+        // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
+        self.host_heaps_set = false;
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6553,6 +6614,7 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            self.zero_miss_output(list, p);
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
