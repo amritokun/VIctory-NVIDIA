@@ -859,10 +859,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len: *len,
                     asked: read_blocked(written, *src, *len)
                         && !place::forwarded(&forwards, n, i)
-                        && !(put_off::on()
-                            && late::on()
-                            && late::written(*src, *src + *len)
-                            && !crate::watch::landed_lately(*src, *len, 600)),
+                        && !(put_off::on() && late::on() && late::written(*src, *src + *len)),
                     to: to.is_some(),
                     slot: matches!(to, Some(FillTo::Slot(..))),
                 },
