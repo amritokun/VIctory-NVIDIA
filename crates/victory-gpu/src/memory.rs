@@ -300,12 +300,17 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// [`MEMORY`] locked, recovering a poisoned guard as the other users do.
+fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// [`MEMORY`] taken, timed.
 struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant);
 
 fn take() -> Taken {
     let asked = std::time::Instant::now();
-    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock_memory();
     WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
     Taken(guard, std::time::Instant::now())
 }
@@ -366,19 +371,6 @@ mod timing {
     /// `(calls, nanoseconds)` of `what` since it was last taken.
     pub(super) fn take(what: &[AtomicU64; 2]) -> (u64, u64) {
         (what[0].swap(0, Relaxed), what[1].swap(0, Relaxed))
-    }
-}
-
-/// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
-/// free at once.
-fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
-    match MEMORY.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _waited = timing::Timed::new(&timing::WAIT);
-            MEMORY.lock().unwrap_or_else(|e| e.into_inner())
-        }
     }
 }
 
