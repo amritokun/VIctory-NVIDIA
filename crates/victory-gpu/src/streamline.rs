@@ -2428,6 +2428,10 @@ pub(crate) struct Presenting {
     frame: u32,
 }
 
+fn dlssg_inputs_ready(constants_result: i32, tag_result: i32, video: bool) -> bool {
+    !video && constants_result == abi::RESULT_OK && tag_result == abi::RESULT_OK
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
@@ -2495,9 +2499,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         let camera = camera.planes_in_order();
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
+        let constants_result = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if constants_result != abi::RESULT_OK {
+            once!(warn, "frame generation: slSetConstants: {} ({constants_result})", abi::result_name(constants_result));
         }
         let mut resources = vec![
             (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
@@ -2546,9 +2550,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        // A movie plane was recorded for this present: the tags are kept in
-        // step, but generation must not interpolate the black bars.
-        if video { false } else { code == 0 }
+        // Tags alone do not make a frame eligible. Streamline also needs the
+        // camera constants, and a movie plane must not be interpolated.
+        dlssg_inputs_ready(constants_result, code, video)
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -3392,6 +3396,16 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlssg_requires_accepted_camera_constants_and_tags() {
+        let ok = abi::RESULT_OK;
+        let rejected = 21; // Streamline's invalid-parameter result.
+        assert!(dlssg_inputs_ready(ok, ok, false));
+        assert!(!dlssg_inputs_ready(rejected, ok, false));
+        assert!(!dlssg_inputs_ready(ok, rejected, false));
+        assert!(!dlssg_inputs_ready(ok, ok, true));
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
