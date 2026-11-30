@@ -36,11 +36,11 @@ param(
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
     # driver how many this card does and gives no more).
     [ValidateRange(2, 6)][int]$FrameGenX = 2,
-    # Frame generation made ready but off at the start, so that the F1 menu and the game's Settings turn it on,
-    # change it and turn it off while playing. Off, it stays dormant: not loaded in Streamline, our own swap chain,
-    # nothing of it in the presents. Not by default.
+    # (The default now; still taken, and it wins over -NoFrameGenReady.)
     [switch]$FrameGenReady,
-    # (The default now; still taken.)
+    # Frame generation not made ready: Streamline's and AMD's frame generation are not loaded, so the F1 menu can
+    # turn it on only for the next start. Made ready (the default) it stays dormant while off: our own swap chain,
+    # nothing of it in the presents, until the F1 menu turns it on while playing.
     [switch]$NoFrameGenReady,
     # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, or fsr (FSR 3
     # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
@@ -199,17 +199,20 @@ if ($Dlss -ne 'off' -and $upscaler -ne 'title') {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
-        # -FrameGenReady: made ready but off, dormant (not loaded in Streamline, our own swap chain, Reflex off:
-        # nothing of it runs) until the F1 menu turns it on while playing. The layer holds the card's memory back
-        # for it only while it runs (VICTORY_TEXTURE_ROOM_PERCENT, set, would hold textures under it all the while).
+        # Made ready at every start, on or off: off, frame generation stays dormant (not loaded in Streamline, our
+        # own swap chain, Reflex off: nothing of it runs) until the F1 menu turns it on while playing. The layer
+        # holds the card's memory back for it only while it runs (VICTORY_TEXTURE_ROOM_PERCENT, set, would hold
+        # textures under it all the while). -NoFrameGenReady: not loaded at all.
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
-        elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        elseif ($FrameGenReady -or -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
         # More than 2x from the start keeps the textures under 74 % of the budget all the while, the headroom
-        # multi frame generation was given before; the layer's own hold back is 80 %. Frame generation asked marks
-        # the texture line as the launcher's: where neither frame generation is available on this adapter, the
-        # layer keeps the textures under 80 % (a VICTORY_TEXTURE_ROOM_PERCENT given below takes the mark away).
+        # multi frame generation was given before; the layer's own hold back is 80 %. Frame generation asked for
+        # (-FrameGen or -FrameGenReady, not the default's readiness: the texture room of a start that never asks
+        # stays as it was) marks the texture line as the launcher's: where neither frame generation is available
+        # on this adapter, the layer keeps the textures under 80 % (a VICTORY_TEXTURE_ROOM_PERCENT given below
+        # takes the mark away).
         if ($FrameGen -and $timesWanted -gt 2) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '74' }
-        if ($settings.VICTORY_FRAMEGEN -eq '1') { $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1' }
+        if ($FrameGen -or $FrameGenReady) { $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1' }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
@@ -314,7 +317,7 @@ $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_CWD = $PWD.ProviderPath
-$settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
+$settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady) { ' -FrameGenReady' } elseif ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
 $victory = Join-Path $repo "target\$Build\victory.exe"

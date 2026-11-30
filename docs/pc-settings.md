@@ -501,10 +501,12 @@ applies, and asks the run for what it can take at once:
   asked of the next present: a level change on the kind that runs is only
   that present's options, while turning it on or off, or changing the
   kind, makes the swap chain again between two frames. A start with frame
-  generation on, or made ready for it (`victory play --framegen-ready`,
-  `play-foxhound.ps1 -FrameGenReady`), can turn it on while playing; ready
+  generation on, or made ready for it — what the launchers do at every
+  start with DLSS — can turn it on while playing; ready
   and off it stays dormant: DLSS-G unloaded in Streamline, our own swap
-  chain, Reflex off, nothing of it running. Other starts have none of it
+  chain, Reflex off, nothing of it running. Other starts (`victory play
+  --no-framegen-ready`, `play-foxhound.ps1 -NoFrameGenReady`, or without
+  DLSS) have none of it
   loaded, and the rows' choice then holds for the next start (the log says
   why). Turning it on first holds the textures under 80% of the card's
   memory and waits up to five seconds for that room (or 2 GiB free); a

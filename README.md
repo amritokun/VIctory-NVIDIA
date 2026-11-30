@@ -33,9 +33,9 @@
 - **F1 menu, FRAME GEN TYPE** (the game's Settings > DISPLAY, Frame Generation
   Type): AUTO (DLSS where the card has it, else FSR 3), DLSS, or FSR 3 (also on
   an RTX 40/50, if you prefer it). FRAME GENERATION (there, DLSS Frame
-  Generation) turns it on, changes it and turns it off while playing when it
-  was on at the start or made ready (`-FrameGenReady`, `victory.exe play
-  --framegen-ready`); otherwise from the next start.
+  Generation) turns it on, changes it and turns it off while playing (with
+  `-NoFrameGenReady` or `victory.exe play --no-framegen-ready`, from the next
+  start).
 - FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
   other than 1280x720; with DLSS off the start says what was turned off).
 - FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
@@ -394,9 +394,8 @@ speed, in the picture and in simply being able to play it:
 - **DLSS in place of the title's upscaler**, with its model and mode to choose.
 - **DLSS frame generation with up to six frames shown for each one rendered**
   (or AMD's FSR 3, 2x), turned on, changed and turned off while playing,
-  without a restart, once it was on at the start or made ready with
-  `-FrameGenReady` (foxhound's is 2x, set at the start); made ready, nothing of
-  it runs while it is off. By Streamline's own count it shows exactly 2, 4 and 6.
+  without a restart (foxhound's is 2x, set at the start); off, nothing of it
+  runs. By Streamline's own count it shows exactly 2, 4 and 6.
 - **Why frame generation showed nothing on a full 12 GB card**, found and
   fixed: the card's memory is now shared out so that it has room.
 - **The frame rate at the top left of the picture**: frames rendered a second
@@ -544,13 +543,13 @@ fork has always had; its options:
 
 | Option | What |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation off |
+| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off (nothing of it runs until F1 or the game's Settings turn it on) |
 | `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
 | `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-FrameGenReady` | frame generation made ready but off, so F1 and the game's Settings turn it on, change it and turn it off while playing (off, nothing of it runs); without it, turning it on there takes effect at the next start |
+| `-NoFrameGenReady` | frame generation not made ready: F1 and the game's Settings then turn it on only for the next start (`-FrameGenReady`, the default now, is still taken) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Preload` | every shader and the pipelines of earlier runs made before the game starts (once per build or driver; what is done is kept), with a progress window over the title's own splash screen: the step, how far it is, about how long is left, and Skip (or Esc) to start the game at once |
 | `-Splash <file or URL>` / `-NoPreloadWindow` | another picture behind the preload's window (a URL is fetched once into `%LOCALAPPDATA%\victory\splash`) / the preload's progress in the console only |

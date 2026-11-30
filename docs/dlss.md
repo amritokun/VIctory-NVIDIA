@@ -11,7 +11,8 @@ Two switches, both off by default:
   present. `VICTORY_FRAMEGEN_X=0` makes it ready but off: the F1 menu and the
   game's Settings rows turn it on, change it and turn it off while playing
   ([below](#turning-frame-generation-on-and-off-while-playing)); off, nothing of
-  it runs. The launchers make it ready with `--framegen-ready` (`-FrameGenReady`).
+  it runs. The launchers make it ready at every start with DLSS (not with
+  `--no-framegen-ready`, `-NoFrameGenReady`).
 
 Nothing NVIDIA ships is in this repository. The library is loaded at run time
 from a folder you name; if anything is missing (the folder, a signature, a
@@ -78,7 +79,7 @@ the logs and what to include.
 | Variable | Values | Default | What |
 |---|---|---|---|
 | `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
-| `VICTORY_FRAMEGEN` | `1` | off (the launchers: on with frame generation on, and with `--framegen-ready` at `VICTORY_FRAMEGEN_X=0`) | DLSS Frame Generation made ready (Streamline loads it at the start); needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
+| `VICTORY_FRAMEGEN` | `1` | off (the launchers: on with DLSS, at `VICTORY_FRAMEGEN_X=0` unless frame generation is on; not with `--no-framegen-ready`) | DLSS Frame Generation made ready (Streamline loads it at the start); needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
 | `VICTORY_FRAMEGEN_X` | `0`, `2` to `6` | `2` | frames shown for each one rendered at the start; `0`: off until a settings menu turns it on |
 | `VICTORY_MENU_FG_TYPE` | `auto`, `dlss`, `fsr`, `fsr4` | `auto` | which frame generation the start runs (the launchers set it from FRAME GEN TYPE): auto, DLSS Frame Generation where it runs, else AMD FSR 3 ([README](../README.md#frame-generation-what-your-card-supports)); `fsr4`, experimental FSR 4 with the PC FidelityFX upscaler in DLSS's place (`VICTORY_PC_FSR=1`, from the start only) |
 | `VICTORY_FRAMEGEN_SCRIPT` | `<seconds>:<times>[:<type>],...` | none | a check with nobody at the keys: that many seconds after the first present, frame generation is asked as a settings menu asks it, e.g. `250:2,330:4,410:0,470:2:fsr` |
@@ -221,12 +222,11 @@ DISPLAY rows DLSS Frame Generation and Frame Generation Type
 the kind that runs, or off) or `Failed` with a reason, and the F1 menu's lines
 under the two settings show it. A start can take it while playing when frame
 generation was loaded at the start (`VICTORY_FRAMEGEN=1`, or AMD's
-`VICTORY_FSR_FRAMEGEN=1`; with DLSS on, the launchers load both when frame
-generation is on from the start, or with `--framegen-ready` or
-`-FrameGenReady`); otherwise the reason says a restart is needed. FRAME GEN
-TYPE to or from experimental FSR 4 (`fsr4`: AMD's frame generation with the PC
-FidelityFX upscaler in DLSS's place, `VICTORY_PC_FSR=1`) applies at the next
-start.
+`VICTORY_FSR_FRAMEGEN=1`; with DLSS on, the launchers load both at every
+start, not with `--no-framegen-ready` or `-NoFrameGenReady`); otherwise the
+reason says a restart is needed. FRAME GEN TYPE to or from experimental FSR 4
+(`fsr4`: AMD's frame generation with the PC FidelityFX upscaler in DLSS's
+place, `VICTORY_PC_FSR=1`) applies at the next start.
 
 The request is applied at the next present, on the presenting thread, before
 anything of that present (`chain_due` at the top of `Host::present_planes`).
