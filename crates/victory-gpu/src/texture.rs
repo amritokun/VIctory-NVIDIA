@@ -2227,6 +2227,36 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     Some(s)
 }
 
+/// Top levels of the world's block-compressed textures left off the card
+/// (`VICTORY_TEXTURE_DROP_MIPS`, 0 to 3; 0, the default: none), by
+/// `crate::resource`'s `capped_world_mip`.
+pub(crate) fn drop_mips() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let drop = std::env::var("VICTORY_TEXTURE_DROP_MIPS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(3);
+        if drop > 0 {
+            tracing::info!(drop, "the world's block-compressed textures without their top levels (VICTORY_TEXTURE_DROP_MIPS)");
+        }
+        drop
+    })
+}
+
+/// The largest side the world's block-compressed textures keep on the card
+/// (`VICTORY_TEXTURE_MAX_DIM`, 128 or more; unset: no limit).
+pub(crate) fn max_dim() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_DIM").ok()?.trim().parse::<u32>().ok().filter(|&c| c >= 128)?;
+        tracing::info!(cap, "the world's block-compressed textures held to this side (VICTORY_TEXTURE_MAX_DIM)");
+        Some(cap)
+    })
+}
+
+/// The first of `levels` whose side, from `largest` at level 0, is `cap` or less.
+pub(crate) fn first_level_within(largest: u32, levels: u32, cap: u32) -> u32 {
+    (0..levels.min(32)).find(|&level| (largest >> level).max(1) <= cap).unwrap_or(levels.saturating_sub(1))
+}
+
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
@@ -2705,3 +2735,15 @@ mod allocation_costs {
         }
     }
 }
+
+#[cfg(test)]
+mod level_cap_tests {
+    #[test]
+    fn the_first_level_within_a_side() {
+        use super::first_level_within;
+        assert_eq!(first_level_within(2048, 12, 512), 2);
+        assert_eq!(first_level_within(512, 10, 512), 0);
+        assert_eq!(first_level_within(4096, 3, 128), 2);
+    }
+}
+

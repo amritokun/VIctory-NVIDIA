@@ -1351,6 +1351,54 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Whether `format` (the title's) is block-compressed (BC1 to BC7).
+#[cfg(windows)]
+fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether the world's render targets are made (280 MiB of host textures
+/// that are not copies of the title's own): before that, menus and loading
+/// screens, no texture is held to fewer levels ([`capped_world_mip`]).
+#[cfg(windows)]
+fn world_targets_active() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed)) >= 280 << 20
+}
+
+/// The first level a host copy of a texture of the world keeps, by
+/// `VICTORY_TEXTURE_DROP_MIPS` and `VICTORY_TEXTURE_MAX_DIM`
+/// ([`crate::texture::drop_mips`]): 0 (all of them) before the world's
+/// targets are made, and for textures that are not block-compressed, have
+/// fewer than four levels or a side that is not a power of two (the
+/// interface, menus, loading art). Ported from vix0e0e/VIctory-LITE
+/// (`capped_world_mip`, GPL-3.0-or-later), made there for 4 GB cards.
+///
+/// Each level dropped takes three quarters of such a texture's bytes off
+/// the card. For an 8 GB card whose budget other programs bring down to
+/// 4.9 GB (RTX 3070 Ti, 2026-11-30: the card 0.9 GB past it, the trees grey
+/// with the neutral stand-ins of textures given back), where the textures
+/// do not fit whole.
+#[cfg(windows)]
+fn capped_world_mip(desc: &ResourceDesc) -> u32 {
+    let (drop, max_dim) = (crate::texture::drop_mips(), crate::texture::max_dim());
+    if (drop == 0 && max_dim.is_none())
+        || !world_targets_active()
+        || !is_bc_format(desc.format)
+        || desc.mip_levels < 4
+        || !desc.width.is_power_of_two()
+        || !desc.height.is_power_of_two()
+    {
+        return 0;
+    }
+    let mut first = drop;
+    if let Some(cap) = max_dim {
+        let largest = (desc.width.min(u64::from(u32::MAX)) as u32).max(desc.height);
+        first = first.max(crate::texture::first_level_within(largest, u32::from(desc.mip_levels), cap));
+    }
+    first.min(u32::from(desc.mip_levels) - 1)
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
@@ -1434,6 +1482,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    let first = first.max(capped_world_mip(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -1758,8 +1807,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
+            let cap = capped_world_mip(&r.desc);
+            let first = match wanted.min(viewed) {
+                u32::MAX => cap,
+                f => f.max(cap),
+            };
+            if first != u32::MAX && first > 0 {
                 base = base_level(&r.desc, first);
             }
         }

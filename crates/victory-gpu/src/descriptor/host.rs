@@ -1965,18 +1965,22 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_DYNAMIC_SLOTS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
-    });
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        // A capped host (NVIDIA: 1,000,000 views): these come out of the
+        // title's slots. 2^18 ran out as a new area streamed in (upstream
+        // d7c2d8a7: up to 1,900 draws dropped in five seconds; on an RTX
+        // 3070 Ti 2,234 a frame by foliage, drawn white); 393,216 dropped none
+        // on the same walk, but leaves the title 606,783 of its slots where
+        // its highest seen here is about 720,000, so it is asked for:
+        // `VICTORY_DYNAMIC_SLOTS=393216`, up to half the heap; even, so
+        // dynamic pairs stay aligned.
+        return asked.map_or(DYNAMIC, |a| (a.clamp(DYNAMIC, null / 2) & !1).max(DYNAMIC));
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    null.saturating_sub(count).min(asked.unwrap_or(DYNAMIC << 2)).max(DYNAMIC)
 }
+
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
