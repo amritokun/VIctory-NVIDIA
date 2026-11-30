@@ -303,6 +303,13 @@ fn owner_of(name: &str) -> Owner {
 /// first cache's sets) and the layer's (the other's), where there are exactly
 /// two caches of the same size with six cores or more each (a two-CCD Ryzen
 /// without V-Cache). `None` elsewhere.
+///
+/// The first CCD because the title already pins its threads there: it sets
+/// hard affinities by processor number (its workers to 0-7, one thread to
+/// 13), which `VICTORY_TITLE_AFFINITY=fast` passes through in the host's own
+/// order where all cores are alike, and a hard affinity wins over selected
+/// CPU sets. Giving the title the other CCD moves the layer onto the cores
+/// the title is pinned to (+9.7 ms a frame on a 5900X).
 fn ccd_halves(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
     let [(first, a), (_, b)] = caches else { return None };
     if a != b {
@@ -332,7 +339,8 @@ fn ccd_halves(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Ve
 /// phases (v2026.11.29.05); with two other switches that turned out to do
 /// nothing, -4.3 ms ± 1.0 (v2026.11.29.03) and -3.3 ms ± 1.3 (v2026.11.29.05)
 /// over 63 neighbouring pairs each, a median of 72.5 -> 68.4 ms. The title on
-/// the second CCD instead was +9.7 ms ± 1.1: which die the title gets matters.
+/// the second CCD instead was +9.7 ms ± 1.1: the title's workers stay pinned
+/// to the first (see [`ccd_halves`]), so that moved the layer onto them.
 /// The title's own code was 63 % of its threads' time there, with ~9 of 24
 /// logical processors busy; the layer's ~70 threads (copies, list
 /// translation, landings) shared its cores (SMT) and its L3.
