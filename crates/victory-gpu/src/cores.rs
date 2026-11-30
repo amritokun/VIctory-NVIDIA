@@ -169,6 +169,7 @@ pub(crate) fn place_process() {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
             carve_submit_core_alone();
+            split_ccds();
             return;
         };
         let sets = cpu_sets();
@@ -275,6 +276,200 @@ fn carve_submit_core_alone() {
 
 /// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
 static SUBMIT_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whose a thread is, by its name, for [`split_ccds`]: the layer's own
+/// (`victory-*`, DirectStorage's workers), the runtime's background compiles
+/// (left where they are), or the title's (no name, or `title-main`; also the
+/// driver's and the system's unnamed workers, which do little).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owner {
+    Layer,
+    Compiles,
+    Title,
+}
+
+fn owner_of(name: &str) -> Owner {
+    if name.starts_with("D3D") && name.to_lowercase().contains("background") {
+        Owner::Compiles
+    } else if name.starts_with("victory") || name.starts_with("dstorage") {
+        Owner::Layer
+    } else {
+        Owner::Title
+    }
+}
+
+/// Of `sets` (id, class, logical processor, core index) and the last-level
+/// caches `caches` (mask of logical processors, bytes): the title's part (the
+/// first cache's sets) and the layer's (the other's), where there are exactly
+/// two caches of the same size with six cores or more each (a two-CCD Ryzen
+/// without V-Cache). `None` elsewhere.
+///
+/// The first CCD because the title already pins its threads there: it sets
+/// hard affinities by processor number (its workers to 0-7, one thread to
+/// 13), which `VICTORY_TITLE_AFFINITY=fast` passes through in the host's own
+/// order where all cores are alike, and a hard affinity wins over selected
+/// CPU sets. Giving the title the other CCD moves the layer onto the cores
+/// the title is pinned to (+9.7 ms a frame on a 5900X).
+fn ccd_halves(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let [(first, a), (_, b)] = caches else { return None };
+    if a != b {
+        return None;
+    }
+    let in_first = |lp: u8| u32::from(lp) < usize::BITS && first >> lp & 1 != 0;
+    let title: Vec<u32> = sets.iter().filter(|s| in_first(s.2)).map(|s| s.0).collect();
+    let layer: Vec<u32> = sets.iter().filter(|s| !in_first(s.2)).map(|s| s.0).collect();
+    let cores = |part: &[u32]| {
+        let mut c: Vec<u8> = sets.iter().filter(|s| part.contains(&s.0)).map(|s| s.3).collect();
+        c.sort_unstable();
+        c.dedup();
+        c.len()
+    };
+    (cores(&title) >= 6 && cores(&layer) >= 6).then_some((title, layer))
+}
+
+/// `VICTORY_SPLIT_CCD=1` (off unless asked for; `VICTORY_AB` can flip it): on
+/// a two-CCD Ryzen without V-Cache ([`ccd_halves`]), the title's threads are
+/// kept on the first CCD and the layer's on the second, looked at again every
+/// second (new threads come); off, every thread may run anywhere again.
+///
+/// Measured on a Ryzen 9 5900X (two CCDs, 32 MB L3 each, one memory channel)
+/// with an RTX 5060 8 GB, Series S, DLSS Performance (2026-11-29, `VICTORY_AB`
+/// with 15 s phases, unattended with a `VICTORY_INPUT_REPLAY` pad tape, the
+/// draw count regressed out): -3.7 ms ± 0.6 a frame on its own over 64
+/// phases (v2026.11.29.05); with two other switches that turned out to do
+/// nothing, -4.3 ms ± 1.0 (v2026.11.29.03) and -3.3 ms ± 1.3 (v2026.11.29.05)
+/// over 63 neighbouring pairs each, a median of 72.5 -> 68.4 ms. The title on
+/// the second CCD instead was +9.7 ms ± 1.1: the title's workers stay pinned
+/// to the first (see [`ccd_halves`]), so that moved the layer onto them.
+/// The title's own code was 63 % of its threads' time there, with ~9 of 24
+/// logical processors busy; the layer's ~70 threads (copies, list
+/// translation, landings) shared its cores (SMT) and its L3.
+/// `VICTORY_CACHE_CORES` covers parts with V-Cache on one half only.
+fn split_ccds() {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let asked = std::env::var_os("VICTORY_SPLIT_CCD").is_some_and(|v| v == "1") || crate::ab::bit("VICTORY_SPLIT_CCD").is_some();
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    let asked = std::env::var_os("VICTORY_SPLIT_CCD").is_some_and(|v| v == "1");
+    if !asked {
+        return;
+    }
+    let Some((title, layer)) = ccd_halves(&cpu_sets(), &last_level_caches()) else {
+        tracing::info!("VICTORY_SPLIT_CCD: not two like CCDs of six cores or more here; threads are left as they are");
+        return;
+    };
+    let watch = std::thread::Builder::new().name("victory-ccd".to_owned()).spawn(move || {
+        use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
+        let mut was = None;
+        loop {
+            let on = crate::asked_for!("VICTORY_SPLIT_CCD");
+            let (mut t, mut l) = (0usize, 0usize);
+            for_threads(|thread, name| {
+                let owner = owner_of(name);
+                let to: &[u32] = match (on, owner) {
+                    (_, Owner::Compiles) => return false,
+                    (false, _) => &[],
+                    (true, Owner::Title) => &title,
+                    (true, Owner::Layer) => &layer,
+                };
+                // SAFETY: a thread handle of this process opened with set rights; no sets: any processor.
+                let done = unsafe { SetThreadSelectedCpuSets(thread, to.as_ptr(), to.len() as u32) != 0 };
+                if owner == Owner::Title {
+                    t += usize::from(done);
+                } else {
+                    l += usize::from(done);
+                }
+                done
+            });
+            if was != Some(on) {
+                tracing::info!(on, title_threads = t, layer_threads = l, "VICTORY_SPLIT_CCD: the title's threads on the first CCD, the layer's on the second");
+                was = Some(on);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+    if let Err(error) = watch {
+        tracing::warn!(%error, "VICTORY_SPLIT_CCD: no watcher, threads are left as they are");
+    }
+}
+
+/// Calls `f` with a handle (query and set rights) and the name of each of
+/// this process's threads; how many `f` answered true for.
+fn for_threads(mut f: impl FnMut(windows_sys::Win32::Foundation::HANDLE, &str) -> bool) -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+        THREAD_SET_LIMITED_INFORMATION,
+    };
+    let mut done = 0;
+    // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            let thread = if entry.th32OwnerProcessID == own {
+                OpenThread(
+                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                )
+            } else {
+                std::ptr::null_mut()
+            };
+            if !thread.is_null() {
+                let mut name = std::ptr::null_mut();
+                let text = if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                    let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                    LocalFree(name.cast());
+                    text
+                } else {
+                    String::new()
+                };
+                done += usize::from(f(thread, &text));
+                CloseHandle(thread);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    done
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{Owner, ccd_halves, owner_of};
+
+    /// (id, class, logical processor, core index) for `cores` cores with SMT.
+    fn smt(cores: u8) -> Vec<(u32, u8, u8, u8)> {
+        (0..cores * 2).map(|lp| (256 + u32::from(lp), 0, lp, lp / 2)).collect()
+    }
+
+    #[test]
+    fn a_two_ccd_ryzen_splits_into_the_title_ccd_and_the_layer_ccd() {
+        // 5900X: 12 cores, 24 logical, L3 0 over logical 0-11, L3 1 over 12-23.
+        let caches = [(0x000fff, 32 << 20), (0xfff000, 32 << 20)];
+        let (title, layer) = ccd_halves(&smt(12), &caches).expect("two like CCDs");
+        assert_eq!(title, (256..256 + 12).collect::<Vec<u32>>());
+        assert_eq!(layer, (256 + 12..256 + 24).collect::<Vec<u32>>());
+        // A V-Cache part (unlike caches), small parts and one cache are not split.
+        assert!(ccd_halves(&smt(16), &[(0xffff, 96 << 20), (0xffff_0000, 32 << 20)]).is_none());
+        assert!(ccd_halves(&smt(8), &[(0x00ff, 16 << 20), (0xff00, 16 << 20)]).is_none());
+        assert!(ccd_halves(&smt(12), &[(0xff_ffff, 64 << 20)]).is_none());
+        assert_eq!(owner_of("victory-list-3"), Owner::Layer);
+        assert_eq!(owner_of("dstorage 22"), Owner::Layer);
+        assert_eq!(owner_of("D3D Background Thread 2"), Owner::Compiles);
+        assert_eq!(owner_of(""), Owner::Title);
+        assert_eq!(owner_of("title-main"), Owner::Title);
+    }
+}
 
 /// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
 /// made or loaded) on the other half too: as threads of the process they take its default sets.
