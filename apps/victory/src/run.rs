@@ -83,7 +83,12 @@ fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
         .filter(|p| is_rpf(p) && p.is_file())
         .filter(|p| {
             let mut magic = [0; 4];
-            !std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok_and(|()| magic == *b"9FPR")
+            !std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok_and(|()| {
+                // macOS gives AppleDouble metadata the data file's extension (RFC 1740, Appendix B).
+                let apple_double = magic == [0x00, 0x05, 0x16, 0x07]
+                    && p.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"));
+                magic == *b"9FPR" || apple_double
+            })
         })
         .collect();
     damaged.sort();
@@ -1359,6 +1364,26 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod startup_archive_tests {
+    #[test]
+    fn apple_double_sidecars_do_not_block_a_valid_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let pack = dir.join("pack/story");
+        std::fs::create_dir_all(&pack).unwrap();
+        let header = [0, 5, 0x16, 7, 0, 2, 0, 0];
+        std::fs::write(dir.join("levels.rpf"), b"9FPR").unwrap();
+        std::fs::write(pack.join("maps.RPF"), b"9FPR").unwrap();
+        std::fs::write(dir.join("._levels.rpf"), header).unwrap();
+        std::fs::write(pack.join("._maps.RPF"), header).unwrap();
+        assert_eq!(super::damaged_archives(dir), Vec::<std::path::PathBuf>::new());
+
+        let bad_sidecar_name = pack.join("._unknown.rpf");
+        let bad_archive = dir.join("levels.rpf");
+        std::fs::write(&bad_sidecar_name, b"NOPE").unwrap();
+        std::fs::write(&bad_archive, header).unwrap();
+        assert_eq!(super::damaged_archives(dir), [bad_archive, bad_sidecar_name]);
+    }
+
     /// Series 1.0.2.1 is known with its startup archive, which is checked before the title
     /// runs: an RPF9 one passes; another file, one too short and none at all are named.
     #[test]
