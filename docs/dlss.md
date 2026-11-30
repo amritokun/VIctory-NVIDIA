@@ -6,8 +6,13 @@ Two switches, both off by default:
   (its `ffxDispatch`), from the same colour, depth, motion vectors, exposure and
   reactive mask into the same output, at the same place of the title's command
   list.
-- `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present, from the depth
-  and motion vectors of the last upscaling submitted before the present.
+- `VICTORY_FRAMEGEN=1`: DLSS Frame Generation on our present (2x to 6x), from
+  the depth and motion vectors of the last upscaling submitted before the
+  present. `VICTORY_FRAMEGEN_X=0` makes it ready but off: the F1 menu and the
+  game's Settings rows turn it on, change it and turn it off while playing
+  ([below](#turning-frame-generation-on-and-off-while-playing)); off, nothing of
+  it runs. The launchers make it ready at every start with DLSS (not with
+  `--no-framegen-ready`, `-NoFrameGenReady`).
 
 Nothing NVIDIA ships is in this repository. The library is loaded at run time
 from a folder you name; if anything is missing (the folder, a signature, a
@@ -74,9 +79,12 @@ the logs and what to include.
 | Variable | Values | Default | What |
 |---|---|---|---|
 | `VICTORY_DLSS` | `1` | off | DLSS in place of the title's FidelityFX upscaling |
-| `VICTORY_FRAMEGEN` | `1` | off | DLSS Frame Generation on our present; needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
+| `VICTORY_FRAMEGEN` | `1` | off (the launchers: on with DLSS, at `VICTORY_FRAMEGEN_X=0` unless frame generation is on; not with `--no-framegen-ready`) | DLSS Frame Generation made ready (Streamline loads it at the start); needs `VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1` (the line of submissions) |
+| `VICTORY_FRAMEGEN_X` | `0`, `2` to `6` | `2` | frames shown for each one rendered at the start; `0`: off until a settings menu turns it on |
+| `VICTORY_MENU_FG_TYPE` | `auto`, `dlss`, `fsr`, `fsr4` | `auto` | which frame generation the start runs (the launchers set it from FRAME GEN TYPE): auto, DLSS Frame Generation where it runs, else AMD FSR 3 ([README](../README.md#frame-generation-what-your-card-supports)); `fsr4`, experimental FSR 4 with the PC FidelityFX upscaler in DLSS's place (`VICTORY_PC_FSR=1`, from the start only) |
+| `VICTORY_FRAMEGEN_SCRIPT` | `<seconds>:<times>[:<type>],...` | none | a check with nobody at the keys: that many seconds after the first present, frame generation is asked as a settings menu asks it, e.g. `250:2,330:4,410:0,470:2:fsr` |
 | `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance` | `quality` (`dlaa` with frame generation alone) | the scene's size: 1, 2/3, 0.58, 1/2, 1/3 of the output; the DLSS mode follows the sizes the title then passes |
-| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default |
+| `VICTORY_DLSS_PRESET` | `default`, `auto`, `j`, `k`, `l`, `m` (`e`, `f` deprecated) | `default` | the DLSS model: one letter for every mode, or `auto` for what NVIDIA's own override recommends per mode (`m` at performance, `l` at ultra performance, `k` elsewhere). `m`/`l` cost extra tensor work without native FP8 (RTX 20 and 30), so `default` stays the shipped default. The game's Settings > DISPLAY DLSS Model row changes it while playing ([pc-settings.md](pc-settings.md#the-launchers-rows)) |
 | `VICTORY_STREAMLINE_DIR` | a folder | see above | where `sl.interposer.dll` and the rest are |
 | `VICTORY_STREAMLINE_LOG` | a folder | none | Streamline's own log files there, verbose |
 | `VICTORY_DLSS_JITTER` | `x,y` | `1,1` | multipliers for the jitter DLSS is given (`-1,1` flips x) |
@@ -139,22 +147,25 @@ origin. DLSS Super Resolution reads none of the matrices; frame generation may.
 **Frame generation.** Streamline is used with manual hooking: nothing of D3D12
 or DXGI is hooked globally. The host device is handed over (`slSetD3DDevice`);
 the direct queue is made through Streamline's device proxy (the native queue
-behind it runs everything); our swap chain is made through its factory proxy
-on the queue proxy. A list that recorded an upscaling is noted; when it is
+behind it runs everything). While frame generation runs, our swap chain is
+made through Streamline's factory proxy on the queue proxy, with the feature
+loaded and Reflex low latency on; while it is off, the feature is unloaded
+(`slSetFeatureLoaded`), Reflex is off and the swap chain is our own (see the
+next section). A list that recorded an upscaling is noted; when it is
 submitted, its depth and motion vectors become the latest. Each present (on
 the line's thread, `VICTORY_THIN=1`) then gets a frame token of the title's
 frame number, the latency markers (simulation, render submit, present), the
 constants and the depth and motion-vector tags in the states the submissions
 left them in (viewport 0), and frame generation is switched on; a present
 without a new upscaling (menus, loads) switches it off and clears the tags.
-Reflex low latency is on while frame generation is asked for (it needs it),
-and off while it is ready but off: its pacing put the submitting thread to
-sleep in the present, with the card idle behind it (first boat mission, RTX
-4080, 4K with DLSS Performance, frame generation ready but off: 25.0 frames a
-second with Reflex on, 26.8 with it off, three runs each); `slReflexSleep` is
-not called. On Series S, whose interface is a second plane, the scene plane is
-the colour without the interface and the interface plane its colour and alpha
-(premultiplied, as our composer blends them).
+Reflex low latency is on only while frame generation runs (it needs it): ready
+but off, its pacing put the submitting thread to sleep in the present, with the
+card idle behind it (first boat mission, RTX 4080, 4K with DLSS Performance,
+frame generation ready but off: 25.0 frames a second with Reflex on, 26.8 with
+it off, three runs each); `slReflexSleep` is not called. On Series S, whose
+interface is a second plane, the scene plane is the colour without the
+interface and the interface plane its colour and alpha (premultiplied, as our
+composer blends them).
 
 **The colour without the interface on Series X.** There the title keeps the
 interface in a target of its own (3840x2160, RGBA8, with its own depth) and
@@ -200,15 +211,110 @@ upscalings and stays off, and on Series S keeps the scene at 1280x720 unless
 the mode is `dlaa` (an `upscaling` line at the start says which). The same
 holds for `VICTORY_FSR_PATH=1`. Use both switches on Series X.
 
+## Turning frame generation on and off while playing
+
+The F1 menu's FRAME GENERATION and FRAME GEN TYPE, the game's own Settings >
+DISPLAY rows DLSS Frame Generation and Frame Generation Type
+([pc-settings.md](pc-settings.md#the-launchers-rows)) and
+`VICTORY_FRAMEGEN_SCRIPT` all ask the same thing,
+`crate::streamline::request_framegen(times, kind)`, which never waits:
+`framegen_status()` then says `Pending`, `Applied` (the amount the card gives,
+the kind that runs, or off) or `Failed` with a reason, and the F1 menu's lines
+under the two settings show it. A start can take it while playing when frame
+generation was loaded at the start (`VICTORY_FRAMEGEN=1`, or AMD's
+`VICTORY_FSR_FRAMEGEN=1`; with DLSS on, the launchers load both at every
+start, not with `--no-framegen-ready` or `-NoFrameGenReady`); otherwise the
+reason says a restart is needed. FRAME GEN TYPE to or from experimental FSR 4
+(`fsr4`: AMD's frame generation with the PC FidelityFX upscaler in DLSS's
+place, `VICTORY_PC_FSR=1`) applies at the next start.
+
+The request is applied at the next present, on the presenting thread, before
+anything of that present (`chain_due` at the top of `Host::present_planes`).
+Another amount of the frame generation that runs is only the next present's
+options. On, off, or the other kind makes our swap chain again, as Streamline's
+guide asks (DLSS-G guide, section 18: "the swap chain must be torn down and
+recreated every time DLSS-G is switched on or off"): everything sent is waited
+for (presents in the air hold the buffers); frame generation is turned off on
+the old swap chain (DLSS: its options off, then Reflex off; FSR 3: its context
+goes once its presents ran); the old swap chain goes (a window has one at a
+time), and with it what frame generation held (DLSS: `slFreeResources`, then
+the feature is unloaded; FSR 3: its swap chain context, the last reference to
+the frame interpolation swap chain); then the new one is made for that frame's
+size: DLSS's through the factory proxy with the feature loaded and Reflex on,
+FSR 3's by FidelityFX, or our own (with the Triple Buffering row's buffers).
+Everything else of the presenter stays (the F1 menu, the F3 panel, the frame
+meter). A frame of frame generation that cannot be made gives our own, off,
+with the reason.
+
+**The title's device reset.** A change of Resolution or of a stock graphics
+setting in the game's own Settings resets the title's graphics device: it
+destroys its upscaler and makes it again (VSync, Refresh Rate, Window Mode and
+Triple Buffering do not: VIctory keeps those rows, see
+[pc-settings.md](pc-settings.md#when-a-change-applies)). Streamline's guide
+requires DLSS-G off across such a change (DLSS-G guide, section 12): "when the
+host is changing resolution, switching between full-screen and windowed mode,
+or performing any other operation that could cause `SwapChain::Present` to
+deadlock, DLSS-G must be turned off using the `sl::DLSSGOptions::mode` field".
+So when the title destroys its upscaler (`ffxDestroyContext`,
+`streamline::upscaler_destroyed`), what was sent runs, and frame generation's
+swap chain, DLSS's or FSR 3's, is made our own again as for a change of it,
+frame generation off; none of frame generation's is made, and anything asked
+waits, until the title upscales again. Then frame generation is asked again as
+it was, and its swap chain comes back at one of the next presents once the card
+has room for it (below).
+
+**VSync.** DLSS Frame Generation's swap chain takes a sync interval of 0 or 1
+(DLSS-G guide, section 22: a larger one as 1, with a warning), and 1 only where
+its build says VSync runs with it (`bIsVsyncSupportAvailable`, read with its
+state after each present with it on; until then, and without it, presents
+through it are shown at once). So the VSync row's every second refresh is every
+refresh there.
+
+**Memory.** Turned on, frame generation takes 1.5 to 2 GB of the card's
+memory, which the textures otherwise fill up to 90 % of its budget or more (a
+12 GB card then had no room and showed no generated frame). While it runs or
+is about to, the textures are held under 80 % of the budget
+(`resource::hold_back_for_framegen`): the sweep lets those idle for a while go
+down to that line, and no new host copy goes over it. Asked on, frame
+generation waits for that room (or 2 GiB of the budget free), a present at a
+time, up to 5 s; then it is refused ("not enough video memory for it: restart
+with it on"). Off, the line is back where it was.
+
+**Off, nothing of it runs.** Made ready but off, frame generation used to run
+through Streamline's swap chain with Reflex low latency on, which held some
+PCs at a flat 14 fps (#515, #574): Reflex's pacing slept in the present on the
+thread that feeds the card (an RTX 4070: 43 ms of a 71 ms frame in the present,
+25 fps without it, #250), and Streamline's swap chain renders off-screen,
+copies to the back buffer and synchronizes our queue with a queue of its own
+that presents, even while frame generation is off (DLSS-G guide, section 18).
+Now, off, the feature is unloaded, Reflex is off, the swap chain is our own and
+nothing is tagged, marked or copied for it: our submissions go to the native
+queue and our presents to our own swap chain, as in a start without it.
+
 ## Log lines
 
 At start: `Streamline: DLSS Super Resolution is supported on this GPU`
 (requirements), `Streamline loaded (manual hooking, no downloads)`, the `display`
 line with `through the title's FidelityFX path`. At the device: `Streamline: DLSS
 Super Resolution loaded streamline=… ngx=…` (and frame generation, Reflex),
-`the direct queue was made through the device proxy`, `our swap chain is
-Streamline's proxy`. At the title: `FidelityFX: the title's import goes through
-ours`, `FidelityFX: the title made its upscaler` (flags, sizes), `FidelityFX:
+`the direct queue was made through the device proxy`; then, with frame
+generation on from the start, `Streamline: Reflex low latency (needed by frame
+generation, only while it runs) on=true` and `frame generation: our swap chain
+is Streamline's proxy: DLSS Frame Generation runs on its presents`; ready but
+off, `Streamline: DLSS Frame Generation unloaded: nothing of it runs until it
+is turned on` and `frame generation: our swap chain is our own (frame
+generation off)`. A change while playing: `frame generation asked (applied at
+the next presents) times=… kind=…`; then, for another swap chain, `Streamline:
+DLSS Frame Generation loaded for its swap chain` when it is turned on, or `DLSS
+Frame Generation: its resources let go with its swap chain` and `… unloaded …`
+when it goes, and `frame generation: our swap chain was made again frame=…
+was=… now=…`; or `frame generation not changed why=…`. At the title's device
+reset: `frame generation: the title resets its graphics device (its upscaler
+went): …`, the swap chain made again `was=Dlss now=Plain`, and once the title
+upscales again `frame generation: the title upscales again after its device
+reset: it is asked again times=… kind=…`. At the title:
+`FidelityFX: the title's import goes through ours`, `FidelityFX: the title
+made its upscaler` (flags, sizes), `FidelityFX:
 the title's first upscale dispatch` (every field), `DLSS: upscaling recorded in
 place of the title's FidelityFX` (render and output sizes, DLSS mode, optimal
 size, formats; again when they change). Every second: `DLSS per frame: …
@@ -226,8 +332,11 @@ motion-vector scale, `interface_plane`, `interface_free_copy`); `video memory
 as the system counts it, right before the first present with frame generation
 on` and `… 240 presents with frame generation on later`; `DLSS Frame
 Generation status changed` (anything but 0 is a fault); `DLSS Frame Generation:
-a present failed hresult=…`. Series X: `DLSS Frame Generation: the colour
-without the interface is copied in front of the title's interface composite
+slDLSSGGetState after the present` (the first four and every 120th: frames
+shown, the most it generates, `vsync`: whether VSync runs with it);
+`DLSS Frame Generation: a present failed hresult=…`. Series X: `DLSS Frame
+Generation: the colour without the interface is copied in front of the
+title's interface composite
 (first time)` (size, format, pipeline), `DLSS Frame Generation: this pipeline
 draws into the texture the title presents` (once per pipeline), and every ten
 frame-rate lines `DLSS Frame Generation, colour without the interface, last ten
@@ -248,10 +357,10 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
    (Fewer than 360 shown, 291 in one run of 2026-11-27, when the PC is busy:
    frame generation drops a generated frame that comes too late.)
 2. It started: `Streamline loaded … dlss=true framegen=true`, `Streamline: DLSS
-   Frame Generation loaded`, `Streamline: Reflex low latency … on=true code=0`,
-   `the direct queue was made through the device proxy`, `our swap chain is
-   Streamline's proxy`. `frame generation stays off` or `not running (see
-   above)` anywhere: it does not run; the line before says why.
+   Frame Generation loaded`, `the direct queue was made through the device
+   proxy`, `Streamline: Reflex low latency … on=true code=0`, `our swap chain is
+   Streamline's proxy`. `frame generation not changed` or `frame generation
+   stays off` anywhere: it does not run; the line says why.
 3. It switched on in the world: `DLSS Frame Generation switched … on=true
    code=0` at the first frame with an upscaling, then `first frame with depth
    and motion vectors tagged` with `near=0.15 far=10000`, `depth_inverted=true`,
@@ -382,6 +491,12 @@ focus.
   Where the title leaves through the C runtime's exit with frame generation
   on, the process may fail fast at its very end as the check did without its
   shutdown (exit code 0xC0000409): no fault of the run before it.
+- Turning frame generation on or off while playing (or to the other kind)
+  holds that frame for the card to run what was sent and for a new swap chain;
+  the first frames after it have no generated frames until an upscaling is
+  tagged. Turned on in the first run of a new `victory.exe`, it may sit at 14
+  fps as a start with it on did before the warm-up restart (which only a start
+  with it on gets).
 
 Credits: the FidelityFX description layouts and the image patch of the
 FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).

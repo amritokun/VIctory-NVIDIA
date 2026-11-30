@@ -5,11 +5,14 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`pad`]: the keys of the keyboard's stand-in gamepad.
+//! * [`settings`]: the text IDs, typed choices and stock-row English of the
+//!   native Settings menu.
 
 pub mod config;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod settings;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

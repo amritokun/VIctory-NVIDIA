@@ -2568,8 +2568,10 @@ fn face_headroom_bytes() -> u64 {
 
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it. An automatic frame-generation setting without an
-/// available backend caps this at 80 % to leave more room for other GPU work.
+/// [`line_for`] it. Frame generation the launcher asked for without a line of its own
+/// (`VICTORY_FRAMEGEN_ROOM_RESERVE`) and without an available backend caps this at 80 % to
+/// leave more room for other GPU work; while frame generation runs or is about to, no more than
+/// [`FRAMEGEN_ROOM_PERCENT`] of it ([`hold_back_for_framegen`]).
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2579,7 +2581,12 @@ pub(crate) fn room_line(budget: u64) -> u64 {
         None
     };
     let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    let line = room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available());
+    if FRAMEGEN_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        line.min(budget / 100 * FRAMEGEN_ROOM_PERCENT)
+    } else {
+        line
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -2588,6 +2595,32 @@ fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, fram
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
     percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
+}
+
+/// The share of the card's budget the textures stay under while frame
+/// generation runs: it takes 1.5 to 2 GB, which the textures otherwise fill
+/// (on a 12 GB card it then had no room and showed no generated frame); a
+/// fifth of the budget is left to it.
+#[cfg(windows)]
+const FRAMEGEN_ROOM_PERCENT: u64 = 80;
+
+#[cfg(windows)]
+static FRAMEGEN_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frame generation runs or is about to (`on`), or is off: the textures' line
+/// ([`room_line`]) is held at [`FRAMEGEN_ROOM_PERCENT`] of the budget, or
+/// back where it was. Held, the sweep lets textures idle for a while go down
+/// to it ([`let_go_idle`]) and no new host copies go over it.
+#[cfg(windows)]
+pub(crate) fn hold_back_for_framegen(on: bool) {
+    if FRAMEGEN_HELD.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        tracing::info!(
+            on,
+            percent = FRAMEGEN_ROOM_PERCENT,
+            "textures: the card's memory {} frame generation",
+            if on { "held back for" } else { "no longer held back for" }
+        );
+    }
 }
 
 /// The budget less what is left free for the host's own needs that are

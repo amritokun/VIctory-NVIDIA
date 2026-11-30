@@ -31,6 +31,8 @@ mod cardmeter;
 #[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
+pub mod settings_accept;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -44,6 +46,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+pub mod display_settings;
+#[cfg(windows)]
 mod draw;
 #[cfg(windows)]
 pub mod dxr;
@@ -56,6 +60,8 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod gpudetile;
+#[cfg(windows)]
+pub mod graphics_choices;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
@@ -100,8 +106,16 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+pub(crate) mod launcher_settings;
 pub mod list;
 pub mod object;
+#[cfg(windows)]
+pub mod pc_rows;
+#[cfg(windows)]
+pub mod pc_text;
+#[cfg(windows)]
+pub mod stock_rows;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
@@ -168,6 +182,8 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+pub mod window_mode;
 
 #[cfg(windows)]
 pub use host::on_failure;

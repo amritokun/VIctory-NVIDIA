@@ -703,9 +703,9 @@ fn default_window_card_percent(budget: u64) -> u64 {
 /// line windows had before. A line of 89 % with nothing kept takes the room
 /// of the targets the world makes in its first frame, which are made with
 /// no room test; once they are made and that room is given up, windows have
-/// all of it. The cap keeps what play leaves free for frame generation
-/// (`VICTORY_TEXTURE_ROOM_PERCENT` 86 or 80, 1.5 to 2 GB) free of windows
-/// too.
+/// all of it. The cap keeps what frame generation is left while it runs (a
+/// fifth of the budget, 1.5 to 2 GB: `resource::hold_back_for_framegen`)
+/// free of windows too.
 fn window_line(budget: u64, percent: u64, kept: u64, cap: u64) -> u64 {
     let share = |percent: u64| budget / 100 * percent;
     share(percent).saturating_sub(kept).min(cap).max(share(percent.min(80)))

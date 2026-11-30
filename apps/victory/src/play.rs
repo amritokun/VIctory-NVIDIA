@@ -34,6 +34,8 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use victory_core::settings::Choice;
+use victory_gpu::graphics_choices::{self as choices, GraphicsUpscaler};
 
 /// The title's executable, looked for beside this program.
 const GAME: &str = "game_scarlett_master.exe";
@@ -206,16 +208,17 @@ pub(crate) struct Play {
     #[arg(long, default_value = "quality", value_parser = DLSS_MODES)]
     dlss: String,
     /// DLSS frame generation on from the start: frames shown for each one
-    /// rendered, 2 to 6. Without it, it is off (see `--framegen-ready`).
+    /// rendered, 2 to 6. Without it, it is off, and the settings menus turn it
+    /// on while playing (see `--no-framegen-ready`).
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..=6))]
     framegen: Option<u32>,
-    /// Frame generation made ready but off at the start, so that the F1 menu
-    /// switches it while playing. Not by default: ready but off, frames go
-    /// through Streamline's swap chain, which held an RTX 5070 Ti's first
-    /// playable part at 14 a second (20 without).
+    /// (The default now; still taken, and it wins over `--no-framegen-ready`.)
     #[arg(long)]
     framegen_ready: bool,
-    /// (The default now; still taken.)
+    /// Frame generation not made ready: Streamline's and AMD's frame
+    /// generation are not loaded, so the settings menus can turn it on only
+    /// for the next start. Made ready (the default) it stays dormant while
+    /// off: our own swap chain, nothing of it in the presents.
     #[arg(long)]
     no_framegen_ready: bool,
     /// Which frame generation: auto (DLSS frame generation where the card has
@@ -331,8 +334,9 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names.
-fn home() -> Result<PathBuf> {
+/// `%LOCALAPPDATA%\victory`, or the folder `VICTORY_HOME` names. (`run`
+/// keeps the game's Settings rows' file there, `pc_settings::FILE`.)
+pub(crate) fn home() -> Result<PathBuf> {
     if let Some(home) = victory_core::config::home_override() {
         return Ok(home);
     }
@@ -412,8 +416,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+    let saved_dlss = saved(choices::DLSS).filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
+    // The Upscaler row (the game's Settings > Display > Upscaling, and the launcher's own menu;
+    // `VICTORY_MENU_UPSCALER`): Auto is the DLSS line's mode, as before; DLSS runs DLSS, and where the
+    // DLSS line leaves it off, quality; Title leaves the game's own upscaler in control: no DLSS, no
+    // Streamline, and frame generation is not prepared (it has no upscaler to run against). Anything
+    // else the file holds is Auto.
+    let upscaler = GraphicsUpscaler::from_stored(saved(choices::UPSCALER).unwrap_or_default())
+        .unwrap_or_default();
+    if upscaler == GraphicsUpscaler::Dlss && dlss == "off" {
+        dlss = "quality";
+    }
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
     let s_res = saved("VICTORY_MENU_S_RES")
@@ -456,48 +470,54 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         set("VICTORY_PC_FSR", "1");
         set("VICTORY_DLSS_MODE", "quality");
     }
-    if !pc_fsr && dlss != "off"
+    if !pc_fsr && choices::dlss_selected(upscaler.stored().unwrap_or_default(), dlss)
         && let Some(dir) = streamline
     {
         dlss_on = true;
         set("VICTORY_DLSS", "1");
         set("VICTORY_DLSS_MODE", dlss);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
+        // Frame generation is made ready at every start with DLSS: off, it stays dormant (not
+        // loaded in Streamline, our own swap chain, Reflex off: nothing of it runs, the cost of
+        // #515 and #574) until a settings menu turns it on while playing. The layer holds the
+        // card's memory back for it only while it runs (no VICTORY_TEXTURE_ROOM_PERCENT here: set,
+        // it would hold textures under it all the while). `--no-framegen-ready`: not loaded at all.
         if framegen {
             framegen_x = Some(times);
-        } else if o.framegen_ready && !o.no_framegen_ready {
+        } else if o.framegen_ready || !o.no_framegen_ready {
             framegen_x = Some(0); // ready, off
         }
         if let Some(x) = framegen_x {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
-            set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
         }
     }
-    // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
-    // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
-    // The layer checks the files and the card and says at the start what runs and why not.
-    // Only with DLSS upscaling on (not DLAA, which runs at native resolution): it never runs
-    // without DLSS's upscaling, and made ready without it (the
+    // AMD FSR 3 frame generation, made ready as DLSS frame generation is, whichever FRAME GEN TYPE
+    // picks (the settings menus switch between the two while playing): auto, the layer uses it
+    // only where DLSS frame generation does not run; fsr, wherever. The layer checks the files and
+    // the card and says what runs and why not. Only with DLSS upscaling on (not DLAA, which runs at
+    // native resolution): it never runs without DLSS's upscaling, and made ready without it (the
     // title's FidelityFX then left with AMD's files) the title stopped during the boot screens
-    // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
-    let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
-    if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
-        set("VICTORY_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
-        if matches!(fg_type, "fsr" | "fsr4") {
-            s.remove("VICTORY_FRAMEGEN");
-        }
-        let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // (0x80000003 at +0x2219650, or exit code 3; #331, #459, #663).
+    if dlss_on && dlss != "dlaa" && framegen_x.is_some() {
+        set("VICTORY_FSR_FRAMEGEN", "1");
+    }
+    // Experimental FSR 4 (FRAME GEN TYPE fsr4): AMD's frame generation with the PC FidelityFX
+    // upscaler in DLSS's place, made ready or on as frame generation is asked (not by the
+    // default's readiness, which is DLSS's and FSR 3's); no DLSS's.
+    let asked = framegen || o.framegen_ready;
+    if pc_fsr && asked {
+        set("VICTORY_FSR_FRAMEGEN", "4");
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("VICTORY_FRAMEGEN_X", &x.to_string());
-        if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
-            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
-            s.insert("VICTORY_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
-        }
+    }
+    // Frame generation asked for (on from the start, or `--framegen-ready`; not the default's
+    // readiness, so the texture room of a start that never asks stays as it was): the texture line
+    // stays the layer's own (see above), marked as the launcher's, so that where neither frame
+    // generation is available the layer keeps the textures under 80 % of the budget
+    // (`resource::room_line`). A VICTORY_TEXTURE_ROOM_PERCENT given below takes the mark away.
+    if asked && framegen_x.is_some() {
+        set("VICTORY_FRAMEGEN_ROOM_RESERVE", "1");
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
@@ -522,15 +542,20 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
-    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode.
-    set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { saved_dlss.unwrap_or("off") });
-    let menu_framegen = if pc_fsr && framegen { times } else { framegen_x.unwrap_or(0) };
+    // A failed SDK download disables the runtime for this start. F1 still edits the saved mode; with the
+    // Upscaler row's DLSS the mode it runs is shown (quality where the DLSS line is off).
+    let shown_dlss = if dlss_on || upscaler == GraphicsUpscaler::Dlss { dlss } else { saved_dlss.unwrap_or("off") };
+    set(choices::DLSS, shown_dlss);
+    set(choices::UPSCALER, upscaler.stored().unwrap_or_default());
+    // What was asked where nothing could be prepared for it (no NVIDIA's files, the title's upscaler):
+    // the menu keeps the request, so a start with DLSS later has it again.
+    let menu_framegen = if framegen { times } else { framegen_x.unwrap_or(0) };
     set("VICTORY_MENU_FRAMEGEN", &menu_framegen.to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
-    if !dlss_on {
+    if !dlss_on && !pc_fsr {
         let mut off = Vec::new();
-        if fg_type != "dlss" && (framegen || o.framegen_ready && !o.no_framegen_ready) {
+        if fg_type != "dlss" && asked {
             off.push("FRAME GEN OFF: DLSS IS OFF (FSR 3 NEEDS DLSS'S UPSCALING)");
         }
         if series_s && s_res != "720" {
@@ -611,15 +636,30 @@ pub(crate) fn get_dlss() -> Result<()> {
     fetch(&to)
 }
 
+/// Whether the menu's own choices run DLSS at this start ([`choices::dlss_selected`] of what it
+/// saved): the F1 menu's DLSS mode, or the game's Settings' Upscaler row — DLSS there runs quality
+/// where the DLSS line is off ([`settings`]). `offer_dlss` then fetches without asking, as it does
+/// for the F1 menu's DLSS.
+fn dlss_picked(menu: &[(String, String)]) -> bool {
+    let saved = |k: &str| {
+        menu.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default()
+    };
+    choices::dlss_selected(saved(choices::UPSCALER), saved(choices::DLSS))
+}
+
 /// Asks once, at a start without NVIDIA's files, whether to fetch them.
-/// `picked`: DLSS was turned on in the F1 menu, which says they are fetched at
-/// the next start: they are, without asking, also after an earlier "no"
-/// (players who said no and later picked DLSS in F1 saw it turn off again at
+/// `picked`: DLSS was turned on in a menu — the F1 menu's DLSS mode, or the game's Settings'
+/// Upscaler row — which says they are fetched at the next start: they are, without asking, also
+/// after an earlier "no" (players who said no and later picked DLSS in F1 saw it turn off again at
 /// every start, #514).
 fn offer_dlss(picked: bool) {
     let Ok(to) = nvidia_home() else { return };
     if picked {
-        println!("DLSS was picked in the F1 menu: fetching NVIDIA's DLSS and frame generation files from");
+        println!("DLSS was picked in a settings menu: fetching NVIDIA's DLSS and frame generation files from");
         println!("github.com/NVIDIA-RTX/Streamline (NVIDIA's own, under NVIDIA's licences; about 70 MB, once).");
         let _ = std::fs::remove_file(to.join("declined"));
         if let Err(e) = fetch(&to) {
@@ -814,13 +854,13 @@ fn mfg_dll() -> Option<PathBuf> {
 }
 
 /// Whether a start with these settings loads MFG Unlocker: on (F1, MFG UNLOCKER), with DLSS frame
-/// generation on or made ready (`VICTORY_FRAMEGEN=1`), the one thing it unlocks. Without that
-/// (off, AMD's FSR 3 picked, or no DLSS) it would only be someone else's hooks in the game's
-/// DirectX, for nothing: on an RTX 3060 with frame generation off, black and glitching textures
-/// went away once it was off (#955).
+/// generation on or made ready (`VICTORY_FRAMEGEN=1`) and not AMD's FSR 3 picked (both are made
+/// ready then, and FSR 3 runs), the one thing it unlocks. Without that (off, FSR 3 picked, or no
+/// DLSS) it would only be someone else's hooks in the game's DirectX, for nothing: on an RTX 3060
+/// with frame generation off, black and glitching textures went away once it was off (#955).
 fn mfg_loaded(s: &BTreeMap<String, String>) -> bool {
     let on = |k: &str| s.get(k).is_some_and(|v| v.trim() == "1");
-    on("VICTORY_MFG_UNLOCKER") && on("VICTORY_FRAMEGEN")
+    on("VICTORY_MFG_UNLOCKER") && on("VICTORY_FRAMEGEN") && s.get("VICTORY_MENU_FG_TYPE").is_none_or(|t| t != "fsr")
 }
 
 /// Loads MFG Unlocker's DLL into this process, before the layer makes its device or loads
@@ -846,15 +886,15 @@ pub(crate) fn load_mfg() {
 /// it start): that launcher only puts the F1 menu's `VICTORY_MFG_UNLOCKER=1` into the
 /// environment and never named the DLL — that was `victory play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
-/// `victory play` uses (#955, #1089: with `VICTORY_FRAMEGEN=1`, the one thing it unlocks), and
-/// with that off it is left out and not fetched either; the reason is said in this window and in
-/// the start's log.
+/// `victory play` uses (#955, #1089: with `VICTORY_FRAMEGEN=1` and not FSR 3 picked, the one
+/// thing it unlocks), and with that off it is left out and not fetched either; the reason is said
+/// in this window and in the start's log.
 pub(crate) fn load_mfg_from_menu() {
     let on = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
     if !on("VICTORY_MFG_UNLOCKER") {
         return;
     }
-    if !on("VICTORY_FRAMEGEN") {
+    if !on("VICTORY_FRAMEGEN") || std::env::var("VICTORY_MENU_FG_TYPE").is_ok_and(|t| t.trim() == "fsr") {
         println!("MFG Unlocker is on but not loaded: this start has no DLSS frame generation (off, or");
         println!("AMD's FSR 3 picked), the one thing it unlocks. A start with it on or ready loads it.");
         return;
@@ -1204,11 +1244,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
-    let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
+    let picked = dlss_picked(&menu);
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("VICTORY_DLSS") && streamline_dir(&here).is_none() {
-        offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
+        offer_dlss(picked);
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
@@ -1226,18 +1266,24 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
-    // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
-    // or a card without DLSS Frame Generation).
+    // FSR 3 made ready: AMD's files, asked for only where they would be used now (frame generation
+    // on from the start, with FSR 3 chosen or on a card without DLSS Frame Generation). Without
+    // them it is left out while frame generation is off (a settings menu that asks for it then says
+    // it was not loaded); on, the layer's notice says the files are missing. FSR 4's PC upscaler
+    // takes the files from the same folder (no download offered for it).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") || uses_pc_fsr {
-        if !uses_pc_fsr && fidelityfx_dir(&here).is_none() {
+        let on = s.get("VICTORY_FRAMEGEN_X").is_some_and(|x| x != "0");
+        if !uses_pc_fsr && on && fidelityfx_dir(&here).is_none() {
             let chosen = s.get("VICTORY_MENU_FG_TYPE").is_some_and(|t| matches!(t.as_str(), "fsr" | "fsr4"));
             let card = victory_hle::streamline::adapter_name().unwrap_or_default();
             if chosen || !victory_hle::streamline::dlss_framegen_card(&card) {
                 offer_fsr(if chosen { "" } else { &card });
             }
         }
-        if let Some(dir) = fidelityfx_dir(&here) {
-            s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned());
+        match fidelityfx_dir(&here) {
+            Some(dir) => drop(s.insert("VICTORY_FIDELITYFX_DIR".to_owned(), dir.to_string_lossy().into_owned())),
+            None if !on => drop(s.remove("VICTORY_FSR_FRAMEGEN")),
+            None => {}
         }
     }
     // MFG Unlocker (F1, MFG UNLOCKER): DLSS frame generation on RTX 20 and 30 cards. Asked once
@@ -1276,14 +1322,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // before the game runs (main.rs calls `preload`), so the driver has them all before the
     // title's first frame instead of making them while the world loads.
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
-    // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
-    // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
+    // Only with DLSS Frame Generation on from the start: its swap chain (Streamline's) is what
+    // held a first run at 14 fps (#515, #574); without it (off, or dormant until a settings menu
+    // turns it on, or FSR 3's) a first run plays at full speed.
     // The mark is written here, not by the layer: its `warmup` only runs when
     // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
     // every start would preload again.
     let mut preload = false;
     if !s.contains_key("VICTORY_WARMUP_RESTART")
         && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+        && s.get("VICTORY_FRAMEGEN_X").is_some_and(|x| x != "0")
+        && s.get("VICTORY_MENU_FG_TYPE").is_none_or(|t| t != "fsr")
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
@@ -1385,8 +1434,10 @@ fn restart_args(o: &Play) -> String {
     if let Some(x) = o.framegen {
         args.extend(["--framegen".to_owned(), x.to_string()]);
     }
-    if o.framegen_ready && !o.no_framegen_ready {
+    if o.framegen_ready {
         args.push("--framegen-ready".to_owned());
+    } else if o.no_framegen_ready {
+        args.push("--no-framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
     for more in &o.more {
@@ -1476,7 +1527,7 @@ mod tests {
         let launcher = Path::new(r"C:\Player’s files\victory.exe");
         let title = Path::new(r"D:\Jeux 雪\Player's game.exe");
         let mut settings = BTreeMap::new();
-        for (ready, disabled) in [(false, false), (true, false), (true, true)] {
+        for (ready, disabled) in [(false, false), (true, false), (false, true), (true, true)] {
             let o = Play {
                 framegen_ready: ready,
                 no_framegen_ready: disabled,
@@ -1491,10 +1542,11 @@ mod tests {
             );
             let args = &settings["VICTORY_MENU_ARGS"];
             assert!(args.starts_with("play $env:VICTORY_MENU_EXE "));
-            assert_eq!(
-                args.split_whitespace().any(|arg| arg == "--framegen-ready"),
-                ready && !disabled
-            );
+            // Made ready is the default; whichever was given is carried to the next start
+            // (`--framegen-ready` wins, and marks the texture line as asked for).
+            let has = |flag: &str| args.split_whitespace().any(|arg| arg == flag);
+            assert_eq!(has("--framegen-ready"), ready);
+            assert_eq!(has("--no-framegen-ready"), !ready && disabled);
         }
     }
 
@@ -1581,20 +1633,34 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, no memory held back
-        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
-        // ready, off, with a little memory held back for it, when asked
+        // frame generation off but made ready, dormant (nothing of it runs until a settings menu
+        // turns it on); the layer, not the launcher, holds memory back for it while it runs, and
+        // the texture room is the one a start without frame generation always had (no mark)
+        assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
+        assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
+        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
+        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
+        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        // not made ready, when asked: neither frame generation loaded
         let mut o = options();
+        o.no_framegen_ready = true;
+        let (s, _) = settings(&o, &[], Some(dir));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!s.contains_key("VICTORY_FRAMEGEN_ROOM_RESERVE"));
+        assert_eq!(s.get("VICTORY_MENU_FRAMEGEN").map(String::as_str), Some("0"));
+        // (`--framegen-ready` wins; asked for, it marks the texture line as the launcher's: where
+        // neither frame generation is available, the layer keeps the textures under 80 % of the budget)
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], Some(dir));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
+        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(get("VICTORY_FRAMEGEN_ROOM_RESERVE"), Some("1"));
-        assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
-        assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
-        assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+        assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("0"));
     }
 
     #[test]
@@ -1603,14 +1669,13 @@ mod tests {
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
-        // nor FSR 3 frame generation, off and not made ready
+        // nor FSR 3 frame generation, made ready or not: made ready without DLSS, the title's own
+        // FidelityFX check stopped the game (#331, #459)
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
         assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
-        // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
-        // game (#331, #459)
         let mut o = options();
-        o.framegen_ready = true;
+        o.framegen = Some(2);
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
     }
@@ -1657,20 +1722,122 @@ mod tests {
         assert!(said.contains("FRAME GEN OFF") && !said.contains("SERIES S PICTURE"), "{said}");
     }
 
+    /// The Upscaler row (`VICTORY_MENU_UPSCALER`): Auto is the DLSS line's mode, as before; DLSS runs
+    /// DLSS, and where the DLSS line leaves it off, quality; Title leaves the game's own upscaler in
+    /// control — no DLSS, no Streamline, no frame generation prepared, its request kept for the menu.
     #[test]
-    fn fsr_chosen_leaves_dlss_frame_generation_unasked() {
+    fn the_upscaler_row_picks_what_runs() {
+        let dir = Path::new(r"C:\nvidia");
+        fn get<'a>(s: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+            s.get(k).map(String::as_str)
+        }
+        // Unset, Auto, or anything else the file holds: the DLSS line, as before.
+        for menu in ["", "VICTORY_MENU_UPSCALER=auto\r\n", "VICTORY_MENU_UPSCALER=no such\r\n"] {
+            let (s, _) = settings(&options(), &parse_menu(menu), Some(dir));
+            assert_eq!(
+                (get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_DLSS_MODE"), get(&s, choices::UPSCALER)),
+                (Some("1"), Some("quality"), Some("auto")),
+                "{menu}"
+            );
+        }
+        // DLSS with the DLSS line off, empty or unset: quality, also with `--dlss off`.
+        for menu in [
+            "VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=off\r\n",
+            "VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=\r\n",
+            "VICTORY_MENU_UPSCALER=dlss\r\n",
+        ] {
+            for dlss in ["quality", "off"] {
+                let o = Play { dlss: dlss.to_owned(), ..options() };
+                let (s, _) = settings(&o, &parse_menu(menu), Some(dir));
+                assert_eq!(
+                    (get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_DLSS_MODE"), get(&s, choices::DLSS)),
+                    (Some("1"), Some("quality"), Some("quality")),
+                    "{menu} --dlss {dlss}"
+                );
+            }
+        }
+        // DLSS with a mode: that mode.
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=performance\r\n"), Some(dir));
+        assert_eq!((get(&s, "VICTORY_DLSS_MODE"), get(&s, choices::DLSS)), (Some("performance"), Some("performance")));
+        // Title: the game's own upscaler, whatever the DLSS line says; frame generation is not
+        // prepared, and its request is kept for the menu.
+        let mut o = options();
+        o.framegen = Some(2);
+        for (menu, shown) in [
+            ("VICTORY_MENU_UPSCALER=title\r\n", "off"),
+            ("VICTORY_MENU_UPSCALER=title\r\nVICTORY_MENU_DLSS=performance\r\n", "performance"),
+        ] {
+            let (s, _) = settings(&o, &parse_menu(menu), Some(dir));
+            assert!(
+                !s.contains_key("VICTORY_DLSS")
+                    && !s.contains_key("VICTORY_STREAMLINE_DIR")
+                    && !s.contains_key("VICTORY_FSR_FRAMEGEN")
+                    && !s.contains_key("VICTORY_FRAMEGEN"),
+                "{menu}"
+            );
+            assert_eq!(
+                (get(&s, choices::UPSCALER), get(&s, choices::DLSS), get(&s, "VICTORY_MENU_FRAMEGEN")),
+                (Some("title"), Some(shown), Some("2")),
+                "{menu}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_frame_generation_request_survives_an_unprepared_start() {
+        let menu = parse_menu("VICTORY_MENU_FRAMEGEN=2");
+        let (settings, _) = settings(&options(), &menu, None);
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_FRAMEGEN"));
+        assert!(!settings.contains_key("VICTORY_FSR_FRAMEGEN"));
+    }
+
+    #[test]
+    fn an_explicit_title_upscaler_leaves_generation_unprepared() {
+        let mut o = options();
+        o.fg_type = "fsr".to_owned();
+        o.framegen = Some(2);
+        let menu = parse_menu("VICTORY_MENU_UPSCALER=title");
+        let (settings, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(settings["VICTORY_MENU_FRAMEGEN"], "2");
+        assert!(!settings.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!settings.contains_key("VICTORY_DLSS"));
+    }
+
+    /// DLSS picked in a menu (the F1 menu's DLSS mode, or the game's Settings' Upscaler row) is
+    /// fetched without asking (`offer_dlss`); what Auto or Title leaves is asked as before.
+    #[test]
+    fn dlss_picked_in_a_menu_is_fetched_without_asking() {
+        assert!(!dlss_picked(&[]));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_DLSS=quality\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_DLSS=dlaa\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_DLSS=off\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_DLSS=no such\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=dlss\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_DLSS=off\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=title\r\nVICTORY_MENU_DLSS=quality\r\n")));
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=auto\r\nVICTORY_MENU_DLSS=off\r\n")));
+        // The last line of a setting wins.
+        assert!(!dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=dlss\r\nVICTORY_MENU_UPSCALER=title\r\n")));
+        assert!(dlss_picked(&parse_menu("VICTORY_MENU_UPSCALER=title\r\nVICTORY_MENU_UPSCALER=dlss\r\n")));
+    }
+
+    #[test]
+    fn both_frame_generations_are_made_ready_whichever_is_picked() {
+        // FSR 3 picked: DLSS frame generation is loaded too (dormant), so a settings menu can switch
+        // to it while playing; the layer runs the one FRAME GEN TYPE names.
         let mut o = options();
         o.framegen = Some(3);
         let menu = parse_menu("VICTORY_MENU_FG_TYPE=fsr\r\n");
         let (s, _) = settings(&o, &menu, Some(Path::new("x")));
         let get = |k: &str| s.get(k).map(String::as_str);
-        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (Some("1"), None));
+        assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (Some("1"), Some("1")));
         assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("3")));
         assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("3")));
-        // dlss: no FSR 3
+        // DLSS picked: FSR 3 made ready as well
         o.fg_type = "dlss".to_owned();
         let (s, _) = settings(&o, &[], Some(Path::new("x")));
-        assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
+        assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN").map(String::as_str)), (Some("1"), Some("1")));
     }
 
     #[test]
@@ -1703,7 +1870,7 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
@@ -1852,22 +2019,28 @@ VICTORY_MENU_S_RES=360
     }
 
     /// MFG Unlocker on is loaded only in a start with DLSS frame generation on or ready, the one
-    /// thing it unlocks: not with it off, as in #955's run, nor with FSR 3 picked.
+    /// thing it unlocks: not with it not loaded, as in #955's run, nor with FSR 3 picked.
     #[test]
     fn mfg_unlocker_is_loaded_only_with_dlss_frame_generation() {
         let dir = Path::new(r"C:\nvidia");
         let on = parse_menu("VICTORY_MFG_UNLOCKER=1\r\n");
         let loaded = |o: &Play, menu: &[(String, String)]| mfg_loaded(&settings(o, menu, Some(dir)).0);
         let mut o = options();
-        // frame generation off and not made ready, the default
+        // frame generation off but made ready, the default: the menus switch it on while playing,
+        // so the mod is there for it
+        assert!(loaded(&o, &on));
+        // not made ready: not loaded
+        o.no_framegen_ready = true;
         assert!(!loaded(&o, &on));
+        o.no_framegen_ready = false;
         o.framegen = Some(2);
         assert!(loaded(&o, &on));
+        // (FSR 3 picked: DLSS frame generation is made ready too, dormant, but FSR 3 runs)
         assert!(!loaded(&o, &parse_menu("VICTORY_MFG_UNLOCKER=1\r\nVICTORY_MENU_FG_TYPE=fsr\r\n")));
         // the option off: never asked, or turned off in the menu
         assert!(!loaded(&o, &[]));
         assert!(!loaded(&o, &parse_menu("VICTORY_MFG_UNLOCKER=1\r\nVICTORY_MFG_UNLOCKER=\r\n")));
-        // ready but off: the F1 menu switches it on while playing, so the mod is there for it
+        // made ready when asked, too
         o.framegen = None;
         o.framegen_ready = true;
         assert!(loaded(&o, &on));

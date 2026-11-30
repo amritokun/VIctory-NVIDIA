@@ -36,11 +36,11 @@ param(
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
     # driver how many this card does and gives no more).
     [ValidateRange(2, 6)][int]$FrameGenX = 2,
-    # Frame generation is made ready at every start with Streamline, on or off, so that the F1 menu switches it
-    # and changes its amount while playing. Only with -FrameGenReady now: ready but off, Streamline's swap chain
-    # held this PC's frames at 14 a second (20 without), so frame generation off is off unless asked.
+    # (The default now; still taken, and it wins over -NoFrameGenReady.)
     [switch]$FrameGenReady,
-    # (The default now; still taken.)
+    # Frame generation not made ready: Streamline's and AMD's frame generation are not loaded, so the F1 menu can
+    # turn it on only for the next start. Made ready (the default) it stays dormant while off: our own swap chain,
+    # nothing of it in the presents, until the F1 menu turns it on while playing.
     [switch]$NoFrameGenReady,
     # Which frame generation: auto (DLSS Frame Generation where it runs, else AMD's FSR 3), dlss, or fsr (FSR 3
     # even on an RTX 40/50; 2X only). FSR 3 needs AMD's FidelityFX DLLs (VICTORY_FIDELITYFX_DIR, else
@@ -97,6 +97,12 @@ if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CON
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 $hasSavedDlss = $menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
 if ($hasSavedDlss) { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+# The Upscaler row (the game's Settings > Display > Upscaling, VICTORY_MENU_UPSCALER): auto is the DLSS
+# line's mode, as before; dlss runs DLSS, and where the DLSS line leaves it off, quality; title leaves
+# the game's own upscaler in control — no DLSS, no Streamline, and frame generation is not prepared (it
+# has no upscaler to run against). Anything else the file holds is auto.
+$upscaler = if ($menu['VICTORY_MENU_UPSCALER'] -in 'auto', 'dlss', 'title') { $menu['VICTORY_MENU_UPSCALER'] } else { 'auto' }
+if ($upscaler -eq 'dlss' -and $Dlss -eq 'off') { $Dlss = 'quality' }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -182,7 +188,7 @@ if (-not $SeriesS) {
 # its own: without it, a PC set up with victory.exe ran this launcher without DLSS and said so only in this
 # window (an RTX 5070 Ti, 2026-11-28: six measured runs with the title's own upscaling instead of DLSS Quality).
 $victoryHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-if ($Dlss -ne 'off') {
+if ($Dlss -ne 'off' -and $upscaler -ne 'title') {
     # NVIDIA's files: where VICTORY_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else victory.exe's.
     $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $victoryHome 'nvidia-sdk\Streamline\bin\x64')) |
@@ -193,43 +199,42 @@ if ($Dlss -ne 'off') {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+        # Made ready at every start, on or off: off, frame generation stays dormant (not loaded in Streamline, our
+        # own swap chain, Reflex off: nothing of it runs) until the F1 menu turns it on while playing. The layer
+        # holds the card's memory back for it only while it runs (VICTORY_TEXTURE_ROOM_PERCENT, set, would hold
+        # textures under it all the while). -NoFrameGenReady: not loaded at all.
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
-        elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
-        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
-        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
-        # is left a fifth of the budget; ready but off, a little less is held back.
-        if ($settings.VICTORY_FRAMEGEN -eq '1') {
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
-            # (held back only when a frame-generation backend was made available on this adapter)
-            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
-        }
+        elseif ($FrameGenReady -or -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
+        # More than 2x from the start keeps the textures under 74 % of the budget all the while, the headroom
+        # multi frame generation was given before; the layer's own hold back is 80 %. Frame generation asked for
+        # (-FrameGen or -FrameGenReady, not the default's readiness: the texture room of a start that never asks
+        # stays as it was) marks the texture line as the launcher's: where neither frame generation is available
+        # on this adapter, the layer keeps the textures under 80 % (a VICTORY_TEXTURE_ROOM_PERCENT given below
+        # takes the mark away).
+        if ($FrameGen -and $timesWanted -gt 2) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = '74' }
+        if ($FrameGen -or $FrameGenReady) { $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1' }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
     }
 }
-# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is (on, or ready and off for the F1 menu).
-# auto: the layer uses it only where DLSS Frame Generation does not run; fsr: DLSS Frame Generation is not asked.
-if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady))) {
+# AMD FSR 3 frame generation: made ready as DLSS Frame Generation is, whichever -FgType picks (the F1 menu switches
+# between the two while playing): auto, the layer uses it only where DLSS Frame Generation does not run; fsr,
+# wherever. Only with DLSS on: it never runs without DLSS's upscaling.
+if ($settings.VICTORY_FRAMEGEN_X) {
     $fx = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else {
         @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $victoryHome 'amd-fidelityfx')) |
             Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
     }
     if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
-    # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
-    # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
-    # console: it needs DLSS for the upscaling.
-    $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    $files = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+    # On from the start it is asked whatever is here: the layer checks the files and the card, and the start's
+    # notice (on the picture for its first 30 s, and in this window) says what runs and why not.
+    if ($files -or $FrameGen) { $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx }
+    if (-not $files -and $FrameGen -and $FgType -ne 'dlss') {
         Write-Host "No AMD FSR 3 files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '30 MB, once). Needed only on cards without DLSS frame generation, or with FSR 3 chosen in F1.'
-    }
-    if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
-    if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
-        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
-        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
     }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
@@ -292,7 +297,8 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (-More is not carried over a restart from the menu).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
-$settings.VICTORY_MENU_DLSS = if ($hasSavedDlss -or $settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_DLSS = if ($hasSavedDlss -or $upscaler -eq 'dlss' -or $settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
+$settings.VICTORY_MENU_UPSCALER = $upscaler
 if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
     $mfgDir = Join-Path $env:LOCALAPPDATA 'victory\mfg-unlocker'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1') -To $mfgDir
@@ -303,13 +309,15 @@ if ($ForceMfg -and $settings.VICTORY_DLSS -eq '1') {
         Write-Warning 'MFG Unlocker did not arrive: frame generation stays at what the card gives (2x on RTX 40).'
     }
 }
-$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
+# What was asked where nothing could be prepared for it (no NVIDIA's files, the title's upscaler): the
+# menu keeps the request, so a start with DLSS later has it again (as victory.exe play).
+$settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } elseif ($FrameGen) { [string]$timesWanted } else { '0' }
 $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_CWD = $PWD.ProviderPath
-$settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
+$settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady) { ' -FrameGenReady' } elseif ($NoFrameGenReady) { ' -NoFrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
 $victory = Join-Path $repo "target\$Build\victory.exe"

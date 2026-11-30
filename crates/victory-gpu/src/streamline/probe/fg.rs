@@ -34,8 +34,8 @@ fn check(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait_s: u32, combin
 }
 
 fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Duration, combined: bool, lines: &mut Vec<String>) -> Result<(), String> {
-    if std::env::var("VICTORY_FRAMEGEN_CYCLE").is_ok_and(|v| v != "0") {
-        return Err("unset VICTORY_FRAMEGEN_CYCLE: the probe owns phase transitions".into());
+    if std::env::var("VICTORY_FRAMEGEN_SCRIPT").is_ok_and(|v| !v.trim().is_empty()) {
+        return Err("unset VICTORY_FRAMEGEN_SCRIPT: the probe owns phase transitions".into());
     }
     let mut asked = Asked::from_env()?;
     let degrade = combined && std::env::var("VICTORY_CHECK_DEGRADE").as_deref() == Ok("1");
@@ -48,7 +48,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
     let host = crate::host::host().ok_or("no D3D12 host")?;
     CHECK_DEVICE.store(true, Relaxed);
     CHECKING.store(true, Relaxed);
-    if !FG_READY.load(Acquire) { return Err("FG device not ready".into()); }
+    if !FG_AVAILABLE.load(Acquire) { return Err("FG device not ready".into()); }
     if combined && !DLSS_READY.load(Acquire) && !degrade { return Err("combined SR device not ready".into()); }
     let split = combined && super::combined::split_token();
     if combined {
@@ -87,7 +87,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
             resizing();
             host.drop_presenter();
         }
-        set_framegen(mode);
+        request_framegen(mode, FgKind::Dlss);
         let mut sr = if combined {
             let init = if std::env::var("VICTORY_CHECK_SR_INIT_FAIL").as_deref() == Ok("1") {
                 Err("injected SR initialization failure (probe control)".into())
@@ -212,7 +212,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
         for v in [&mut times,&mut adv,&mut pres,&mut settle,&mut interval] { v.sort_by(f64::total_cmp); }
         let at=|v:&[f64],p:f64|v.get(((v.len() as f64*p).ceil() as usize).saturating_sub(1)).copied().unwrap_or(f64::NAN);
         let pct=|p:f64|at(&times,p);
-        lines.push(format!("Phase {name}: size={output:?} requested={mode}x presents={round} warmup={warm} measured={measured} enabled={on} SDK_shown={shown} status={status:#x} focused={focused} pause={} proxy={} PASS={}; synchronized_host_ms p50={:.3} p95={:.3}; memory_before={before:?} memory_after={:?}; dxgi_present_delta={:?} dxgi_stats_delta={:?}; split_ms p50 advance={:.3} present={:.3} settle={:.3}; present_ms p95={:.3}; interval_ms p50={:.3} p95={:.3} max={:.3}",verdict.as_deref().unwrap_or("-"),SWAP_CHAIN_PROXIED.load(Relaxed),verdict.is_ok(),pct(0.5),pct(0.95),host.video_memory(),native.0,native.1,at(&adv,0.5),at(&pres,0.5),at(&settle,0.5),at(&pres,0.95),at(&interval,0.5),at(&interval,0.95),interval.last().copied().unwrap_or(f64::NAN)));
+        lines.push(format!("Phase {name}: size={output:?} requested={mode}x presents={round} warmup={warm} measured={measured} enabled={on} SDK_shown={shown} status={status:#x} focused={focused} pause={} proxy={} PASS={}; synchronized_host_ms p50={:.3} p95={:.3}; memory_before={before:?} memory_after={:?}; dxgi_present_delta={:?} dxgi_stats_delta={:?}; split_ms p50 advance={:.3} present={:.3} settle={:.3}; present_ms p95={:.3}; interval_ms p50={:.3} p95={:.3} max={:.3}",verdict.as_deref().unwrap_or("-"),Chain::now() == Chain::Dlss,verdict.is_ok(),pct(0.5),pct(0.95),host.video_memory(),native.0,native.1,at(&adv,0.5),at(&pres,0.5),at(&settle,0.5),at(&pres,0.95),at(&interval,0.5),at(&interval,0.95),interval.last().copied().unwrap_or(f64::NAN)));
         gaps.sort_by(|a,b| b.0.total_cmp(&a.0));
         let slow: Vec<String> = gaps.iter().take(5).map(|&(g,i,late)| match i.and_then(|i| rows.get(i).map(|r| (i, *r))) {
             Some((i,(r,a,p,s))) => format!("{g:.3}@r{r}(advance={a:.3} present={p:.3} settle={s:.3} sleep_late={late:.3} shown={})", deltas.get(i).copied().unwrap_or(0)),

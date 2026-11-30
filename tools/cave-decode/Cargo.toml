@@ -1,0 +1,13 @@
+[package]
+name = "cave-decode"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+iced-x86 = "1.21.0"
+
+# Standalone workspace: the victory workspace excludes this directory so the
+# disassembler dependency never touches the main Cargo.lock (victory-gpu's
+# build.rs hashes it into the shader cache key).
+[workspace]
