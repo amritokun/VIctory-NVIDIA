@@ -392,6 +392,7 @@ mod tests {
     /// A null event blocks until the value is reached, however long that
     /// takes, by a signal from another thread or by a write at the fence's
     /// address; it neither fails nor gives up.
+    #[cfg(windows)]
     #[test]
     fn a_null_event_blocks_until_the_value_is_reached() {
         type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;

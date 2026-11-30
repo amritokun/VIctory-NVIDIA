@@ -9,8 +9,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+#[cfg(not(windows))]
+use off_windows::{Host, Validator, host};
+use victory_shader::emit;
+#[cfg(windows)]
 use victory_shader::emit::host::{self, Host};
-use victory_shader::emit::{self, validator::Validator};
+#[cfg(windows)]
+use victory_shader::emit::validator::Validator;
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
@@ -1178,5 +1183,64 @@ mod tests {
             ),
             "{err}"
         );
+    }
+}
+
+/// Off Windows there is no Direct3D 12 to make pipelines with and no
+/// `dxil.dll` to validate with: shaders are translated as anywhere, and
+/// asking for those checks says why they cannot run. Neither type can be
+/// made, so neither has anything to do.
+#[cfg(not(windows))]
+mod off_windows {
+    use std::path::{Path, PathBuf};
+    use victory_shader::emit::HostShader;
+
+    pub(crate) enum Host {}
+
+    impl Host {
+        pub(crate) fn new(_warp: bool) -> Result<Self, String> {
+            Err("pipelines are made on Windows only (Direct3D 12)".to_owned())
+        }
+
+        pub(crate) fn pipeline(&self, _: &HostShader, _: &HostShader) -> Result<(), String> {
+            match *self {}
+        }
+
+        pub(crate) fn compute_pipeline(&self, _: &HostShader) -> Result<(), String> {
+            match *self {}
+        }
+
+        pub(crate) fn mesh_pipeline(&self, _: &HostShader, _: &HostShader) -> Result<(), String> {
+            match *self {}
+        }
+    }
+
+    pub(crate) mod host {
+        use victory_shader::emit::HostShader;
+
+        /// Asked for only beside a [`super::Host`], which is never made here.
+        pub(crate) fn stub_ps() -> HostShader {
+            unreachable!("no host is made off Windows")
+        }
+
+        pub(crate) fn stub_vs(_: &HostShader) -> Result<HostShader, String> {
+            Err("pipelines are made on Windows only (Direct3D 12)".to_owned())
+        }
+    }
+
+    pub(crate) enum Validator {}
+
+    impl Validator {
+        pub(crate) fn default_path() -> Option<PathBuf> {
+            None
+        }
+
+        pub(crate) fn load(_: Option<&Path>) -> Result<Self, String> {
+            Err("validation needs dxil.dll, on Windows".to_owned())
+        }
+
+        pub(crate) fn validate(&mut self, _: &mut [u8]) -> Result<(), String> {
+            match *self {}
+        }
     }
 }

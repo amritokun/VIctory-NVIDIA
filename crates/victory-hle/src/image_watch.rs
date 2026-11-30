@@ -15,6 +15,8 @@
 
 use std::time::Duration;
 
+// Off Windows nothing reads or writes the image: only the names are used.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Word {
     name: String,
     offset: usize,
@@ -50,6 +52,7 @@ fn held(text: &str) -> Vec<(Word, u64)> {
 }
 
 /// Writes `value` into `word` of the image at `base`; false if it cannot be written.
+#[cfg(windows)]
 fn write(base: usize, word: &Word, value: u64) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -88,7 +91,20 @@ fn hold(base: usize) {
     });
 }
 
+/// Off Windows no title image is mapped: nothing can be written.
+#[cfg(not(windows))]
+fn write(_: usize, _: &Word, _: u64) -> bool {
+    false
+}
+
+/// Off Windows no title image is mapped: nothing can be read.
+#[cfg(not(windows))]
+fn read(_: usize, _: &Word) -> Option<u64> {
+    None
+}
+
 /// `word` of the image at `base`; `None` if it cannot be read.
+#[cfg(windows)]
 fn read(base: usize, word: &Word) -> Option<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -147,6 +163,7 @@ pub(crate) fn start(base: usize) {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn words_are_read_where_they_are_named() {
         let all = words("used=98d26d8:8, failed = 0x10:1,odd=3:3,none");
@@ -161,6 +178,7 @@ mod tests {
         assert_eq!(read(8, &word(0, 8)), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn held_words_are_written() {
         let all = held("hour=10:4=12, minute = 14:1=0x2a,bad=1:4,odd=3:3=1");

@@ -306,21 +306,22 @@ extern "system" fn set_ui_callbacks(_: This, _callbacks: *const c_void, system: 
 }
 
 /// Asks the user to choose a button; `cancel` if the dialog is dismissed.
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn choose(title: &str, content: &str, buttons: &[(u32, String)], default: u32, cancel: u32) -> u32 {
     dialog::choose(title, content, buttons, default, cancel)
 }
-/// Tests choose for the user: the default button.
-#[cfg(test)]
+/// Tests choose for the user, as builds off Windows (no dialogs) do: the
+/// default button.
+#[cfg(any(test, not(windows)))]
 fn choose(_: &str, _: &str, _: &[(u32, String)], default: u32, _: u32) -> u32 {
     default
 }
 
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn show_error(error: HRESULT, context: &str) {
     dialog::show_error(error, context);
 }
-#[cfg(test)]
+#[cfg(any(test, not(windows)))]
 fn show_error(_: HRESULT, _: &str) {}
 
 /// The console's most characters for a text entry.
@@ -344,9 +345,15 @@ fn limit(typed: &str, max: u32) -> String {
 }
 
 /// Asks the user in a modal host dialog; `None` if dismissed.
-#[cfg(not(test))]
+#[cfg(all(windows, not(test)))]
 fn ask(title: &str, description: &str, default: &str, max: u32, password: bool) -> Option<String> {
     dialog::ask(title, description, default, max, password)
+}
+
+/// Off Windows there is no dialog to show: the user cancels.
+#[cfg(all(not(windows), not(test)))]
+fn ask(_: &str, _: &str, _: &str, _: u32, _: bool) -> Option<String> {
+    None
 }
 
 /// Tests answer for the user: "typed" for a title starting with "Type",
@@ -360,6 +367,7 @@ fn ask(title: &str, _: &str, default: &str, _: u32, password: bool) -> Option<St
         .then(|| format!("{default}typed{hidden}"))
 }
 
+#[cfg(windows)]
 mod dialog {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;

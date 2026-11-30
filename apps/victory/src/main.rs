@@ -780,6 +780,7 @@ fn main() -> Result<()> {
             }
             // The mods folder is every path's, not only play's: a script that runs the
             // title directly loads the same DLLs.
+            #[cfg(windows)]
             play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -970,6 +971,7 @@ mod tests {
     }
 
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    #[cfg(windows)]
     #[test]
     fn windows_is_not_wine() {
         assert!(!super::on_wine());

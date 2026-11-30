@@ -14,14 +14,20 @@
 //! text: their contents too (R32_FLOAT rows, RGBA32F texels; `STEP=<n>`).
 //! Written to find why PS_CompositeNMB's colour tables posterized.
 #![allow(dead_code)]
+#[cfg(windows)]
 #[path = "../src/replay/wire.rs"]
 mod wire;
 
+#[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use wire::*;
 
+#[cfg(windows)]
 fn half(h: u16) -> f32 {
     let (sign, exp, man) = (
         (h >> 15) as u32,
@@ -36,6 +42,7 @@ fn half(h: u16) -> f32 {
     if sign == 1 { -v } else { v }
 }
 
+#[cfg(windows)]
 fn samplers(blob: &[u8]) {
     unsafe {
         let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
@@ -75,6 +82,7 @@ fn samplers(blob: &[u8]) {
     }
 }
 
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let folder = std::path::PathBuf::from(&args[1]);
@@ -356,4 +364,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The probe reads Direct3D 12 types, which only Windows has.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("capture_probe runs on Windows only");
 }

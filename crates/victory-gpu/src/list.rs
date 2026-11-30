@@ -2953,6 +2953,14 @@ impl ValueWait {
         met
     }
 
+    /// Off Windows there is no title memory to read: met, the answer the
+    /// Windows version gives for memory it cannot read.
+    #[cfg(not(windows))]
+    fn holds(&self) -> bool {
+        true
+    }
+
+    #[cfg(windows)]
     fn holds(&self) -> bool {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {

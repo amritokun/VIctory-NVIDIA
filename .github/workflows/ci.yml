@@ -31,3 +31,18 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+
+  # Every target builds off Windows, and the tests that need no Windows run
+  # there: the pure logic (translation, layouts, decisions) a contributor
+  # without Windows can work on. Not a claim that the title runs on Linux.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Check every target
+        run: cargo check --workspace --all-targets --locked
+      - name: Tests
+        run: cargo test --workspace --locked

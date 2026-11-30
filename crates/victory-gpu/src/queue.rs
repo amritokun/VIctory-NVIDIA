@@ -1871,6 +1871,7 @@ mod tests {
     /// Only rectangles inside the texture or the screen, with an area, are
     /// kept: anything else (including what follows a caller's short prefix)
     /// leaves the plane whole.
+    #[cfg(windows)]
     #[test]
     fn present_rectangles_are_kept_only_when_they_make_sense() {
         assert_eq!(source_rect([0, 0, 1280, 720], 1920, 1080), Some([0, 0, 1280, 720]));

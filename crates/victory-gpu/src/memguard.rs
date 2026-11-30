@@ -26,6 +26,10 @@
 //! reservation: two threads that ask together can both be let through. The
 //! floors are large against any one compile, which covers that.
 
+// Off Windows only the tests are built: the decisions without the memory
+// queries and the runtime that uses them.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHYSICAL_FLOOR_MB: u64 = 1024;
@@ -99,6 +103,7 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
 }
 
 /// The system's figures now (`crate::residency`'s own query).
+#[cfg(windows)]
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
     Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
@@ -163,6 +168,7 @@ pub(crate) fn deferred() -> bool {
 
 /// The error a refused compile gives: what the driver itself gives when it
 /// finds no memory.
+#[cfg(windows)]
 pub(crate) fn refusal() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)
 }

@@ -765,6 +765,7 @@ pub(crate) fn casting_support() -> (bool, bool) {
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
+#[cfg(windows)]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
@@ -2537,7 +2538,7 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 ///
 /// Unless that switch is set the line is [`line_for`] the budget instead.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
@@ -2570,7 +2571,7 @@ fn face_headroom_bytes() -> u64 {
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
 /// [`line_for`] it. An automatic frame-generation setting without an
 /// available backend caps this at 80 % to leave more room for other GPU work.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let percent = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
@@ -2579,7 +2580,12 @@ pub(crate) fn room_line(budget: u64) -> u64 {
         None
     };
     let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    #[cfg(windows)]
+    let framegen_available = crate::streamline::framegen_available();
+    // Off Windows (the tests of the decisions above) no backend is made.
+    #[cfg(not(windows))]
+    let framegen_available = false;
+    room_line_for(budget, percent, framegen_reserve, framegen_available)
 }
 
 #[cfg(any(windows, test))]
@@ -5224,6 +5230,7 @@ mod tests {
     /// A slot's table stamp is the frame plus one in 31 bits: "seen since
     /// the cutoff" holds for a frame after it, also across the wrap, and
     /// never for a slot never seen.
+    #[cfg(windows)]
     #[test]
     fn a_slot_seen_by_a_table_after_the_cutoff_is_seen_since() {
         use crate::descriptor::host::seen_since;
@@ -5288,6 +5295,7 @@ mod tests {
     /// levels) is made with its view; a target, a depth texture, a texture
     /// the title fills, a buffer and a big unordered-access texture wait
     /// for their first use, and a limit of 0 leaves all to wait.
+    #[cfg(windows)]
     #[test]
     fn small_unordered_textures_are_made_with_their_views() {
         const MIB: u64 = 1 << 20;
@@ -7152,6 +7160,7 @@ float4 lit() : SV_Target { return 1.0; }
     /// A target the title made another target at the same memory after is
     /// told apart from the newest one there, and both count as made and as
     /// released (the memory line's census, #791).
+    #[cfg(windows)]
     #[test]
     fn a_target_with_a_newer_one_at_its_memory_is_superseded() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -7185,6 +7194,7 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn texture_bytes_sizes_textures_and_skips_buffers_and_null() {
         let null = std::ptr::null();

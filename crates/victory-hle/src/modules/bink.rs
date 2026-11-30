@@ -216,6 +216,7 @@ fn skipped(movie: *mut Movie) -> bool {
             // The movie is on screen from the first player call until BinkClose,
             // including skipped movies held on their last frame and long gaps
             // between wrapped calls. Keep frame generation off for all of it.
+            #[cfg(windows)]
             victory_gpu::streamline::bink_movie_opened();
             if !plausible(m) {
                 tracing::warn!(
@@ -248,6 +249,7 @@ fn skipped(movie: *mut Movie) -> bool {
         // before the normal Bink sign below, so without this the frame
         // generation gate's bounded idle lease would expire while the last
         // frame (and its letterbox borders) is still on screen.
+        #[cfg(windows)]
         victory_gpu::streamline::note_bink_movie();
     }
     skip
@@ -258,6 +260,7 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
         .as_mut()
         .is_some_and(|movies| movies.remove(&(movie as usize)).is_some())
     {
+        #[cfg(windows)]
         victory_gpu::streamline::bink_movie_closed();
     }
     forward(CLOSE, movie, a, b, c)
@@ -273,6 +276,7 @@ macro_rules! wrapper {
             }
             // A movie frame is being shown or worked on: hold frame
             // generation off, even with VICTORY_SKIP_BINK=0.
+            #[cfg(windows)]
             victory_gpu::streamline::note_bink_movie();
             forward($i, movie, a, b, c)
         }

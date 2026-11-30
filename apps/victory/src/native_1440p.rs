@@ -23,6 +23,7 @@
 
 use anyhow::{Context, Result, ensure};
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+#[cfg(windows)]
 use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
 
@@ -282,6 +283,7 @@ pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
 /// From DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 /// `prepare_fsr_4k`, GPL-3.0-or-later), there for a 4K output; kept here
 /// with the 1440p one.
+#[cfg(windows)]
 pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
@@ -411,6 +413,7 @@ mod tests {
     /// scale, alone (4K output) and after the 1440p patch; the scaled
     /// branch then loads the mode's scale and the noted mode is its
     /// FidelityFX mode.
+    #[cfg(windows)]
     #[test]
     fn patches_the_upscaler_path() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
