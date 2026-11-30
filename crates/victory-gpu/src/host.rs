@@ -865,6 +865,48 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Since the last frame-rate line: objects [`bury`] handed to the thread
+/// that drops them, and that thread's microseconds dropping them.
+static BURIED_ASIDE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether what [`bury`] drops is dropped by a thread of its own, not by
+/// the thread that lands submissions or submits (`VICTORY_BURY_ASIDE=0`:
+/// by them, as before). Some 20,000 objects a frame, each a release.
+fn bury_aside_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Hands `done` to the thread that drops what was retired
+/// ([`bury_aside_on`]); gives it back when it is the caller's to drop.
+fn bury_aside(done: Vec<(u64, Retired)>) -> Option<Vec<(u64, Retired)>> {
+    type Grave = std::sync::mpsc::Sender<Vec<(u64, Retired)>>;
+    static GRAVE: OnceLock<Option<Grave>> = OnceLock::new();
+    if done.is_empty() || !bury_aside_on() {
+        return Some(done);
+    }
+    let grave = GRAVE.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory-burial".into())
+            .spawn(move || {
+                for done in take {
+                    let started = Instant::now();
+                    let n = done.len() as u64;
+                    drop(done);
+                    BURIED_ASIDE[0].fetch_add(n, Ordering::Relaxed);
+                    BURIED_ASIDE[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match grave {
+        Some(send) => send.send(done).err().map(|e| e.0),
+        None => Some(done),
+    }
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
@@ -889,7 +931,9 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    if let Some(done) = bury_aside(done) {
+        drop(done);
+    }
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
@@ -6231,6 +6275,14 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        let [buried, buried_us] = BURIED_ASIDE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+        if buried > 0.0 {
+            tracing::info!(
+                "retired objects dropped per frame by a thread of their own (VICTORY_BURY_ASIDE): {buried:.0} in {:.2} ms, \
+                 off the landing and submitting threads (the landing line's \"the rest\")",
+                buried_us / 1000.0
+            );
+        }
         let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
         if idle > 0 {
             tracing::info!("waits for landings given up with nothing left to land: {idle} since the start");
@@ -14221,6 +14273,8 @@ impl Meter {
                 // The queue's lock by place (`crate::descriptor::queue_site`).
                 let lock = crate::descriptor::QUEUE_LOCK.each_ref().map(|row| row.each_ref().map(|n| n.swap(0, Ordering::Relaxed)));
                 let [taken, waited, held, skipped] = lock;
+                let [posted, posted_held, posted_made] =
+                    crate::descriptor::QUEUE_POSTED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if taken.iter().sum::<u64>() + skipped.iter().sum::<u64>() > 0 {
                     let ms = |ns: u64| ns / 1_000_000;
                     tracing::info!(
@@ -14230,7 +14284,8 @@ impl Meter {
                          taking the slots due, {} ms making slots due, {} ms for stale views; not taken {} times, as nothing would \
                          have changed ({} noting a slot's record, {} by table reads, {} for stale views); since the start, {} slots \
                          taken out by a table read after the first of their frame (VICTORY_TABLED_REREAD=1), {} records of textures \
-                         the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)",
+                         the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0); changes noted without waiting \
+                         (VICTORY_QUEUE_POST): {posted}, {posted_held} of them left for the lock's holder, {posted_made} made",
                         taken.iter().sum::<u64>(),
                         taken[0],
                         taken[1],
