@@ -8,20 +8,25 @@ Fixes #
 
 <!-- What was wrong, and what this does about it. -->
 
+## Dependencies
+
+- Required PR links and merge order, if applicable
+
 ## How it was tested
 
 - Tested revision and commands run, with results and any skipped checks
 - Before and after results
-- For synthetic tests, name the adapter used, including WARP if applicable
 
 ### GPU evidence
 
-<!-- Fill in for changes to shader lowering, pipelines, lighting or ray tracing, or
-when reporting gameplay performance. See the applicable checks in CONTRIBUTING.md.
+<!-- Fill in for GPU tests, changes to shader lowering, pipelines, lighting or ray
+tracing, or gameplay performance claims. See the applicable checks in CONTRIBUTING.md.
 If a real GPU run is pending, say so. Share a sanitised summary and keep title data,
 captures and raw logs local. -->
 
-- GPU and driver, Series X or S profile, resolution, upscaling, frame generation and ray tracing settings
+- OS name and version, GPU vendor and model, and driver version
+- Adapter and code path actually exercised, including WARP if used, and skipped cases with reasons
+- Series X or S profile, resolution, upscaling, frame generation and ray tracing settings
 - Wave sizes tested (32 and/or 64 lanes), if relevant, and cache state
 - Matched save and scene, and the results for each tested revision
 

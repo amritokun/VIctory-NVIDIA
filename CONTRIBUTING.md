@@ -3,6 +3,7 @@
 ## Review checklist
 
 - Check open pull requests for overlap with the issue and files you are changing.
+- Link any PR this change depends on for build, test or runtime behaviour and state the required merge order. PR CI tests one merge revision per run. If you validate before the prerequisites land, test the combined changes in the stated order and report the base SHA, each PR head SHA and the results. After the prerequisites land, update the PR branch against `main` and review CI for the new merge revision.
 - Before rebasing, record the old base and head SHAs. After rebasing, use `git range-diff <old-base>..<old-head> <new-base>..<new-head>` to review the changes to the patch series.
 - After resolving conflicts, inspect the final diff against `main` and verify that the intended changes from both sides survived.
 - Review CI results for the tested merge revision. Report failures and skipped checks in the PR.
@@ -32,9 +33,9 @@ Complete the applicable checks and include the results in the PR.
 
 For changes to shader lowering, pipeline creation or scheduling, lighting, or ray tracing, a maintainer must review results from a real GPU on the tested revision before approving the PR. Refresh the evidence if a later change affects the tested path.
 
-Record the base and candidate revisions, GPU and driver, wave sizes if relevant, Series X or S profile, rendering settings and cache state.
+Record the base and candidate revisions, OS name and version, GPU vendor and model, driver version, wave sizes if relevant, Series X or S profile, rendering settings and cache state. For each test, report the adapter and code path actually exercised, including WARP if used, and any skipped cases with reasons.
 
-For each `victory.exe` tested, record its build commit, build profile, SHA-256 and any local build changes. The revision in the `scripts/bench.ps1` summary describes the checkout at the end of the run. Verify which build produced the executable separately.
+For each `victory.exe` tested, record its build commit, build profile, SHA-256 and any local build changes. Use the accompanying `build-info.txt` for CI release builds. The revision in the `scripts/bench.ps1` summary describes the checkout at the end of the run. Verify which build produced the executable separately.
 
 Choose a scenario relevant to the change. Describe the starting point, the action or route and the end of the test. For each base and candidate comparison, use the same title build and test rig. Match the relevant conditions for that scenario, such as the checkpoint, camera, settings, cache state and measurement window. Record any frame rate cap and identify any setting under test.
 
@@ -42,4 +43,4 @@ Before comparing gameplay FPS, confirm that the player can take control and that
 
 Testers can choose their own scenarios. Standing still, running a route and driving are different workloads. Report each workload separately and limit performance claims to the scenarios tested. If you could only run one revision or could not repeat the scenario, report the result as an observation and record the conditions.
 
-For synthetic shader regressions and WARP tests, record the adapter used and any skipped cases. Report these results alongside any real GPU results. Post a sanitised summary in the PR and follow the [asset policy](docs/asset-policy.md). Keep title data, captures and raw logs local.
+Report synthetic shader regression and WARP test results alongside any real GPU results. Post a sanitised summary in the PR and follow the [asset policy](docs/asset-policy.md). Keep title data, captures and raw logs local.
