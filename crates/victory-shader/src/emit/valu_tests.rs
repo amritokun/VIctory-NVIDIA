@@ -276,6 +276,12 @@ fn run_buffer_cases_on(
         let host = match Host::new(warp) {
             Ok(host) => host,
             Err(e) => {
+                // `VICTORY_REQUIRE_HW_GPU=1` (the switch `bitcode::opt` and
+                // `wave64_tests` use) makes a missing device a failure, so a
+                // run that must have exercised one cannot pass without it.
+                if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_some_and(|v| v == "1") {
+                    panic!("VICTORY_REQUIRE_HW_GPU=1 but no SM 6.6 {label} device: {e}");
+                }
                 too_old &= e.contains("supports SM 0x");
                 eprintln!("no SM 6.6 {label} device ({e}); skipped");
                 continue;

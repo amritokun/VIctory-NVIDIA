@@ -1392,7 +1392,13 @@ fn create() -> anyhow::Result<Host> {
             // A title's run says so and ends (the text already reads as the
             // reason); a test binary hands it back, so `host()` is `None` and
             // the device tests skip as they do without an adapter.
+            // `VICTORY_REQUIRE_HW_GPU=1` (the switch the shader tests use)
+            // makes that skip a failure instead, so a run that must have
+            // exercised the device cannot read as passed without one.
             if cfg!(test) {
+                if std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_some_and(|v| v == "1") {
+                    panic!("VICTORY_REQUIRE_HW_GPU=1 but no SM 6.6 device: {text}");
+                }
                 tracing::warn!("{text}");
                 return Err(anyhow::anyhow!("{text}"));
             }
