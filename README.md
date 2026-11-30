@@ -536,6 +536,13 @@ when they differ (another build of the title).
     marked, the rest marked as starting points).
 23. **Launcher**: the feeder's copy of `victory.exe` is never stale.
 24. **Diagnostics builds** compile again (`--features diagnostics`).
+25. **WEATHER FIX**: the season follows the story, so the weather no longer
+    stays stuck (after VI-Patch's PS5 "Weather fix", findings by idarius and
+    TaPiOn-).
+26. **MANUAL WEATHER**: 20 weather types of the game on demand, at once or over
+    10/30/60 seconds, without the game's cheat (saving and achievements stay).
+27. **F1 action rows** merged with upstream's SAVE AND CLOSE GAME: the three
+    rows that save stand last, PROFILE 1 SAVE/LOAD kept.
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
