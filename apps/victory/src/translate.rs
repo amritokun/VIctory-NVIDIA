@@ -589,6 +589,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             if !lock(&seen).insert(hash) {
                 return;
             }
+            // (Named in what the translator says of its marks, `VICTORY_MARK_WHY`.)
+            victory_shader::emit::set_mark_label(&hash.to_hex()[..16]);
             match contain_panic(|| victory_hle::modules::d3d12x::precompile(&bytes)) {
                 Ok(_) => {
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;

@@ -173,6 +173,62 @@ impl<'a> Lower<'a> {
         Ok((address[0], address[1]))
     }
 
+    /// With [`crate::emit::shader::mark_writes`]: a buffer store or atomic
+    /// through the descriptor `src`, at byte `byte` of its view, marks the
+    /// page of title memory it writes ([`crate::emit::shader::SLOT_WRITTEN`]),
+    /// where the view's title address is known: a view at a fixed place of a
+    /// table ([`Self::view_address`]) or one picked from the heap
+    /// ([`Self::heap_view_address`]). Else it is counted as not marked, and
+    /// the program does not say it marks what it writes.
+    pub(super) fn mark_written(&mut self, src: &Source, byte: V, guard: Option<V>) -> Result<(), Why> {
+        use super::{Cast, pred};
+        use crate::emit::shader::{MEMORY_PAGES, SLOT_WRITTEN};
+        if !crate::emit::shader::mark_writes() {
+            return Ok(());
+        }
+        let address = match *src {
+            // (A view not picked from the heap is no heap view: not marked,
+            // not refused.)
+            Source::Loaded { load, first: 0 } => self.view_address(load).or_else(|| self.heap_view_address(load).ok()),
+            _ => None,
+        };
+        let Some((lo, hi)) = address else {
+            let what = match *src {
+                Source::Loaded { first: 0, .. } => "a view whose title address the host does not give",
+                Source::Loaded { .. } => "a descriptor loaded from within a table entry",
+                _ => "a root view, or a descriptor that differs between lanes or is chosen by control flow",
+            };
+            crate::emit::shader::mark_why(format_args!("not marked: a store or atomic through {what}"));
+            self.unmarked += 1;
+            return Ok(());
+        };
+        let c = self.cur;
+        // The page: (hi:lo + byte) >> 16, with the carry out of the low half.
+        let sum = self.s.m.bin(c, Bin::Add, lo, byte);
+        let carried = self.s.m.cmp(c, pred::IULT, sum, lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, carried, self.s.t.i32);
+        let high = self.s.m.bin(c, Bin::Add, hi, carry);
+        let k16 = self.s.m.i32(16);
+        let up = self.s.m.bin(c, Bin::Shl, high, k16);
+        let down = self.s.m.bin(c, Bin::LShr, sum, k16);
+        let page = self.s.m.bin(c, Bin::Or, up, down);
+        let pages = self.s.m.i32(MEMORY_PAGES);
+        let inside = self.s.m.cmp(c, pred::IULT, page, pages);
+        let k2 = self.s.m.i32(2);
+        let at = self.s.m.bin(c, Bin::Shl, page, k2);
+        // (Dword 0 is a sink for addresses past the table.)
+        let sink = self.s.m.i32(0);
+        let at = self.s.m.select(c, inside, at, sink);
+        let written = self.s.root_uav_handle(SLOT_WRITTEN);
+        let (one, iu, mask, align) = (self.s.m.i32(1), self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let marking = self.begin_guarded(guard);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[written, at, iu, one, iu, iu, iu, mask, align]);
+        self.end_guarded(marking, &[]);
+        self.marked += 1;
+        Ok(())
+    }
+
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
     /// the code also reads as numbers: the console compiler computes sizes
     /// from descriptor bits (an image's width, height, depth, levels; a

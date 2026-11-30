@@ -1564,6 +1564,37 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The compare's index of unmarked ranges finds what looking through
+    /// all of them found: every range of the copy that overlaps, and no other.
+    #[test]
+    fn unmarked_index_finds_the_overlapping_ranges_of_the_copy() {
+        let unmarked: Vec<(u64, usize, usize, u64)> = vec![
+            (1, 100, 200, 1),
+            (1, 0, 1000, 2),
+            (1, 300, 310, 3),
+            (2, 150, 160, 4),
+            (1, 500, 600, 5),
+            (1, 190, 210, 6),
+        ];
+        let index = super::UnmarkedIndex::new(&unmarked);
+        for id in [1, 2, 3] {
+            for from in (0..1100).step_by(7) {
+                for len in [1, 10, 95, 400] {
+                    let to = from + len;
+                    let mut found: Vec<u64> = index.overlapping(id, from, to).map(|r| r.2).collect();
+                    let mut all: Vec<u64> = unmarked
+                        .iter()
+                        .filter(|&&(i, a, b, _)| i == id && a < to && from < b)
+                        .map(|r| r.3)
+                        .collect();
+                    found.sort_unstable();
+                    all.sort_unstable();
+                    assert_eq!(found, all, "copy {id}, [{from}, {to})");
+                }
+            }
+        }
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
@@ -3352,6 +3383,10 @@ struct CardShared {
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
+    /// With [`written_compare`]: the compare's counters of pieces left
+    /// unhashed and of misses ([`WRITTEN_COUNTERS_BYTES`]): PC memory,
+    /// mapped (buffer, mapping).
+    written_counters: (ID3D12Resource, usize),
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent readback mapping,
@@ -3392,6 +3427,181 @@ struct CardWork {
 // `CARD_WORK`.
 unsafe impl Send for CardWork {}
 
+/// Diagnostics: which shaders' declared writes the compare hashes, and how
+/// much of it changed (`VICTORY_DECLARED_BY=1`; off by default). A shader's
+/// declarations are kept in the list that records them ([`declared_by`]),
+/// go to its submission's card plan, and when the flight lands each piece
+/// the compare hashed is counted for every shader whose declarations reach
+/// it ([`declared_by_hashed`]). The pieces hashed and found the same are what
+/// a record of the pieces shaders actually write would spare.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn declared_by_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DECLARED_BY"))
+}
+
+/// A shader (its hash as a number) declares `[address, address + len)` of
+/// `shadow` written in `list`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn declared_by(list: &HostList, shadow: &crate::shadow::Shadow, address: u64, len: u64, shader: u64) {
+    if !declared_by_on() || !shadow.carded() || len == 0 {
+        return;
+    }
+    list.deferred().declared_by.insert((shadow.id(), address as usize, (address + len) as usize, shader));
+}
+
+/// Per shader: pieces hashed, of them found changed; then all pieces hashed
+/// and those no declaration of a known shader reaches (under `u64::MAX`).
+#[cfg(feature = "diagnostics")]
+static DECLARED_BY: Mutex<Option<std::collections::HashMap<u64, [u64; 2]>>> = Mutex::new(None);
+
+/// A landed flight's compare results: each piece counted for the shaders
+/// whose declarations reach it.
+#[cfg(feature = "diagnostics")]
+fn declared_by_hashed(plan: &CardPlan, differs: &[u32]) {
+    let mut all = DECLARED_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    for r in plan.ranges.iter().filter(|r| !r.picked && r.compared) {
+        let (id, (from, to)) = (r.shadow.id(), r.declared);
+        // Per shader, what it declared over this range, joined.
+        let mut per: std::collections::BTreeMap<u64, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
+        for &(_, a, b, shader) in plan.declared_by.iter().filter(|d| d.0 == id && d.1 < to && from < d.2) {
+            per.entry(shader).or_default().push((a, b));
+        }
+        for spans in per.values_mut() {
+            join_ranges(spans, []);
+        }
+        let start = r.shadow.span().0 as usize;
+        for p in 0..r.span.pieces {
+            let (lo, hi) = r.shadow.card_piece(&r.span, p);
+            let (lo, hi) = (start + lo, start + hi);
+            let changed = differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+            let mut known = false;
+            for (shader, spans) in &per {
+                if touches(spans, lo, hi) {
+                    known = true;
+                    let e = all.entry(*shader).or_default();
+                    e[0] += 1;
+                    e[1] += u64::from(changed);
+                }
+            }
+            let e = all.entry(u64::MAX).or_default();
+            e[0] += 1;
+            e[1] += u64::from(!known);
+        }
+    }
+}
+
+/// For the frame-rate line ([`declared_by_on`]).
+#[cfg(feature = "diagnostics")]
+fn declared_by_line(frames: f64) {
+    if !declared_by_on() {
+        return;
+    }
+    let all = DECLARED_BY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let [total, unknown] = all.get(&u64::MAX).copied().unwrap_or_default();
+    let mut by: Vec<(u64, [u64; 2])> = all.into_iter().filter(|(s, _)| *s != u64::MAX).collect();
+    by.sort_unstable_by_key(|(_, [hashed, _])| std::cmp::Reverse(*hashed));
+    let mb = |pieces: u64| pieces as f64 * 65536.0 / 1e6 / frames;
+    tracing::info!(
+        "the compare per frame (VICTORY_DECLARED_BY): {:.0} pieces hashed ({:.0} MB), {:.0} of them no shader of a list declared",
+        total as f64 / frames,
+        mb(total),
+        unknown as f64 / frames,
+    );
+    for (shader, [hashed, changed]) in by.into_iter().take(15) {
+        tracing::info!(
+            "  declared by shader {shader:016x}: {:.0} pieces a frame hashed ({:.0} MB), {:.1} changed ({:.1}%), {:.0} MB hashed for nothing",
+            hashed as f64 / frames,
+            mb(hashed),
+            changed as f64 / frames,
+            100.0 * changed as f64 / hashed.max(1) as f64,
+            mb(hashed - changed),
+        );
+    }
+}
+
+/// How the compare uses the pages shaders mark written
+/// (`victory_shader::emit::SLOT_WRITTEN`, translated with
+/// `VICTORY_MARK_WRITES=1`): `VICTORY_WRITTEN_COMPARE=check` (1) hashes as
+/// before and counts the pieces found changed whose page no shader marked
+/// (each a write the marks miss); `skip` (2) hashes only the pieces of
+/// marked pages, where every declaration of the submission over them came
+/// from a shader that marks all it writes; anything else (0): as before.
+pub(crate) fn written_compare() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !victory_shader::emit::mark_writes() {
+            return 0;
+        }
+        match std::env::var("VICTORY_WRITTEN_COMPARE").ok().as_deref() {
+            Some("check") => 1,
+            Some("skip") => 2,
+            _ => 0,
+        }
+    })
+}
+
+/// The pages shaders mark written: a dword per 64 KiB of title address
+/// space (`victory_shader::emit::SLOT_WRITTEN`), on the card, made at first
+/// use (zeros: a committed buffer starts so).
+pub(crate) fn written_pages() -> Option<u64> {
+    static PAGES: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    let buffer = PAGES
+        .get_or_init(|| {
+            let made = host()?.uav_buffer(u64::from(victory_shader::emit::MEMORY_PAGES) * 4);
+            if let Some(b) = &made {
+                name(b, || "pages shaders wrote".into());
+            }
+            made
+        })
+        .as_ref()?;
+    // SAFETY: a live buffer.
+    Some(unsafe { buffer.GetGPUVirtualAddress() })
+}
+
+/// The title page of a host copy's piece 0 (its first byte's), if the
+/// pages shaders mark reach it.
+fn written_page0(shadow: &crate::shadow::Shadow) -> Option<u32> {
+    let page = shadow.span().0 >> 16;
+    (page + shadow.span().1.div_ceil(1 << 16) + 1 < u64::from(victory_shader::emit::MEMORY_PAGES)).then_some(page as u32)
+}
+
+/// Since the last frame-rate line ([`written_compare`]): passes over spans of
+/// host copies with each mode, their pieces; read from the card: pieces
+/// skipped unmarked, pieces found changed without a mark (misses).
+static WRITTEN_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Diagnostics: for spans that lost the marks to an unmarked declaration,
+/// the shader that declared it (0: none, outside a draw, or not known) and
+/// the pieces of those spans.
+#[cfg(feature = "diagnostics")]
+static WRITTEN_WHOM: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+
+/// The bytes of the compare's counters of the marked pages' modes
+/// ([`CardShared::written_counters`]): pieces left unhashed, unmarked
+/// (`SKIPPED_AT` in [`CARD_COMPARE`]), and pieces found changed whose page
+/// no shader marked (`MISSED_AT`).
+pub(crate) const WRITTEN_COUNTERS_BYTES: u64 = 16;
+
+impl CardShared {
+    /// The compare's counters and the pages shaders mark (parameters 4 and
+    /// 5), for a list with its root signature set: bound for every single
+    /// pass, as the root signature has them, read only by those told 8, 16
+    /// or 32 ([`written_compare`]).
+    ///
+    /// # Safety
+    /// An open list with the compare's root signature.
+    unsafe fn bind_written(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: the caller's; live buffers of ours.
+        unsafe {
+            let counters = self.written_counters.0.GetGPUVirtualAddress();
+            list.SetComputeRootUnorderedAccessView(4, counters);
+            list.SetComputeRootUnorderedAccessView(5, written_pages().filter(|_| written_compare() != 0).unwrap_or(counters));
+        }
+    }
+}
+
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
 /// Takes `n` entries of [`CardShared::jobs`] for the plan being made, or
@@ -3427,7 +3637,10 @@ fn take_card_jobs(n: u32, cap: u32, counted: &mut bool) -> Option<u32> {
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+// The counters of `written`'s modes in `counters` (bytes): pieces skipped, misses.
+#define SKIPPED_AT 0u
+#define MISSED_AT 4u
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
@@ -3435,13 +3648,23 @@ cbuffer Span : register(b0) {
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
     uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    // With 8, 16 or 32: the title page (64 KiB) of the copy's piece 0 in `written`.
+    // 8: a piece whose page no shader marked is taken as unchanged, not hashed;
+    // 16: as without, and a piece found changed whose page is unmarked is counted (a miss);
+    // 32: the pieces' marks are cleared, nothing else.
+    uint written_page0;
 };
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+// The counters of `written`'s modes (`SKIPPED_AT`, `MISSED_AT`).
+RWByteAddressBuffer counters : register(u2);
+// A dword per 64 KiB of title memory, set by shaders that write it (`SLOT_WRITTEN`).
+RWByteAddressBuffer written : register(u3);
 groupshared uint4 parts[64];
+groupshared uint unmarked;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
@@ -3451,6 +3674,23 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
+    // The pages shaders marked (`written`): cleared (32), or a piece unmarked left unhashed (8).
+    uint page = (written_page0 + piece) * 4u;
+    if ((compare & 40u) != 0u) {
+        if (thread == 0u) {
+            unmarked = 0u;
+            if ((compare & 32u) != 0u) {
+                written.Store(page, 0u);
+            } else if (written.Load(page) == 0u) {
+                unmarked = 1u;
+                // Unchanged: no flag; the hash stored stays the one of these bytes.
+                differs.Store(out_at + id.x * 4u, 0u);
+                counters.InterlockedAdd(SKIPPED_AT, 1u);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if ((compare & 32u) != 0u || unmarked != 0u) return;
+    }
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
     // Eight loads at once: one after the other, each waits for memory.
@@ -3498,10 +3738,13 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        bool differ = any(h != hashes.Load4(piece * 16u));
+        differs.Store(out_at + id.x * 4u, (folded << 1u) | (differ ? 1u : 0u));
+        // Checked (16): changed where no shader marked its page.
+        if ((compare & 16u) != 0u && differ && written.Load(page) == 0u) counters.InterlockedAdd(MISSED_AT, 1u);
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
+        if ((compare & 2u) != 0u) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
     }
@@ -3521,15 +3764,15 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32, page0: u32) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, page0];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -3784,6 +4027,9 @@ struct CardPlan {
     _fallback_uploads: Vec<ID3D12Resource>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
+    /// Diagnostics: the declarations of its lists, by shader ([`declared_by`]).
+    #[cfg(feature = "diagnostics")]
+    declared_by: Vec<(u64, usize, usize, u64)>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3823,6 +4069,21 @@ struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// With [`written_compare`]: ranges declared written by anything but a
+    /// shader that marks all it writes (`HostShader::marks_writes`): host
+    /// copy, title addresses, and (diagnostics) the shader that declared it
+    /// (0: none, or not known). The compare hashes them whole. Each range
+    /// once per list (`unmarked_seen`), emptied with the list ([`Deferred::clear`]):
+    /// a reused list kept every frame's before, and the compare, which
+    /// looks through them for every range it compares, took 300 ms a frame.
+    unmarked: Vec<(u64, usize, usize, u64)>,
+    /// The ranges in `unmarked` (host copy, address, bytes).
+    unmarked_seen: std::collections::HashSet<(u64, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Diagnostics (`VICTORY_DECLARED_BY=1`, [`declared_by`]): which shader
+    /// declared which range of which host copy written, in this list: host
+    /// copy, title addresses, shader.
+    #[cfg(feature = "diagnostics")]
+    declared_by: std::collections::HashSet<(u64, usize, usize, u64)>,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -3935,6 +4196,8 @@ impl Deferred {
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
+        self.unmarked.clear();
+        self.unmarked_seen.clear();
         self.filled.clear();
         self.constants.clear();
         self.batch_writes = None;
@@ -4303,6 +4566,15 @@ mod relay_tests {
         assert_eq!(landable(&line[3..], 6), 2);
     }
 
+    /// The compare's counters of the marked pages lie where the host reads
+    /// them: the first two dwords of their own buffer.
+    #[test]
+    fn the_marked_pages_counters_are_where_the_host_reads_them() {
+        assert!(super::CARD_COMPARE.contains("#define SKIPPED_AT 0u"));
+        assert!(super::CARD_COMPARE.contains("#define MISSED_AT 4u"));
+        assert!(super::WRITTEN_COUNTERS_BYTES >= 8);
+    }
+
     /// A piece flagged under one range of a plan is fetched under every
     /// range that holds a part of it; pieces of other copies are not.
     #[test]
@@ -4524,6 +4796,14 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<Vec<(usize, usize)>>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// Diagnostics: the declarations of the submission's lists, by shader
+    /// ([`declared_by`]), for its plan.
+    #[cfg(feature = "diagnostics")]
+    declared_by: Vec<(u64, usize, usize, u64)>,
+    /// With [`written_compare`]: the ranges declared by anything but a
+    /// shader that marks what it writes (host copy, title addresses, who
+    /// declared it), hashed whole.
+    unmarked: Vec<(u64, usize, usize, u64)>,
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -6126,6 +6406,53 @@ impl RelayBack {
     }
 }
 
+/// For the frame-rate line, with [`written_compare`]: how the compare used
+/// the pages shaders mark, per frame since the last one.
+fn written_line(frames: f64) {
+    if written_compare() == 0 {
+        return;
+    }
+    let w: Vec<f64> = WRITTEN_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    // The card's counters, read and set back (a count the card adds
+    // meanwhile may be lost: they are for the line).
+    let [skipped, missed] = CARD_SHARED.get().map_or([0, 0], |shared| {
+        let at = shared.written_counters.1;
+        // SAFETY: two dwords inside the counters' mapping.
+        unsafe {
+            let p = at as *mut u32;
+            let read = [p.read_volatile(), p.add(1).read_volatile()];
+            p.write_volatile(0);
+            p.add(1).write_volatile(0);
+            read
+        }
+    });
+    tracing::info!(
+        "the compare and the pages shaders mark (VICTORY_WRITTEN_COMPARE={}) per frame: {:.0} pieces in spans every declaration of \
+         came from a shader that marks, {:.0} in others (hashed whole); {:.1} pieces left unhashed, unmarked; {:.2} pieces found \
+         changed whose page no shader marked (misses){}",
+        if written_compare() == 1 { "check" } else { "skip" },
+        w[1],
+        w[0],
+        f64::from(skipped) / frames,
+        f64::from(missed) / frames,
+        if missed > 0 { ": a write the marks miss, the skip would lose it" } else { "" },
+    );
+    #[cfg(feature = "diagnostics")]
+    {
+        let whom = WRITTEN_WHOM.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut whom: Vec<(u64, u64)> = whom.into_iter().collect();
+        whom.sort_unstable_by_key(|w| std::cmp::Reverse(w.1));
+        let named: Vec<String> = whom
+            .iter()
+            .take(6)
+            .map(|(who, n)| format!("{} {:.0}", if *who == 0 { "(no shader)".to_string() } else { format!("{who:016x}") }, *n as f64 / frames))
+            .collect();
+        if !named.is_empty() {
+            tracing::info!("  spans hashed whole for a declaration not marked, by who declared it (pieces a frame): {}", named.join(", "));
+        }
+    }
+}
+
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -6468,6 +6795,56 @@ struct DeclaredScratch {
 thread_local! {
     /// Empty tables reused by consecutive collections on this thread.
     static SPARE_DECLARED: std::cell::Cell<Option<DeclaredScratch>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`written_compare`]: the ranges `runs` declared written by anything
+/// but a shader that marks what it writes, and the views shaders pick by
+/// index (declared apart, never marked): host copy, title addresses, who
+/// declared it (0: none, or not known). Nothing without it.
+fn unmarked_of(runs: &[&HostList], picked: &crate::picked::Ranges) -> Vec<(u64, usize, usize, u64)> {
+    if written_compare() == 0 {
+        return Vec::new();
+    }
+    let mut unmarked: Vec<(u64, usize, usize, u64)> = runs.iter().flat_map(|l| l.deferred().unmarked.clone()).collect();
+    unmarked.extend(picked.written.iter().map(|(s, a, l)| (s.id(), *a, a + l, 0)));
+    unmarked
+}
+
+/// [`unmarked_of`]'s ranges by host copy, for the compare: each compared
+/// range looks only at the unmarked ranges of its own copy that overlap it,
+/// not through all of them.
+struct UnmarkedIndex {
+    /// Host copy → its ranges (from, to, who) by `from`, and the furthest
+    /// `to` up to each of them (so the first that may reach a title address
+    /// is found by halving).
+    by_copy: std::collections::HashMap<u64, (Vec<(usize, usize, u64)>, Vec<usize>)>,
+}
+
+impl UnmarkedIndex {
+    fn new(unmarked: &[(u64, usize, usize, u64)]) -> UnmarkedIndex {
+        let mut by_copy: std::collections::HashMap<u64, (Vec<(usize, usize, u64)>, Vec<usize>)> =
+            std::collections::HashMap::new();
+        for &(id, a, b, who) in unmarked {
+            by_copy.entry(id).or_default().0.push((a, b, who));
+        }
+        for (ranges, reach) in by_copy.values_mut() {
+            ranges.sort_unstable_by_key(|r| r.0);
+            let mut furthest = 0;
+            reach.extend(ranges.iter().map(|r| {
+                furthest = furthest.max(r.1);
+                furthest
+            }));
+        }
+        UnmarkedIndex { by_copy }
+    }
+
+    /// The ranges of host copy `id` that overlap `[from, to)`.
+    fn overlapping(&self, id: u64, from: usize, to: usize) -> impl Iterator<Item = &(usize, usize, u64)> {
+        let (ranges, reach) = self.by_copy.get(&id).map_or((&[][..], &[][..]), |(r, f)| (&r[..], &f[..]));
+        // Before `first`, none reaches past `from`.
+        let first = reach.partition_point(|&furthest| furthest <= from);
+        ranges[first..].iter().take_while(move |r| r.0 < to).filter(move |r| r.1 > from)
+    }
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
@@ -6891,6 +7268,12 @@ impl Host {
         name(&differs, || "card compare results".into());
         let (jobs, jobs_data) = self.upload_buffer_own(JOBS).ok_or_else(windows::core::Error::empty)?;
         name(&jobs, || "card compare batch jobs".into());
+        // The marked pages' counters (`SKIPPED_AT`, `MISSED_AT` in
+        // [`CARD_COMPARE`]): bound for every single pass, as the root
+        // signature has them, with or without the marks.
+        let (written_counters, written_counters_data) =
+            self.shared_buffer(WRITTEN_COUNTERS_BYTES).ok_or_else(windows::core::Error::empty)?;
+        name(&written_counters, || "card compare marked pages' counters".into());
         // SAFETY: the blobs' own bytes; each root signature is inside its
         // shader.
         unsafe {
@@ -6926,6 +7309,7 @@ impl Host {
                     batch_pso,
                     jobs: (jobs, jobs_data as usize, JOBS),
                     differs: (differs, data as usize, RESULTS),
+                    written_counters: (written_counters, written_counters_data as usize),
                 },
                 CardWork {
                     sync: vec![list()?],
@@ -6953,11 +7337,20 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    /// `unmarked`: the ranges declared by anything but a shader that marks
+    /// what it writes ([`written_compare`], [`unmarked_of`]).
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        unmarked: Vec<(u64, usize, usize, u64)>,
+    ) -> Option<CardPlan> {
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let mut take = self.card_take(declared, picked, order.as_deref_mut())?;
+        take.unmarked = unmarked;
         self.card_record(take, order, flown)
     }
 
@@ -7020,6 +7413,10 @@ impl Host {
             dirty,
             whole,
             own,
+            // (The caller's, who has the lists.)
+            #[cfg(feature = "diagnostics")]
+            declared_by: Vec::new(),
+            unmarked: Vec::new(),
         })
     }
 
@@ -7035,6 +7432,9 @@ impl Host {
             dirty,
             whole,
             own,
+            #[cfg(feature = "diagnostics")]
+            declared_by,
+            unmarked,
         } = take;
         let shared = CARD_SHARED.get()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -7184,13 +7584,14 @@ impl Host {
                                 list.SetComputeRootSignature(&shared.root);
                                 list.SetPipelineState(&shared.pso);
                                 list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                shared.bind_written(list);
                                 bound_batch = Some(false);
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                             for run in runs {
-                                card_pass(list, &run, size as u32, 0, 0);
+                                card_pass(list, &run, size as u32, 0, 0, 0);
                             }
                         }
                     }
@@ -7220,6 +7621,8 @@ impl Host {
             sends: own.map(send::Own::memory),
             _fallback_uploads: fallback_uploads,
             upload_slot,
+            #[cfg(feature = "diagnostics")]
+            declared_by,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -7339,7 +7742,10 @@ impl Host {
                         },
                     }]);
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
-                    if card_batch() {
+                    // (While the pages shaders mark are used, plans are
+                    // compared in single passes, which read the marks: the
+                    // batched compare does not.)
+                    if card_batch() && written_compare() == 0 {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
                         // for one batched dispatch per copy and mode.
                         #[derive(PartialEq, Eq)]
@@ -7416,6 +7822,7 @@ impl Host {
                                     list.SetComputeRootSignature(&shared.root);
                                     list.SetPipelineState(&shared.pso);
                                     list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                    shared.bind_written(list);
                                     bound_batch = Some(false);
                                     last_bound = (0, 0);
                                 }
@@ -7426,7 +7833,7 @@ impl Host {
                                 }
                                 for idx in indices {
                                     let r = &plan.ranges[idx];
-                                    card_pass(list, &r.span, key.size, r.at, key.mode);
+                                    card_pass(list, &r.span, key.size, r.at, key.mode, 0);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -7435,7 +7842,9 @@ impl Host {
                         list.SetComputeRootSignature(&shared.root);
                         list.SetPipelineState(&shared.pso);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        shared.bind_written(list);
                         let mut last_bound = (0u64, 0u64);
+                        let unmarked_index = UnmarkedIndex::new(if written_compare() != 0 { &unmarked[..] } else { &[] });
                         for r in plan.ranges.iter().filter(|r| r.compared) {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
@@ -7449,8 +7858,86 @@ impl Host {
                             // (`lazy`'s keep what they find: a piece left out
                             // keeps its old hashes, one compared takes new ones.)
                             let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                            card_pass(list, &r.span, size as u32, r.at, mode);
+                            // The pages shaders marked ([`written_compare`]): for the
+                            // pieces no declaration of anything but a shader that
+                            // marks all it writes reaches; the others are hashed
+                            // whole. The pass is cut into runs of each.
+                            let page0 = written_page0(&r.shadow);
+                            let marking = written_compare() != 0 && page0.is_some() && !r.picked;
+                            let pieces = r.span.pieces as usize;
+                            let mut blocked = vec![!marking; pieces];
+                            if marking && pieces > 0 {
+                                let start = r.shadow.span().0 as usize;
+                                let (title_from, title_to) = (start + r.span.from as usize, start + r.span.to as usize);
+                                #[cfg(feature = "diagnostics")]
+                                let mut whom: Vec<(u64, u64)> = Vec::new();
+                                for &(a, b, _who) in unmarked_index.overlapping(r.shadow.id(), title_from, title_to) {
+                                    let (a, b) = (a.max(title_from) - start, b.min(title_to) - start);
+                                    let first = r.shadow.card_piece_of(a).saturating_sub(r.span.first) as usize;
+                                    let last = (r.shadow.card_piece_of(b - 1).saturating_sub(r.span.first) as usize).min(pieces - 1);
+                                    let mut newly = 0;
+                                    for piece in &mut blocked[first.min(last)..=last] {
+                                        newly += u64::from(!*piece);
+                                        *piece = true;
+                                    }
+                                    #[cfg(feature = "diagnostics")]
+                                    match whom.iter_mut().find(|w| w.0 == _who) {
+                                        Some(w) => w.1 += newly,
+                                        None => whom.push((_who, newly)),
+                                    }
+                                    let _ = newly;
+                                }
+                                // (Diagnostics: who stood in the way, in pieces.)
+                                #[cfg(feature = "diagnostics")]
+                                if !whom.is_empty() {
+                                    let mut all = WRITTEN_WHOM.lock().unwrap_or_else(|e| e.into_inner());
+                                    let all = all.get_or_insert_with(Default::default);
+                                    for (who, n) in whom {
+                                        *all.entry(who).or_default() += n;
+                                    }
+                                }
+                            }
+                            let mut k = 0;
+                            while k < pieces {
+                                let whole = blocked[k];
+                                let run = blocked[k..].iter().take_while(|&&b| b == whole).count();
+                                let span = crate::shadow::CardSpan { first: r.span.first + k as u32, pieces: run as u32, ..r.span };
+                                let mode = match (!whole, written_compare()) {
+                                    (true, 1) => mode | 16,
+                                    (true, 2) => mode | 8,
+                                    _ => mode,
+                                };
+                                if written_compare() != 0 {
+                                    WRITTEN_STATS[usize::from(!whole)].fetch_add(run as u64, Ordering::Relaxed);
+                                }
+                                card_pass(list, &span, size as u32, r.at + k as u32, mode, page0.unwrap_or(0));
+                                k += run;
+                            }
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The marks are cleared once the submission's compares
+                        // have read them: a page two copies hold is compared in
+                        // both.
+                        if written_compare() != 0 {
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                            }]);
+                            for r in plan.ranges.iter().filter(|r| r.compared) {
+                                let (Some(before_gpu), size, Some(page0)) =
+                                    (r.shadow.card_before_gpu(), r.shadow.card_hash_size(), written_page0(&r.shadow))
+                                else {
+                                    continue;
+                                };
+                                list.SetComputeRootShaderResourceView(1, r.shadow.buffer_gpu());
+                                list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                                card_pass(list, &r.span, size as u32, r.at, 32, page0);
+                            }
                         }
                     }
                     crate::cardmeter::end(list, timed);
@@ -7660,6 +8147,12 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        #[cfg(feature = "diagnostics")]
+        if declared_by_on() && let Some(differs) = differs {
+            for &(plan, _) in plans {
+                declared_by_hashed(plan, differs);
+            }
+        }
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -9076,13 +9569,36 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = batch.take_declared();
+        let unmarked = unmarked_of(runs, &picked);
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            let take = self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())));
+            (None, take.map(|mut take| {
+                take.unmarked = unmarked;
+                take
+            }))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            (self.card_before(&declared, &picked, flown, unmarked), None)
+        };
+        // Diagnostics (`VICTORY_DECLARED_BY`): which shader declared what, for
+        // the plan, made now or by the thread that sends.
+        #[cfg(feature = "diagnostics")]
+        let (card, take) = {
+            let by: Vec<(u64, usize, usize, u64)> = if declared_by_on() {
+                runs.iter().flat_map(|l| l.deferred().declared_by.iter().copied().collect::<Vec<_>>()).collect()
+            } else {
+                Vec::new()
+            };
+            let card = card.map(|mut plan| {
+                plan.declared_by.extend(by.iter().copied());
+                plan
+            });
+            (card, take.map(|mut take| {
+                take.declared_by = by;
+                take
+            }))
         };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
@@ -10904,6 +11420,14 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        // (Before the shortcut below: a range declared by a shader that marks
+        // and again by one that does not is unmarked.)
+        if written_compare() != 0
+            && !crate::draw::stage_marks()
+            && deferred.unmarked_seen.insert((shadow.id(), address, len))
+        {
+            deferred.unmarked.push((shadow.id(), address, address + len, crate::draw::stage_shader()));
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
@@ -13952,6 +14476,10 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        // (The compare runs with flights sent ahead or not.)
+        #[cfg(feature = "diagnostics")]
+        declared_by_line(frames);
+        written_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
