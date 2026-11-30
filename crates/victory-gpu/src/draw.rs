@@ -613,8 +613,6 @@ pub(crate) struct State {
     /// Whether `targets` have already been transitioned to `RENDER_TARGET`
     /// since the last `set_targets`, `synced`, or `reset`.
     targets_synced: bool,
-    /// Last host state transitioned for `depth` (0 when invalidated).
-    last_depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// Whether the title has supplied a topology to restore after internal work.
@@ -1909,7 +1907,6 @@ impl State {
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
-        self.last_depth_state = 0;
         self.topology = 0;
         self.topology_set = false;
         self.host_targets = None;
@@ -2098,7 +2095,6 @@ impl State {
             return;
         };
         self.targets_synced = false;
-        self.last_depth_state = 0;
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -2251,7 +2247,6 @@ impl State {
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.targets_synced = false;
-        self.last_depth_state = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2609,10 +2604,11 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
-            }
+            // Shader views, texture copies and internal passes can move the
+            // same host texture independently of this draw state. Ask the
+            // list's resource-state tracker rather than a cached request;
+            // it emits no barrier when the actual state is already correct.
+            crate::list::ensure_state(list, self.depth as This, state);
         }
         true
     }
@@ -6459,7 +6455,6 @@ impl State {
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
-        self.last_depth_state = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
             self.batch = None;
         }
