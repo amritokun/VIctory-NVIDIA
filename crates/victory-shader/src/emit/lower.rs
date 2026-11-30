@@ -13160,7 +13160,12 @@ impl<'a> Lower<'a> {
             let mut args = Vec::new();
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write a float format.
-                if *offen || *offset != 0 {
+                // The store goes to `index` alone, so one of fewer channels
+                // (taken since stores of four only) is refused at any byte
+                // offset at all: a scalar `soffset` or the descriptor's base
+                // adds to `off` as the instruction's own offset does, and
+                // written at the index it would land on another element.
+                if *offen || *offset != 0 || (count < 4 && self.s.m.int_value(off) != Some(0)) {
                     return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);

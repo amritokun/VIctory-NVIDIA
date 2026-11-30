@@ -2752,6 +2752,35 @@ fn scalar_pack_takes_low_halves_and_keeps_scc() {
     });
 }
 
+/// A typed store of fewer than four channels at a byte offset its element
+/// index leaves out (here a scalar `soffset`) is refused: written at the
+/// index alone it would land on another element. An inline 0 is no offset.
+#[test]
+fn typed_stores_of_some_channels_at_a_scalar_offset_are_refused() {
+    let used = || {
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }]
+    };
+    let store = |soffset: u32| {
+        let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+        body.push(0x7E04_02F2); // v_mov_b32 v2, 1.0
+        // buffer_store_format_x v2, v0, s[8:11] idxen, soffset as given.
+        let [first, second] = mubuf_idxen(0x04, 2, 0, 8);
+        body.extend([first, (second & 0x00FF_FFFF) | soffset << 24]);
+        build_table_typed_cs(&body, used())
+    };
+    assert!(store(0x80).is_ok(), "soffset 0");
+    assert!(store(20).is_err(), "soffset s20");
+}
+
 /// A typed store that names fewer than four channels writes the others as zero.
 #[test]
 fn typed_stores_of_some_channels_write_zero_to_the_rest() {
