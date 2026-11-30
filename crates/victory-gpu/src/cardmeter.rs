@@ -281,14 +281,25 @@ fn name_of(names: &std::collections::BTreeSet<String>) -> String {
     }
 }
 
-/// Microseconds between two timestamps of a clock of `frequency` ticks a
-/// second; 0 if the second is not after the first (a pair the card has not
-/// written, or a list that never ran).
-fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
-    if end <= begin || frequency == 0 {
-        return 0;
+/// Retire the label with its slot, even when the pair cannot be counted. A
+/// list that never ran must not lend its name to a later unnamed list.
+fn retire_sample(
+    names: &mut std::collections::HashMap<u32, String>,
+    pair: u32,
+    seen: &mut (u64, u64),
+    stamp: (u64, u64),
+    frequency: u64,
+) -> Option<(Option<String>, u64)> {
+    let name = names.remove(&pair);
+    if std::mem::replace(seen, stamp) == stamp {
+        return None;
     }
-    ((end - begin) as u128 * 1_000_000 / frequency as u128).min(10_000_000) as u64
+    let (begin, end) = stamp;
+    if end <= begin || frequency == 0 {
+        return None;
+    }
+    let us = ((end - begin) as u128 * 1_000_000 / frequency as u128).min(10_000_000) as u64;
+    Some((name, us))
 }
 
 /// The pairs recorded long enough ago are read and added to the totals the
@@ -313,10 +324,9 @@ pub(crate) fn collect() {
             let p = (m.mapped as *const u64).add(pair as usize * 2);
             (p.read_volatile(), p.add(1).read_volatile())
         };
-        if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
+        let Some((name, us)) = retire_sample(&mut m.names, pair, &mut m.seen[pair as usize], (begin, end), m.frequency) else {
             continue;
-        }
-        let us = micros(begin, end, m.frequency);
+        };
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
@@ -329,14 +339,14 @@ pub(crate) fn collect() {
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
-                if let Some(name) = m.names.remove(&pair) {
+                if let Some(name) = name {
                     let e = m.by_name.entry(name).or_insert((0, 0));
                     e.0 += 1;
                     e.1 += us;
                 }
             }
             Kind::Pipeline => {
-                if let Some(name) = m.names.remove(&pair) {
+                if let Some(name) = name {
                     let e = m.by_pipeline.entry(name).or_insert((0, 0));
                     e.0 += 1;
                     e.1 += us;
@@ -401,13 +411,27 @@ mod tests {
 
     #[test]
     fn a_pairs_length_is_in_microseconds_of_the_queues_clock() {
-        assert_eq!(micros(1_000, 11_000, 10_000_000), 1_000);
-        assert_eq!(micros(0, 25_000_000, 25_000_000), 1_000_000);
-        // Not written, or the wrong way round: nothing.
-        assert_eq!(micros(5, 5, 1_000), 0);
-        assert_eq!(micros(9, 5, 1_000), 0);
-        assert_eq!(micros(1, 2, 0), 0);
+        let sample = |begin, end, frequency| {
+            retire_sample(&mut Default::default(), 0, &mut (0, 0), (begin, end), frequency)
+        };
+        assert_eq!(sample(1_000, 11_000, 10_000_000), Some((None, 1_000)));
+        assert_eq!(sample(0, 25_000_000, 25_000_000), Some((None, 1_000_000)));
+        assert_eq!(sample(10, 11, 10_000_000), Some((None, 0)));
+        // Not written, or the wrong way round: not a sample.
+        assert_eq!(sample(5, 5, 1_000), None);
+        assert_eq!(sample(9, 5, 1_000), None);
+        assert_eq!(sample(1, 2, 0), None);
         // A stale second stamp from the ring's last round cannot add hours.
-        assert_eq!(micros(1, u64::MAX, 1), 10_000_000);
+        assert_eq!(sample(1, u64::MAX, 1), Some((None, 10_000_000)));
+    }
+
+    #[test]
+    fn an_unwritten_pair_does_not_lend_its_name_to_a_later_list() {
+        let mut names = std::collections::HashMap::from([(7, "discarded".into()), (8, "retained".into())]);
+        let mut seen = (20, 30);
+        assert_eq!(retire_sample(&mut names, 7, &mut seen, (20, 30), 1_000_000), None);
+        assert!(!names.contains_key(&7));
+        assert_eq!(retire_sample(&mut names, 7, &mut seen, (80, 92), 1_000_000), Some((None, 12)));
+        assert_eq!(retire_sample(&mut names, 8, &mut (0, 0), (80, 92), 1_000_000), Some((Some("retained".into()), 12)));
     }
 }
