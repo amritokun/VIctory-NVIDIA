@@ -339,8 +339,11 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+/// Takes what `dirty` sends up out of the CPU sides. When `join_now` is true
+/// (e.g. `VICTORY_SUBMIT_SPLIT=1` where the caller joins immediately before
+/// `placed_copy` / `publish`), runs scatter and long-run copies together via
+/// zero-alloc `wide_each_scoped` instead of spawning a separate `copy_beside` batch.
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)], join_now: bool) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -403,27 +406,55 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             (from, &ranges[start..end], to)
         })
         .collect();
+    let bar = on_card();
     let run_scatter = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+        if bar {
+            // Pack pairs in L1 and burst 512 bytes (8 WC cache lines) at a time into PCIe BAR.
+            let mut buf = [[0u32; 2]; 64];
+            let mut n = 0usize;
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's CPU-side mapping.
+                    let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                    buf[n] = [offset as u32, word];
+                    n += 1;
+                    if n == buf.len() {
+                        // SAFETY: `to` holds room for all pairs of this chunk.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(buf.as_ptr(), to, n);
+                            to = to.add(n);
+                        }
+                        n = 0;
+                    }
+                }
+            }
+            if n > 0 {
+                // SAFETY: `to` holds room for the trailing pairs of this chunk.
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), to, n) };
+            }
+        } else {
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
         }
     };
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    let beside = beside();
-    let parallelize_copies = parallel_copy_work(beside, moves.len(), total_run_bytes, !work.is_empty());
+    let beside = beside() && !join_now;
+    let parallelize_copies = parallel_copy_work(beside, moves.len(), total_run_bytes, !work.is_empty())
+        || (!beside && bar && !moves.is_empty() && total_run_bytes >= (64 << 10));
     let mut copying = None;
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
@@ -442,14 +473,22 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
         };
         if total_tasks > 1 {
-            crate::land::each_under(total_tasks, &one);
+            crate::shadow::wide_each_scoped(total_tasks, 1, &|lo, hi| {
+                for i in lo..hi {
+                    one(i);
+                }
+            });
         } else if total_tasks == 1 {
             one(0);
         }
     } else {
         if !work.is_empty() {
             if work.len() > 1 {
-                crate::land::each_under(work.len(), &run_scatter);
+                crate::shadow::wide_each_scoped(work.len(), 1, &|lo, hi| {
+                    for i in lo..hi {
+                        run_scatter(i);
+                    }
+                });
             } else {
                 run_scatter(0);
             }
