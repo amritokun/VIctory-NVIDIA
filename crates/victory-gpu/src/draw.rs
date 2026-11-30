@@ -4820,24 +4820,47 @@ impl State {
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return;
         };
-        if !t.used.iter().any(|u| {
-            u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
-        }) {
-            once!("reflections' miss program without its output at the usual place: not cleared");
-            return;
-        }
-        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)).cloned() else {
-            return;
+        // The unordered view at a table place, as the title placed it.
+        let unordered_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(resource, _, desc) => Some((resource, desc)),
+                _ => None,
+            }
         };
-        let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
-            return;
-        };
-        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-        let View::Unordered(resource, _, desc) = view else {
+        let usual = t
+            .used
+            .iter()
+            .any(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))
+            .then(|| unordered_at((slot, offset)))
+            .flatten();
+        // Variants of the program bind the rays' image elsewhere in their
+        // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+        let found = usual.or_else(|| {
+            const R11G11B10_FLOAT: i32 = 26;
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
+                .find(|&(resource, _)| {
+                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                    })
+                })
+        });
+        let Some((resource, desc)) = found else {
+            once!("reflections' miss program without a rays' image in its tables: not cleared");
             return;
         };
         if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
             once!("reflections' miss program left out: its output cleared to zero instead (VICTORY_RAYMISS_ZERO=0: not)");
+        } else {
+            once!("reflections' miss program left out: its output could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
         }
         // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
         self.host_heaps_set = false;
