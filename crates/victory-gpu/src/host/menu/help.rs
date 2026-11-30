@@ -231,9 +231,9 @@ pub(super) fn item(var: &str) -> [&'static str; 2] {
 #[rustfmt::skip]
 pub(super) fn action(i: usize) -> [&'static str; 2] {
     match i {
-        0 => ["Speichert diese Einstellungen und startet das Spiel damit neu, wie ein Buch zuklappen und an derselben Stelle wieder aufschlagen. Fortschritt seit dem letzten Spielstand geht verloren, also vorher im Spiel speichern. Nutzen nach einer Änderung, die erst beim nächsten Start wirkt.",
+        super::SAVE_RESTART => ["Speichert diese Einstellungen und startet das Spiel damit neu, wie ein Buch zuklappen und an derselben Stelle wieder aufschlagen. Fortschritt seit dem letzten Spielstand geht verloren, also vorher im Spiel speichern. Nutzen nach einer Änderung, die erst beim nächsten Start wirkt.",
               "Saves these settings and starts the game again with them, like closing a book and opening it at the same page. Progress since your last game save is lost, so save in the game first. Use it after a change that applies at the next start."],
-        1 => ["Speichert diese Einstellungen für den nächsten Start. Jede Änderung wird ohnehin sofort gespeichert, das hier geht nur sicher, wie zweimal auf Speichern drücken. Das Spiel läuft weiter.",
+        super::SAVE_NEXT => ["Speichert diese Einstellungen für den nächsten Start. Jede Änderung wird ohnehin sofort gespeichert, das hier geht nur sicher, wie zweimal auf Speichern drücken. Das Spiel läuft weiter.",
               "Saves these settings for the next start. Every change is already saved as you make it, so this only makes sure, like pressing save twice. The game keeps running."],
         super::PRELOAD => ["Speichert, beendet das Spiel, baut alle Shader vorab und startet es neu. Wie sonntags für die ganze Woche vorkochen: dauert einmal lange (Minuten bis viel länger, je nach Hardware), danach muss beim Spielen nichts mehr gebaut werden, also weniger Ruckler. Ein späteres Update kann es wieder nötig machen. Zweimal Enter.",
               "Saves, closes the game, builds every shader ahead, then starts it again. Like cooking all the week's meals on Sunday: it takes long once (minutes up to much longer, depending on hardware), then nothing has to be made while you play, so fewer stutters. A later update may need it again. Press Enter twice."],
@@ -249,6 +249,8 @@ pub(super) fn action(i: usize) -> [&'static str; 2] {
               "Writes every setting shown here into profile 1 (victory-profile-1.txt beside the settings file), like storing a seat position in a car. Your saved settings and game saves do not change."],
         super::LOAD_PROFILE => ["Setzt alle Einstellungen auf den Stand von Profil 1 und speichert sie, wie die Sitzspeicher-Taste drücken. Was nicht LIVE ist, wirkt erst beim nächsten Start, also danach neu starten.",
               "Sets every setting to what profile 1 holds and saves it, like pressing the seat memory button. What is not LIVE applies at the next start, so restart afterwards."],
+        super::SAVE_QUIT => ["Speichert diese Einstellungen und beendet das Spiel, wie den Laden abschließen: beim nächsten Start gilt alles Gespeicherte. Fortschritt seit dem letzten Spielstand geht verloren, also vorher im Spiel speichern.",
+              "Saves these settings and closes the game, like locking up the shop: the next start has everything saved. Progress since your last game save is lost, so save in the game first."],
         _ => ["Schließt dieses Menü und kehrt ins Spiel zurück. Änderungen sind schon gespeichert. F1 oder Esc tun dasselbe.",
               "Closes this menu and goes back to the game. Changes are already saved. F1 or Esc does the same."],
     }

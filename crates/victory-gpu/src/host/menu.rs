@@ -77,7 +77,7 @@ const LINES: u32 = ROWS as u32 + 9;
 const HELP_LINES: usize = 10;
 const TALL: u32 = LINES + HELP_LINES as u32 - 3;
 /// The action that preloads shaders, and what is said of it while it is picked.
-const PRELOAD: usize = 2;
+const PRELOAD: usize = 0;
 const ABOUT_PRELOAD: [&str; 3] = [
     "MAKES EVERY SHADER AHEAD, THEN STARTS THE GAME AGAIN.",
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
@@ -85,7 +85,7 @@ const ABOUT_PRELOAD: [&str; 3] = [
 ];
 /// The action that deletes the shaders and pipelines made so far (`VICTORY_CLEAR_SHADERS=1` at
 /// the start it asks for, `victory clear-shaders`), and what is said of it while it is picked.
-const CLEAR: usize = 3;
+const CLEAR: usize = 1;
 // The first start after a clear may draw without parts of the picture (a head, in a
 // test of the same clear on an RTX 4070: pipelines not made yet, as on a fresh
 // install); the next start, or a preload, has them (#629).
@@ -97,15 +97,15 @@ const ABOUT_CLEAR: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_CLEAR: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND CLEAR SHADERS";
 /// The line that sets every setting back to the play defaults.
-const RESET: usize = 4;
+const RESET: usize = 2;
 /// The actions that export and import the game's save (`crate::save_share`), and what is said
 /// of them while they are picked.
-const EXPORT: usize = 5;
-const IMPORT: usize = 6;
+const EXPORT: usize = 3;
+const IMPORT: usize = 4;
 /// The actions that write every setting the menu shows into profile 1
 /// (`victory-profile-1.txt` beside the settings file) and read them back from it.
-const SAVE_PROFILE: usize = 7;
-const LOAD_PROFILE: usize = 8;
+const SAVE_PROFILE: usize = 5;
+const LOAD_PROFILE: usize = 6;
 const ABOUT_SAVE_PROFILE: [&str; 3] = [
     "WRITES EVERY SETTING SHOWN HERE INTO PROFILE 1, IN",
     "VICTORY-PROFILE-1.TXT BESIDE THE SETTINGS FILE.",
@@ -693,10 +693,13 @@ const ABOUT_CLOSE: [&str; 3] = [
     "",
     "",
 ];
-/// The lines after the settings.
-const ACTIONS: [&str; 10] = [
-    "SAVE AND RESTART NOW",
-    "SAVE FOR NEXT START",
+const ABOUT_SAVE_QUIT: [&str; 3] = [
+    "SAVES THESE SETTINGS AND CLOSES THE GAME.",
+    "PROGRESS SINCE YOUR LAST GAME SAVE IS LOST.",
+    "",
+];
+/// The lines after the settings; the three that save are the last.
+const ACTIONS: [&str; 11] = [
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
@@ -705,7 +708,16 @@ const ACTIONS: [&str; 10] = [
     "SAVE PROFILE 1",
     "LOAD PROFILE 1",
     "CLOSE",
+    "SAVE AND CLOSE GAME",
+    "SAVE AND RESTART NOW",
+    "SAVE FOR NEXT START",
 ];
+/// The line that closes the menu, and the lines that save: and close the game, and start it
+/// again, and no more.
+const CLOSE: usize = 7;
+const SAVE_QUIT: usize = 8;
+const SAVE_RESTART: usize = 9;
+const SAVE_NEXT: usize = 10;
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
@@ -1308,13 +1320,15 @@ impl Menu {
                 ABOUT_SHADOW_LIFT
             } else if let Some(particular) = particular {
                 particular
-            } else if self.at == ITEMS.len() {
+            } else if self.at == ITEMS.len() + SAVE_RESTART {
                 ABOUT_SAVE_RESTART
-            } else if self.at == ITEMS.len() + 1 {
+            } else if self.at == ITEMS.len() + SAVE_NEXT {
                 ABOUT_SAVE_NEXT
+            } else if self.at == ITEMS.len() + SAVE_QUIT {
+                ABOUT_SAVE_QUIT
             } else if self.at == ITEMS.len() + RESET {
                 ABOUT_RESET
-            } else if self.at == ITEMS.len() + ACTIONS.len() - 1 {
+            } else if self.at == ITEMS.len() + CLOSE {
                 ABOUT_CLOSE
             } else {
                 ITEMS.get(self.at).map_or([""; 3], |i| about_item(i.var))
@@ -1975,13 +1989,26 @@ impl Menu {
                 }
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
+                    SAVE_RESTART => {
                         if self.save() {
                             self.restart(Then::Play);
                         }
                     }
-                    1 => {
+                    SAVE_NEXT => {
                         self.save();
+                    }
+                    SAVE_QUIT => {
+                        if self.save() {
+                            tracing::info!("settings menu: saved, closing the game");
+                            // Ended at once, as a restart ends it (`restart_as` says why).
+                            // SAFETY: this process, with nothing of its own left to save.
+                            #[cfg(windows)]
+                            unsafe {
+                                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                                TerminateProcess(GetCurrentProcess(), 0);
+                            }
+                            std::process::exit(0);
+                        }
                     }
                     PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
                     PRELOAD => {
@@ -2263,7 +2290,7 @@ mod tests {
     #[test]
     fn every_line_says_what_it_does() {
         use super::{
-            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
+            ABOUT_CLOSE, ABOUT_RESET, ABOUT_SAVE_NEXT, ABOUT_SAVE_QUIT, ABOUT_SAVE_RESTART, COLUMNS, ITEMS, about_item, glyph,
         };
         let fits = |line: &str| {
             assert!(line.chars().count() <= COLUMNS as usize, "too long: {line}");
@@ -2276,7 +2303,7 @@ mod tests {
             assert!(!about[0].is_empty(), "{} ({}) says nothing", item.label, item.var);
             about.iter().for_each(|l| fits(l));
         }
-        for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE] {
+        for about in [ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_SAVE_QUIT, ABOUT_RESET, ABOUT_CLOSE] {
             about.iter().for_each(|l| fits(l));
         }
     }
@@ -2582,10 +2609,12 @@ mod tests {
                     if !matches!(ITEMS[at].var, DLSS | FRAMEGEN) {
                         assert_eq!(about, about_item(ITEMS[at].var));
                     }
-                } else if at == ITEMS.len() {
+                } else if at == ITEMS.len() + SAVE_RESTART {
                     assert_eq!(about, ABOUT_SAVE_RESTART);
-                } else if at == ITEMS.len() + 1 {
+                } else if at == ITEMS.len() + SAVE_NEXT {
                     assert_eq!(about, ABOUT_SAVE_NEXT);
+                } else if at == ITEMS.len() + SAVE_QUIT {
+                    assert_eq!(about, ABOUT_SAVE_QUIT);
                 } else if at == ITEMS.len() + RESET {
                     assert_eq!(about, ABOUT_RESET);
                 } else {
@@ -2601,7 +2630,12 @@ mod tests {
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
         assert_eq!(ACTIONS[SAVE_PROFILE], "SAVE PROFILE 1");
         assert_eq!(ACTIONS[LOAD_PROFILE], "LOAD PROFILE 1");
-        assert_eq!(ACTIONS[ACTIONS.len() - 1], "CLOSE");
+        assert_eq!(ACTIONS[CLOSE], "CLOSE");
+        assert_eq!(ACTIONS[SAVE_QUIT], "SAVE AND CLOSE GAME");
+        assert_eq!(ACTIONS[SAVE_RESTART], "SAVE AND RESTART NOW");
+        assert_eq!(ACTIONS[SAVE_NEXT], "SAVE FOR NEXT START");
+        // The three that save are the last.
+        assert_eq!([SAVE_QUIT, SAVE_RESTART, SAVE_NEXT], [ACTIONS.len() - 3, ACTIONS.len() - 2, ACTIONS.len() - 1]);
         let profile_notes = [
             "PROFILE 1 SAVED",
             "COULD NOT SAVE PROFILE 1",
@@ -2957,7 +2991,7 @@ mod tests {
         all.extend([
             ABOUT_PRELOAD, ABOUT_CLEAR, ABOUT_SAVE_PROFILE, ABOUT_LOAD_PROFILE, ABOUT_EXPORT, ABOUT_IMPORT, ABOUT_PICK,
             ABOUT_FORCE_MFG, ABOUT_MFG, ABOUT_NO_DLSS, ABOUT_FRAMEGEN_RESTART, ABOUT_S_RES, ABOUT_SHADOW_LIFT,
-            ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
+            ABOUT_SAVE_RESTART, ABOUT_SAVE_NEXT, ABOUT_SAVE_QUIT, ABOUT_RESET, ABOUT_CLOSE, ABOUT_BINDS, game::ABOUT_SAVE,
             game::ABOUT_PERSISTENT, game::ABOUT_BACK, game::ABOUT_ADVANCED, game::ABOUT_ADVANCED_DEFAULT,
             game::ABOUT_ADVANCED_IN_FILE, game::ABOUT_RESET_ADVANCED, game::ABOUT_FOV, game::ABOUT_LENS,
             game::ABOUT_VIGNETTE, game::ABOUT_DOF, game::ABOUT_HIDDEN, game::ABOUT_NAMES, game::ABOUT_NOT_ACTIVE,
