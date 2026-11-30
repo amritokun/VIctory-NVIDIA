@@ -16,6 +16,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(agility_runtime)");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
@@ -73,4 +74,19 @@ fn main() {
     });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+
+    // D3D12 uses the runtime an executable names only if it is there: with the
+    // exports but no D3D12Core.dll, device creation fails. So the tests export
+    // them only when the runtime is staged at <target>/<profile>/D3D12/;
+    // without it they use the in-box runtime. OUT_DIR is
+    // <target>/<profile>/build/<package>-<hash>/out.
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let Some(profile) = out.ancestors().nth(3) else {
+        return;
+    };
+    let core = profile.join("D3D12").join("D3D12Core.dll");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") && core.exists() {
+        println!("cargo::rerun-if-changed={}", core.display());
+        println!("cargo::rustc-cfg=agility_runtime");
+    }
 }

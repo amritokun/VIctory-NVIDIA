@@ -278,3 +278,6 @@ mod world_tests {
 }
 #[doc(hidden)]
 pub use watch::set_range_lock;
+
+#[cfg(all(test, agility_runtime))]
+mod agility;
