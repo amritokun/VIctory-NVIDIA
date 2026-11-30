@@ -8639,7 +8639,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -8669,7 +8670,11 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        if root == Some(RootType::ResourceHeap) && !sampler {
+            return Ok(self.title_view(index));
+        }
+        Ok(index)
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -8679,7 +8684,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -8709,7 +8715,30 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        if root == Some(RootType::ResourceHeap) && !sampler {
+            return Ok(self.title_view(index));
+        }
+        Ok(index)
+    }
+
+    /// A view index the program picks from the resource heap, kept to the
+    /// title's slots on the host ([`super::shader::USER_TITLE_VIEWS`]): one
+    /// at or past them reads the null slot at the heap's end. Tables are not
+    /// held to it, as the host makes some of them afresh past the title's
+    /// slots. Without a null slot (no host limit) the index is as it was.
+    fn title_view(&mut self, index: V) -> V {
+        let null = super::shader::view_heap_limit();
+        if null == 0 {
+            return index;
+        }
+        let c = self.cur;
+        let title = self.host_word(RootType::Other(super::shader::USER_TITLE_VIEWS), 0, 0);
+        let inside = self.s.m.cmp(c, pred::IULT, index, title);
+        let null = self.s.m.i32(null);
+        let index = self.s.m.select(c, inside, index, null);
+        self.s.m.tag(index, Tag::Clamp);
+        index
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

@@ -10728,9 +10728,9 @@ impl HostList {
     /// Notes an indirect execution, while device-removed data is kept
     /// ([`indirects`]).
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
+    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32], tables: u16) {
         if dred_on() || dred_light() {
-            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
+            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user, tables);
         }
     }
 
@@ -15954,11 +15954,11 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
         shown += 1;
         let direct = mesh(op);
         let nth = if direct { indirects::before(history, at, mesh) } else { indirects::before(history, at, indirect) };
-        let Some((what, words)) = all.nth(nth, direct) else {
+        let Some((what, words, tables)) = all.nth(nth, direct) else {
             continue;
         };
         text.push_str(&format!("; command {at} ran {what}"));
-        for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
+        for (word, slot, what) in crate::descriptor::host::describe_slots(words, tables) {
             text.push_str(&format!(", word {word} slot {slot}: {what}"));
         }
     }
