@@ -2029,6 +2029,57 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// The cap on the bytes of host copies of title textures on a PC of under 24 GB
+/// of RAM (`residency::small_host_ram`), `VICTORY_TEXTURE_CAP_MB`: unset, 1024 MB
+/// there and none elsewhere; `0`, none; a number of MB, that. Not with
+/// `VICTORY_TEXTURE_BUDGET_MB`, whose limit is absolute.
+///
+/// There Windows lets the card share at most half the RAM, and past the card's
+/// own budget what the layer makes goes into that shared part. On a PC of
+/// 13.9 GB with an RTX 5060 Ti 8 GB (a shared budget of 6,502 MB) the textures
+/// took 3.4 GB of the card, the host copies of title buffers found it full
+/// ("no card copy for a title buffer"), 1,132 MB of them were on the card and
+/// some 4.4 GB in the shared memory, and the world's load grew them by 712 MB in
+/// 5.6 s: 0x8007000E at the end of the load in four starts of four, whatever
+/// the console, picture size or page file (2026-11-29). At the load's peak the
+/// card held 2.2 GB of textures, 2.1 GB of buffer copies and 2.4 GB of the rest,
+/// and each GB the textures give up the buffer copies take from the shared
+/// memory. Held to 2 GB (the face allowance, below, past it) four starts of four
+/// still stopped, the shared memory at 6.56 to 6.76 GB; to 1.5 GB one start
+/// passed the load with 32 MB to spare; to 1 GB four starts of five played the
+/// six minutes measured, the shared memory at most 5,666 to 6,108 MB (the fifth
+/// stopped at 6,644 MB, its buffer copies peaking 378 MB higher than a start
+/// that played on).
+#[cfg(any(windows, test))]
+fn texture_cap_for(small_ram: bool, setting: Option<&str>) -> Option<u64> {
+    const SMALL_HOST_CAP: u64 = 1 << 30;
+    match setting.map(str::trim) {
+        Some(mb) => mb.parse::<u64>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20),
+        None => small_ram.then_some(SMALL_HOST_CAP),
+    }
+}
+
+/// [`texture_cap_for`] this PC, said once.
+#[cfg(windows)]
+fn texture_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if texture_budget_limit().is_some() {
+            return None;
+        }
+        let setting = std::env::var("VICTORY_TEXTURE_CAP_MB").ok();
+        let cap = texture_cap_for(crate::residency::small_host_ram(), setting.as_deref());
+        if let Some(cap) = cap {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                "host copies of title textures held to a cap, so that the card keeps room for the copies of title buffers \
+                 (a PC of under 24 GB of RAM; VICTORY_TEXTURE_CAP_MB=0: none, =<MB>: that)"
+            );
+        }
+        cap
+    })
+}
+
 /// The byte limit on host copies of title textures, if
 /// `VICTORY_TEXTURE_BUDGET_MB` is set.
 #[cfg(windows)]
@@ -2069,6 +2120,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
         return filled < limit;
+    }
+    // Before the floor: on a card of 8 GB the floor is a quarter of its budget,
+    // under the cap; a cap set lower than the floor is what was asked.
+    if texture_cap().is_some_and(|cap| filled >= cap) {
+        return false;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2194,6 +2250,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         // ponytail: a scan per over-budget decision; keep a running widest in
         // pool.rs if it shows in a profile.
         if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        texture_cap(),
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2237,6 +2294,7 @@ fn first_upload_decision(
     _counted: u64,
     free_blocks: u64,
     widest_free: u64,
+    cap: Option<u64>,
 ) -> FirstUpload {
     if room_ok {
         return FirstUpload::Allow;
@@ -2250,6 +2308,9 @@ fn first_upload_decision(
         return FirstUpload::AllowanceOff;
     }
     let ceiling = room_line(budget).saturating_add(allowance_mb << 20).min(budget / 100 * 80);
+    // A small host's cap ([`texture_cap`]) is a line of its own: a face may pass it
+    // by the same allowance it passes the card's line by, no more.
+    let ceiling = cap.map_or(ceiling, |cap| ceiling.min(cap.saturating_add(allowance_mb << 20)));
     // The 80% ceiling is on bytes held by host copies of textures, not on
     // every byte the title has on the card. Using `used - free texture
     // blocks` here counted the title's render targets twice: at 22:41:23
@@ -6901,7 +6962,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -6943,7 +7005,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_old,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -6957,7 +7020,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_new,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -6975,7 +7039,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_new,
                 blocks,
-                blocks
+                blocks,
+                None,
             ),
             super::FirstUpload::WholeCard
         );
@@ -7007,7 +7072,8 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted,
                 free_blocks,
-                free_blocks
+                free_blocks,
+                None,
             ),
             super::FirstUpload::Allow
         );
@@ -7049,6 +7115,7 @@ float4 lit() : SV_Target { return 1.0; }
                 0,
                 free_blocks,
                 widest,
+                None,
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
@@ -7076,6 +7143,37 @@ float4 lit() : SV_Target { return 1.0; }
         const { assert!(128 * MIB * 7 < 957 * MIB) };
     }
 
+    /// The cap on texture copies: 1 GB by default on a PC of under 24 GB of RAM,
+    /// none elsewhere; `VICTORY_TEXTURE_CAP_MB` sets it or (0, or not a number)
+    /// takes it off.
+    #[test]
+    fn small_hosts_hold_texture_copies_to_1_gb() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::texture_cap_for(true, None), Some(1024 * MIB));
+        assert_eq!(super::texture_cap_for(false, None), None);
+        assert_eq!(super::texture_cap_for(true, Some("0")), None);
+        assert_eq!(super::texture_cap_for(true, Some(" 3072 ")), Some(3072 * MIB));
+        assert_eq!(super::texture_cap_for(false, Some("1536")), Some(1536 * MIB), "asked on a large PC");
+        assert_eq!(super::texture_cap_for(true, Some("lots")), None);
+    }
+
+    /// A face over the card's line may pass the small host's cap by the allowance
+    /// and no more: the 2 GB cap, a face of 1 MiB, the card as 2026-11-29's run had it.
+    #[test]
+    fn a_first_upload_passes_the_cap_by_the_allowance_alone() {
+        const MIB: u64 = 1 << 20;
+        let memory = Some([6901 * MIB, 6612 * MIB, 6502 * MIB, 5562 * MIB]);
+        let cap = Some(2048 * MIB);
+        let decide = |filled: u64| super::first_upload_decision(memory, MIB, false, false, 128, filled, 0, 512 * MIB, 512 * MIB, cap);
+        assert_eq!(decide(2048 * MIB), super::FirstUpload::Allow, "at the cap: the allowance");
+        assert_eq!(decide(2175 * MIB), super::FirstUpload::FilledCeiling, "past the cap and its allowance");
+        // Without the cap the card's own ceiling (80 % of the budget) is the bound.
+        assert_eq!(
+            super::first_upload_decision(memory, MIB, false, false, 128, 2175 * MIB, 0, 512 * MIB, 512 * MIB, None),
+            super::FirstUpload::Allow
+        );
+    }
+
     /// Each guard that can refuse a never-uploaded slot is named, so a log
     /// can say whether the ceiling, the whole card, or a switch held it back.
     #[test]
@@ -7085,29 +7183,29 @@ float4 lit() : SV_Target { return 1.0; }
         let memory = Some([budget, 6172 * MIB, 539 * MIB, 149 * MIB]);
         let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0, None),
             super::FirstUpload::ExplicitBudget
         );
         assert_eq!(
-            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0, None),
             super::FirstUpload::NoMemory
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0, None),
             super::FirstUpload::AllowanceOff
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0, None),
             super::FirstUpload::FilledCeiling
         );
         // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
         // 7,051 MiB budget; a byte that fits in free blocks would not.
         assert_eq!(
-            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0, None),
             super::FirstUpload::WholeCard
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0, None),
             super::FirstUpload::Allow
         );
     }

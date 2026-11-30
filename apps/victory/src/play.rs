@@ -1127,6 +1127,36 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     ))
 }
 
+/// [`memory_warning`] where Windows manages the page file's size, which it says
+/// nothing of: programs can commit `limit` bytes now (RAM and the page file at its
+/// present size, `streamline::commit_limit`), and Windows makes the file larger
+/// only after a commit was refused, the moment the game stops. On a PC of 13.9 GB
+/// of RAM, an RTX 5060 Ti 8 GB and a system-managed page file the game stopped at
+/// 22.5 GB committed (0x8007000E, then the card removed, 2026-11-29); afterwards
+/// the file had grown to 20 GB and Windows allowed 33.9 GB. `None`: the size is
+/// not Windows' to manage ([`memory_warning`] speaks of it), or there is enough.
+fn managed_page_file_warning(ram: u64, files: &[String], limit: Option<u64>) -> Option<String> {
+    if page_files_most_mb(files).is_some() {
+        return None;
+    }
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let limit = limit?;
+    if gb(limit) >= MEMORY_NEEDED_GB as f64 {
+        return None;
+    }
+    let page_file = gb(limit.saturating_sub(ram));
+    let needed_mb = (MEMORY_NEEDED_GB as f64 - gb(ram)).ceil() * 1024.0;
+    Some(format!(
+        "Windows can give programs {:.0} GB of memory at the moment: {:.0} GB of RAM and a page file of {page_file:.0} GB that Windows sizes itself.\n\
+         While the game runs it can take about 48 GB, and Windows makes its page file larger only after memory has run out:\n\
+         that is the moment the game stops (\"Failed to allocate\", or 0x8007000E and a black screen).\n\
+         Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change.\n\
+         Untick \"Automatically manage\", pick the SSD, Custom size: initial and maximum {needed_mb:.0} MB, Set, then restart Windows.",
+        gb(limit),
+        gb(ram),
+    ))
+}
+
 /// The file that says this victory.exe (its bytes) had its first start, where
 /// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
 /// `None`: the exe could not be read.
@@ -1194,6 +1224,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     check_shader_model()?;
     if let Some((ram, files)) = victory_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
+            .or_else(|| managed_page_file_warning(ram, &files, victory_hle::streamline::commit_limit()))
     {
         println!("{warning}");
     }
@@ -1935,5 +1966,21 @@ VICTORY_MENU_S_RES=360
         assert_eq!(memory_warning(32 * GB, &files(&[r"C:\pagefile.sys 16384 20480"])), None, "52 GB");
         assert_eq!(memory_warning(64 * GB, &[]), None);
         assert_eq!(memory_warning(16 * GB, &files(&[r"?:\pagefile.sys"])), None);
+    }
+
+    /// A page file Windows sizes: the warning reads what programs can have now, and asks
+    /// for a fixed size of what is missing to 52 GB.
+    #[test]
+    fn a_page_file_windows_sizes_is_warned_of_by_what_it_allows_now() {
+        let files = |f: &[&str]| f.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let managed = files(&[r"C:\pagefile.sys 0 0"]);
+        let warning = managed_page_file_warning(14 * (1u64 << 30), &managed, Some(22 * (1u64 << 30))).expect("22 GB now");
+        assert!(warning.contains("22 GB of memory at the moment") && warning.contains("14 GB of RAM and a page file of 8 GB"), "{warning}");
+        assert!(warning.contains("initial and maximum 38912 MB"), "{warning}");
+        assert!(managed_page_file_warning(14 * (1u64 << 30), &files(&[r"?:\pagefile.sys"]), Some(22 * (1u64 << 30))).is_some());
+        assert_eq!(managed_page_file_warning(14 * (1u64 << 30), &managed, Some(60 * (1u64 << 30))), None, "enough now");
+        assert_eq!(managed_page_file_warning(14 * (1u64 << 30), &managed, None), None, "not read");
+        // A size of the player's own: `memory_warning` speaks of it.
+        assert_eq!(managed_page_file_warning(14 * (1u64 << 30), &files(&[r"C:\pagefile.sys 4096 8192"]), Some(22 * (1u64 << 30))), None);
     }
 }

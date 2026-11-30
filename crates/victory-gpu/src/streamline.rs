@@ -880,6 +880,20 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// How much memory Windows lets programs commit now, in bytes: the RAM and the
+/// page files at the size they have at this moment (`ullTotalPageFile`). Where
+/// Windows manages a page file's size this is the figure a run meets first: the
+/// file is made larger only once a commit was refused (#1915, #2453).
+pub fn commit_limit() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a structure of the size given, filled by the call.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPageFile)
+    }
+}
+
 /// An NVIDIA RTX card's generation, read from its name, as the GeForce
 /// series of the same architecture (20 Turing, 30 Ampere, 40 Ada, 50
 /// Blackwell), and whether it is a workstation card. `None`: no RTX name.
