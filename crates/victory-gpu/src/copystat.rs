@@ -1126,11 +1126,12 @@ fn log_memory() {
              under 25 % {q0}, 25-50 % {q1}, 50-75 % {q2}, 75 % and more {q3}"
         );
     {
-        let [copies, bytes] = crate::resource::host_pressure_reclaimed();
+        let [copies, bytes, back, back_soon, back_bytes, kept] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();
         tracing::info!(
-            "host memory reclamation since the start: {copies} unmapped texture copies let go under host pressure ({:.0} MB); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
+            "host memory reclamation since the start: {copies} unmapped texture copies let go under host pressure ({:.0} MB),              {back} of them made again, {back_soon} within 10 s ({:.0} MB, then kept from it for 2 min: passed over {kept} times;              VICTORY_HOST_SWEEP_PROTECT=0 turns that off); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
             mb(bytes),
+            mb(back_bytes),
             mb(block_bytes)
         );
     }
