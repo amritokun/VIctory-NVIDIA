@@ -278,3 +278,9 @@ mod world_tests {
 }
 #[doc(hidden)]
 pub use watch::set_range_lock;
+/// Views of the page pool mapped and unmapped for windows in place since
+/// the start (`inplace`).
+#[cfg(windows)]
+pub fn own_view_calls() -> [u64; 2] {
+    inplace::own_view_calls()
+}
