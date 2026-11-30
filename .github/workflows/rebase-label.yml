@@ -1,0 +1,113 @@
+name: Rebase label
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: needs-rebase-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+jobs:
+  reconcile:
+    if: github.event.action != 'edited' || github.event.changes.base != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const label = 'needs-rebase';
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            async function reconcile(number, attempts = 1) {
+              for (let attempt = 1; attempt <= attempts; attempt++) {
+                // Refresh the PR before writing so a sweep cannot act on its old snapshot.
+                const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+                if (pr.state !== 'open') return;
+                if (pr.base.ref === 'main' && typeof pr.mergeable !== 'boolean') {
+                  if (attempt < attempts) await sleep(5000);
+                  continue;
+                }
+
+                const needsRebase = pr.base.ref === 'main' && pr.mergeable === false;
+                const labeled = pr.labels.some(({ name }) => name === label);
+                if (needsRebase === labeled) return;
+
+                const issue = { owner, repo, issue_number: number };
+                if (needsRebase) {
+                  await github.rest.issues.addLabels({ ...issue, labels: [label] });
+                } else {
+                  try {
+                    await github.rest.issues.removeLabel({ ...issue, name: label });
+                  } catch (error) {
+                    // Another run may have removed the same label.
+                    if (error.status !== 404) throw error;
+                  }
+                }
+                core.info(`PR #${number}: ${needsRebase ? 'added' : 'removed'} ${label}`);
+                return true;
+              }
+              core.info(`PR #${number}: mergeability is still pending`);
+            }
+
+            const eventPr = context.payload.pull_request;
+            if (eventPr) {
+              await reconcile(eventPr.number, 10);
+              return;
+            }
+
+            let cursor = null;
+            let pending = 0;
+            let changes = 0;
+            // Spread a large first sweep across runs to stay within GitHub's write limits.
+            const maxChanges = 200;
+            do {
+              const { repository } = await github.graphql(`
+                query($owner: String!, $repo: String!, $cursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequests(states: OPEN, first: 100, after: $cursor) {
+                      nodes {
+                        number
+                        baseRefName
+                        mergeable
+                        labels(first: 10) {
+                          nodes { name }
+                          pageInfo { hasNextPage }
+                        }
+                      }
+                      pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+              `, { owner, repo, cursor });
+              const { nodes, pageInfo } = repository.pullRequests;
+              for (const pr of nodes) {
+                if (pr.baseRefName === 'main' && pr.mergeable === 'UNKNOWN') {
+                  pending++;
+                  continue;
+                }
+                const needsRebase = pr.baseRefName === 'main' && pr.mergeable === 'CONFLICTING';
+                const labeled = pr.labels.nodes.some(({ name }) => name === label);
+                const mayHaveMoreLabels = !labeled && pr.labels.pageInfo.hasNextPage;
+                if (needsRebase === labeled && !mayHaveMoreLabels) continue;
+                if (!(await reconcile(pr.number))) continue;
+
+                changes++;
+                if (changes === maxChanges) {
+                  core.info('Sweep reached its label update limit. Remaining PRs will be checked on the next run.');
+                  return;
+                }
+                await sleep(1500);
+              }
+              cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+            } while (cursor);
+            if (pending) core.info(`Mergeability is still pending for ${pending} open PR(s) targeting main`);

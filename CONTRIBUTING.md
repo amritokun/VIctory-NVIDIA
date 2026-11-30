@@ -6,6 +6,7 @@
 - Link any PR this change depends on for build, test or runtime behaviour and state the required merge order. PR CI tests one merge revision per run. If you validate before the prerequisites land, test the combined changes in the stated order and report the base SHA, each PR head SHA and the results. After the prerequisites land, update the PR branch against `main` and review CI for the new merge revision.
 - Before rebasing, record the old base and head SHAs. After rebasing, use `git range-diff <old-base>..<old-head> <new-base>..<new-head>` to review the changes to the patch series.
 - After resolving conflicts, inspect the final diff against `main` and verify that the intended changes from both sides survived.
+- For open PRs targeting `main`, automation adds `needs-rebase` when GitHub confirms a merge conflict with `main` and removes it when GitHub confirms the conflict is resolved. Checks run when a PR opens, reopens, changes head or changes base, and hourly to catch changes to `main`. Large sweeps defer excess label updates to the next run. Windows Integration reports conflicts between PRs in the preparation job log.
 - Review CI results for the tested merge revision. Report failures and skipped checks in the PR.
 
 ## Manual integration builds
