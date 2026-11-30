@@ -130,6 +130,50 @@ pub(crate) fn floor() -> u64 {
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
 }
 
+/// The most tiles a texture's smallest held levels get when the card has
+/// no room ([`Tiled::small_held`]): `VICTORY_LEVELS_SMALL_TILES` (8, half
+/// a megabyte: a 512x512 level of a block-compressed texture and the ones
+/// below it; 0 gives none without room, as before).
+fn small_tiles() -> u32 {
+    static TILES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TILES.get_or_init(|| {
+        std::env::var("VICTORY_LEVELS_SMALL_TILES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
+    })
+}
+
+/// [`Tiled::small_held`] on a texture's tiling: `standard` the tiles of each
+/// level with tiles of its own, `packed` those of the levels from
+/// `standard.len()` on, `levels` the levels in all.
+fn small_levels(standard: &[u32], packed: u32, levels: u32, held: u32, most: u32) -> u32 {
+    let levels = levels.min(32);
+    let first_packed = (standard.len() as u32).min(levels);
+    let is_held = |level: u32| held & (1 << level) != 0;
+    let mut chosen = 0u32;
+    let mut tiles = 0u32;
+    if first_packed < levels {
+        // The packed levels are given together, when any of them is held.
+        if !(first_packed..levels).any(is_held) {
+            return 0;
+        }
+        tiles = packed;
+        if tiles > most {
+            return 0;
+        }
+        for level in first_packed..levels {
+            chosen |= 1 << level;
+        }
+    }
+    for level in (0..first_packed).rev() {
+        let Some(sum) = tiles.checked_add(standard[level as usize]) else { break };
+        if !is_held(level) || sum > most {
+            break;
+        }
+        tiles = sum;
+        chosen |= 1 << level;
+    }
+    chosen & held
+}
+
 /// The bytes of the tiles given to textures now: the card's memory they
 /// hold (`resource.rs` `room` counts it with the other host copies).
 pub(crate) fn given_total() -> u64 {
@@ -387,8 +431,15 @@ impl Tiled {
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
         // The levels the card itself writes are few and are not kept
-        // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // waiting: a write of the card's into no memory is lost. Without
+        // room the smallest held levels still get theirs
+        // ([`Tiled::small_held`]): a texture with no level both held and
+        // given reads zeros, and drew black (faces, bodies) on an 8 GB card
+        // whose queue stood at its line (3,542 such uploads in a run of
+        // 2026-11-30, RTX 4060); a few tiles show it blurred instead, and the
+        // rest come with room.
+        let may = if room { named } else { card | self.small_held(held, small_tiles()) };
+        let changed = self.give_locked(&mut given, queue, device, texture, named, may);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -438,6 +489,16 @@ impl Tiled {
             self.unclaim(without);
         }
         changed
+    }
+
+    /// Of the held levels `held`, the smallest ones whose tiles together
+    /// are at most `most`: from the last level towards level 0 (the levels
+    /// the card packs count once, with their tiles), stopping at the first
+    /// that is not held or would pass `most`. The title holds a texture's
+    /// smallest levels first, so these are what a view may show while the
+    /// larger ones wait for room.
+    pub(crate) fn small_held(&self, held: u32, most: u32) -> u32 {
+        small_levels(&self.standard, self.packed, self.levels, held, most)
     }
 
     /// The bits of the levels that get their tiles with level `level`:
@@ -1488,6 +1549,28 @@ void look() {
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
         assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
+    }
+
+    #[test]
+    fn without_room_the_smallest_held_levels_still_get_tiles() {
+        // A 2048x2048 BC7 texture: levels 0-3 with tiles of their own
+        // (64, 16, 4, 1 tiles), levels 4-11 packed into one tile.
+        let standard = [64, 16, 4, 1];
+        let all = (1 << 12) - 1;
+        // Every level held: the packed tail, then levels 3 and 2 (6 tiles);
+        // level 1 would make 22.
+        assert_eq!(small_levels(&standard, 1, 12, all, 8), all & !0b0011);
+        // Only the smallest levels held, as the title holds them first.
+        let tail = all & !0b0111;
+        assert_eq!(small_levels(&standard, 1, 12, tail, 8), tail);
+        // A gap stops the walk: level 2 held, level 3 not.
+        let gap = all & !0b1000;
+        assert_eq!(small_levels(&standard, 1, 12, gap, 8), gap & !0b1111);
+        // Nothing held, or a cap of 0 (as before the change): nothing.
+        assert_eq!(small_levels(&standard, 1, 12, 0, 8), 0);
+        assert_eq!(small_levels(&standard, 1, 12, all, 0), 0);
+        // No packed levels at all: the walk starts at the last level.
+        assert_eq!(small_levels(&[16, 4, 1], 0, 3, 0b111, 8), 0b110);
     }
 
     #[test]
