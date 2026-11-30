@@ -41,13 +41,22 @@ done
 
 # The installed build, e.g. "1794497090 experimental-11.0-20261112-x86_64".
 tag="$(awk '{print $2}' "$proton_dir/version")"
+# Experimental builds may end in -x86_64-unstripped (or -stripped); no tag does.
+tag="${tag%-unstripped}"
+tag="${tag%-stripped}"
 tag="${tag%-x86_64}"
 echo "Proton build: $tag"
 
 # Its Wine commit: the wine submodule of ValveSoftware/Proton at that tag.
-wine_commit="$(curl -fsSL "https://api.github.com/repos/ValveSoftware/Proton/contents/wine?ref=$tag" \
-    | sed -n 's/.*"sha": *"\([0-9a-f]\{40\}\)".*/\1/p' | head -1)"
-[[ -n $wine_commit ]] || { echo "Could not find the Wine commit of $tag on GitHub." >&2; exit 1; }
+# curl is let fail here, so the note below still prints under set -e.
+contents="$(curl -fsSL "https://api.github.com/repos/ValveSoftware/Proton/contents/wine?ref=$tag")" || contents=""
+wine_commit="$(printf '%s' "$contents" | sed -n 's/.*"sha": *"\([0-9a-f]\{40\}\)".*/\1/p' | head -1)"
+[[ -n $wine_commit ]] || {
+    echo "Could not read the Wine commit of $tag from ValveSoftware/Proton." >&2
+    echo "Either no released build has that tag (it comes from $proton_dir/version)," >&2
+    echo "or the request failed (network, or GitHub's hourly limit without a token)." >&2
+    exit 1
+}
 echo "Wine commit: $wine_commit"
 
 mkdir -p "$work"
