@@ -568,9 +568,10 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| e.path())
         // ("play-": the name before 2026-11-27; it sorts first, so goes first.)
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(LOG_PREFIX) || n.to_string_lossy().starts_with("play-")))
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file())
+            && e.file_name().to_str().is_some_and(is_play_log_name))
+        .map(|e| e.path())
         .collect();
     old.sort();
     for gone in old.iter().rev().skip(9) {
@@ -583,6 +584,31 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 /// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
 /// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "victory-nvidia-play-";
+
+/// Match the launcher's log names so renamed logs and user files can sit
+/// in the same directory without being picked up by rotation.
+fn is_play_log_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".log") else { return false };
+    let (stamp_and_pid, legacy) = if let Some(rest) = stem.strip_prefix(LOG_PREFIX) {
+        (rest, false)
+    } else if let Some(rest) = stem.strip_prefix("play-") {
+        (rest, true)
+    } else {
+        return false;
+    };
+    let mut parts = stamp_and_pid.split('-');
+    let digits = |part: &str, len| part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
+    if !parts.next().is_some_and(|date| digits(date, 8))
+        || !parts.next().is_some_and(|time| digits(time, 6))
+    {
+        return false;
+    }
+    match parts.next() {
+        None => legacy,
+        Some(pid) => parts.next().is_none() && pid.bytes().all(|b| b.is_ascii_digit())
+            && pid.parse::<u32>().is_ok(),
+    }
+}
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -1894,6 +1920,37 @@ VICTORY_MENU_S_RES=360
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn play_log_rotation_keeps_renamed_logs_and_other_files() {
+        let logs = tempfile::tempdir().unwrap();
+        let kept_by_user = [
+            "victory-nvidia-play-20261127-042000-1-backup.log",
+            "victory-nvidia-play-20261127-042000-1.log.bak",
+            "play-notes.log",
+            "play-20261127-042000-notes.log",
+        ];
+        for name in kept_by_user {
+            std::fs::write(logs.path().join(name), "keep").unwrap();
+        }
+        let legacy = logs.path().join("play-20261127-042000.log");
+        std::fs::write(&legacy, "").unwrap();
+        for second in 0..10 {
+            let name = format!("{LOG_PREFIX}20261128-0420{second:02}-1.log");
+            std::fs::write(logs.path().join(name), "").unwrap();
+        }
+
+        log_file(logs.path()).unwrap();
+
+        for name in kept_by_user {
+            assert_eq!(std::fs::read_to_string(logs.path().join(name)).unwrap(), "keep");
+        }
+        assert!(!legacy.exists());
+        assert!(!logs.path().join(format!("{LOG_PREFIX}20261128-042000-1.log")).exists());
+        for second in 1..10 {
+            assert!(logs.path().join(format!("{LOG_PREFIX}20261128-0420{second:02}-1.log")).is_file());
+        }
     }
 
     /// The page files' most, as Windows keeps them; a size Windows manages is none.
