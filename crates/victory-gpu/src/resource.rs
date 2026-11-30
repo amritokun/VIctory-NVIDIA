@@ -681,6 +681,135 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether D3D12 allows a direct texture-to-texture `CopyTextureRegion`
+/// (or `CopyResource`) between `a` and `b` without an intermediate buffer.
+pub(crate) fn copy_compatible(a: u32, b: u32) -> bool {
+    let (fa, fb) = (family(a), family(b));
+    if fa == fb {
+        return true;
+    }
+    let pair = |p: fn(u32) -> bool, q: fn(u32) -> bool| (p(fa) && q(fb)) || (q(fa) && p(fb));
+    // BC1 (70) / BC4 (79) <-> R16G16B16A16 (9) / R32G32 (15)
+    let bc64 = |f| matches!(f, 70 | 79);
+    let raw64 = |f| matches!(f, 9 | 15);
+    // BC2 (73) / BC3 (76) / BC5 (82) / BC6H (94) / BC7 (97) <-> R32G32B32A32 (1)
+    let bc128 = |f| matches!(f, 73 | 76 | 82 | 94 | 97);
+    let raw128 = |f| f == 1;
+    // R9G9B9E5_SHAREDEXP (67) <-> R32 (39, excluding D32_FLOAT = 40)
+    let shared_exp = |f| f == 67;
+    let r32 = |f| f == 39;
+    let depth32 = a == 40 || b == 40;
+    pair(bc64, raw64) || pair(bc128, raw128) || (!depth32 && pair(shared_exp, r32))
+}
+
+/// Computes the intermediate buffer footprint `(width, height, depth, row_pitch, total_bytes)`
+/// for bouncing a cross-format texture copy of `copy_w x copy_h x copy_d` texels
+/// between `src_fmt` and `dst_fmt`, when both share the same element/block geometry.
+pub(crate) fn copy_bounce_layout(
+    src_fmt: u32,
+    dst_fmt: u32,
+    copy_w: u64,
+    copy_h: u64,
+    copy_d: u64,
+) -> Option<(u32, u32, u32, u32, u64)> {
+    let (elem, block) = element(src_fmt)?;
+    if element(dst_fmt) != Some((elem, block)) || copy_w == 0 || copy_h == 0 || copy_d == 0 {
+        return None;
+    }
+    let fp_w = copy_w.next_multiple_of(block);
+    let fp_h = copy_h.next_multiple_of(block);
+    let blocks_x = fp_w / block;
+    let blocks_y = fp_h / block;
+    let row_bytes = blocks_x * elem;
+    let row_pitch = row_bytes.max(1).next_multiple_of(256);
+    let total_bytes = row_pitch.checked_mul(blocks_y)?.checked_mul(copy_d)?;
+    Some((
+        u32::try_from(fp_w).ok()?,
+        u32::try_from(fp_h).ok()?,
+        u32::try_from(copy_d).ok()?,
+        u32::try_from(row_pitch).ok()?,
+        total_bytes,
+    ))
+}
+
+/// Whether `src_box` (or the whole `src_size`) fits within both `src_size` and
+/// `dst_size` at `dst_pos` under D3D12 `CopyTextureRegion` rules, including
+/// block-compressed alignment and raw <-> BC block-span scaling.
+pub(crate) fn copy_geometry_fits(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: Option<[u32; 6]>,
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> bool {
+    let (Some((_, src_block)), Some((_, dst_block))) = (element(src_fmt), element(dst_fmt)) else {
+        return true;
+    };
+    let (src_w, src_h, src_d) = src_size;
+    let (dst_w, dst_h, dst_d) = dst_size;
+    if src_w == 0 || src_h == 0 || src_d == 0 || dst_w == 0 || dst_h == 0 || dst_d == 0 {
+        return false;
+    }
+
+    let (copy_w, copy_h, copy_d) = match src_box {
+        Some([left, top, front, right, bottom, back]) => {
+            if right <= left || bottom <= top || back <= front {
+                return false;
+            }
+            let (left, top, front) = (u64::from(left), u64::from(top), u64::from(front));
+            let (right, bottom, back) = (u64::from(right), u64::from(bottom), u64::from(back));
+            if right > src_w.next_multiple_of(src_block)
+                || bottom > src_h.next_multiple_of(src_block)
+                || back > src_d
+            {
+                return false;
+            }
+            if src_block > 1 {
+                let aligned_end = |end: u64, extent: u64| end.is_multiple_of(src_block) || end == extent;
+                if !left.is_multiple_of(src_block)
+                    || !top.is_multiple_of(src_block)
+                    || !aligned_end(right, src_w)
+                    || !aligned_end(bottom, src_h)
+                {
+                    return false;
+                }
+            }
+            (right - left, bottom - top, back - front)
+        }
+        None => (src_w, src_h, src_d),
+    };
+
+    let (dst_x, dst_y, dst_z) = (u64::from(dst_pos.0), u64::from(dst_pos.1), u64::from(dst_pos.2));
+    if dst_block > 1 && (!dst_x.is_multiple_of(dst_block) || !dst_y.is_multiple_of(dst_block)) {
+        return false;
+    }
+
+    let (need_w, need_h) = if src_block == dst_block {
+        (copy_w, copy_h)
+    } else if src_block == 1 && dst_block > 1 {
+        let (Some(w), Some(h)) = (copy_w.checked_mul(dst_block), copy_h.checked_mul(dst_block)) else {
+            return false;
+        };
+        (w, h)
+    } else if src_block > 1 && dst_block == 1 {
+        (copy_w.div_ceil(src_block), copy_h.div_ceil(src_block))
+    } else {
+        return false;
+    };
+
+    let (Some(end_x), Some(end_y), Some(end_z)) = (
+        dst_x.checked_add(need_w),
+        dst_y.checked_add(need_h),
+        dst_z.checked_add(copy_d),
+    ) else {
+        return false;
+    };
+    end_x <= dst_w.next_multiple_of(dst_block)
+        && end_y <= dst_h.next_multiple_of(dst_block)
+        && end_z <= dst_d
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -804,10 +933,10 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
     row_pitch: u32,
 }
 
@@ -835,6 +964,18 @@ impl PlacedFootprint {
             ..*self
         };
         Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// A placeholder footprint carrying only a subresource index in `offset`.
+    pub(crate) const fn subresource_index(index: u32) -> Self {
+        Self {
+            offset: index as u64,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            row_pitch: 0,
+        }
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
