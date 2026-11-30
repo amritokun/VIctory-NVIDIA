@@ -4541,6 +4541,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// The fills on learned pages done when the card reaches this submission
+    /// ([`card_steps::put_off`]).
+    put_off: Vec<(usize, usize, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -6518,12 +6521,47 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    let deferred = list.deferred();
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    let tex_backs = &deferred.texture_backs;
+    for (idx, back) in tex_backs.iter().enumerate() {
+        let range = back.range();
+        if !tex_backs[idx + 1..].iter().any(|later| later.range() == range) {
+            crate::texback::land(back);
+        }
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    read_linear_backs(&deferred.backs);
+}
+
+/// Runs [`read_backs`] across `order` in a flight, skipping any texture
+/// read-back whose `(at, end)` title allocation is overwritten by a later
+/// texture read-back in the same flight before any fence signal or write.
+fn read_backs_flight(lists: &[crate::list::Detached], order: &[usize]) {
+    for (pos, &i) in order.iter().enumerate() {
+        let deferred = lists[i].host().deferred();
+        let tex_backs = &deferred.texture_backs;
+        for (idx, back) in tex_backs.iter().enumerate() {
+            let range = back.range();
+            let overwritten_later = tex_backs[idx + 1..].iter().any(|later| later.range() == range)
+                || order[pos + 1..].iter().any(|&j| {
+                    lists[j]
+                        .host()
+                        .deferred()
+                        .texture_backs
+                        .iter()
+                        .any(|later| later.range() == range)
+                });
+            if !overwritten_later {
+                crate::texback::land(back);
+            }
+        }
+        read_linear_backs(&deferred.backs);
+    }
+}
+
+fn read_linear_backs(backs: &[(crate::texback::ReadBack, usize, [usize; 3])]) {
+    for (buffer, at, [row, rows, pitch]) in backs {
         let stride = row.next_multiple_of(256);
         let needed = rows.saturating_sub(1) * stride + *row;
         if needed > buffer.capacity() as usize {
@@ -8014,9 +8052,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_flight(&flight.lists, &flight.order);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -8518,6 +8554,15 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        // Fills on learned pages, done when the card gets here
+        // ([`card_steps::put_off`]).
+        if !h.put_off.is_empty()
+            && let Some((fence, value)) =
+                card_steps::put_off::send(&self.device, &self.fence, h.fence - 1, h.put_off)
+        {
+            // SAFETY: a live fence its thread always signals.
+            let _ = unsafe { self.queue.Wait(&fence, value) };
+        }
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -8666,11 +8711,12 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_flight(&flight.lists, &flight.order);
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(own) = flight.own {
+                            own.landed();
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -9124,6 +9170,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                put_off: own.as_ref().map(card_steps::Taken::put_off).unwrap_or_default(),
             };
             let sent = Sent {
                 number: this_submission,
