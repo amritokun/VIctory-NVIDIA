@@ -7148,7 +7148,6 @@ float4 lit() : SV_Target { return 1.0; }
         const { assert!(128 * MIB * 7 < 957 * MIB) };
     }
 
-    /// The cap on texture copies: 1 GB by default on a PC of under 24 GB of RAM,
     #[test]
     fn past_the_budget_a_texture_of_unknown_size_is_not_admitted() {
         const MIB: u64 = 1 << 20;
@@ -7164,6 +7163,7 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(decide(5000 * MIB, 1), super::FirstUpload::Allow);
     }
 
+    /// The cap on texture copies: 1 GB by default on a PC of under 24 GB of RAM,
     /// none elsewhere; `VICTORY_TEXTURE_CAP_MB` sets it or (0, or not a number)
     /// takes it off.
     #[test]
