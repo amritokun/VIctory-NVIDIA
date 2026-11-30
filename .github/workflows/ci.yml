@@ -4,30 +4,175 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      integration_sha:
+        required: true
+        type: string
+      integration_artifact_id:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ci-integration-{0}', github.run_id) || format('ci-{0}', github.ref) }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  windows-release:
+    name: Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # The pull_request event checks out GitHub's test merge commit.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+          persist-credentials: false
+      - &download-integration
+        name: Download integration revision
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@v7
+        with:
+          artifact-ids: ${{ inputs.integration_artifact_id }}
+          path: ${{ runner.temp }}/victory-integration
+      - &checkout-integration
+        name: Check out integration revision
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INTEGRATION_SHA: ${{ inputs.integration_sha }}
+        run: |
+          git fetch --no-tags "$env:RUNNER_TEMP/victory-integration/integration.bundle" refs/heads/ci-integration
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fetched = git rev-parse FETCH_HEAD
+          if ($LASTEXITCODE -ne 0 -or $fetched -cne $env:INTEGRATION_SHA) {
+            throw 'The fetched integration commit does not match the prepared revision.'
+          }
+          git checkout --detach $env:INTEGRATION_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record tested revision
+        id: revision
+        env:
+          EXPECTED_SHA: ${{ inputs.integration_sha || github.sha }}
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($sha -ne $env:EXPECTED_SHA) {
+            throw "Checked out $sha, expected $env:EXPECTED_SHA"
+          }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+          '### Tested revision' >> $env:GITHUB_STEP_SUMMARY
+          '' >> $env:GITHUB_STEP_SUMMARY
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $base, $head = git rev-parse 'HEAD^1' 'HEAD^2'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "base_sha=$base" >> $env:GITHUB_OUTPUT
+            "head_sha=$head" >> $env:GITHUB_OUTPUT
+            ('- PR base SHA `{0}`' -f $base) >> $env:GITHUB_STEP_SUMMARY
+            ('- PR head SHA `{0}`' -f $head) >> $env:GITHUB_STEP_SUMMARY
+            ('- Tested merge SHA `{0}`' -f $sha) >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            ('- Tested commit SHA `{0}`' -f $sha) >> $env:GITHUB_STEP_SUMMARY
+          }
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - &rust-cache
+        if: github.event_name != 'workflow_dispatch'
+        uses: Swatinem/rust-cache@v2
+      - name: Build release
+        run: cargo build --locked --release -p victory
+      - name: Smoke-test the CLI
+        run: .\target\release\victory.exe --help
+      - name: Record release provenance
+        env:
+          TESTED_SHA: ${{ steps.revision.outputs.sha }}
+          PR_BASE_SHA: ${{ steps.revision.outputs.base_sha }}
+          PR_HEAD_SHA: ${{ steps.revision.outputs.head_sha }}
+          INTEGRATION_SHA: ${{ inputs.integration_sha }}
+        run: |
+          $sha256 = (Get-FileHash -LiteralPath 'target/release/victory.exe' -Algorithm SHA256).Hash
+          $manifest = @(
+            "Tested commit $env:TESTED_SHA"
+            "victory.exe SHA-256 $sha256"
+            'Build profile release'
+            "Workflow run $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            "Workflow attempt $env:GITHUB_RUN_ATTEMPT"
+          )
+          if ($env:PR_BASE_SHA) {
+            $manifest += "PR base commit $env:PR_BASE_SHA", "PR head commit $env:PR_HEAD_SHA"
+          }
+          if ($env:INTEGRATION_SHA) {
+            $manifest += Get-Content -LiteralPath "$env:RUNNER_TEMP/victory-integration/integration-info.txt"
+          }
+          $manifest | Set-Content -LiteralPath 'target/release/build-info.txt' -Encoding utf8
+          ('- Release executable SHA-256 `{0}`' -f $sha256) >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: victory-windows-release-attempt-${{ github.run_attempt }}
+          path: |
+            target/release/victory.exe
+            target/release/build-info.txt
+          if-no-files-found: error
+
+  windows-diagnostics:
+    name: Windows Diagnostics
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+          persist-credentials: false
+      - *download-integration
+      - *checkout-integration
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - *rust-cache
+      - name: Build diagnostics
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+
+  workspace-tests:
+    name: Workspace Tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+          persist-credentials: false
+      - *download-integration
+      - *checkout-integration
+      - run: rustup toolchain install
+      - *rust-cache
+      # Keep running test binaries after a failure so xtask's asset-policy test still runs.
+      - name: Run workspace tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+  clippy:
+    name: Clippy
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+          persist-credentials: false
+      - *download-integration
+      - *checkout-integration
+      - run: rustup toolchain install
+      - *rust-cache
       - name: Clippy
+        id: clippy-default
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
+      - name: Clippy (all features)
+        if: >-
+          ${{ !cancelled() && (
+            steps.clippy-default.outcome == 'success' ||
+            steps.clippy-default.outcome == 'failure'
+          ) }}
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked

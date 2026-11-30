@@ -51,6 +51,7 @@ jobs:
               const key = tag.toLowerCase().replace(/[\s_]+/g, '-');
               const alias = (isPr && prAlias[key]) || issueAlias[key] || key;
               const name = byKey.get(alias.toLowerCase()) || byKey.get(key);
+              if (name === 'needs-rebase') continue; // Managed by rebase-label.yml.
               if (name) { found.push(name); used.push(tag); }
             }
             if (!found.length) return;
