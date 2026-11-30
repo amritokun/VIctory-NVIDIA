@@ -1551,6 +1551,43 @@ pub(crate) fn take_table_slot_drops() -> u64 {
     TABLE_SLOT_DROPS.swap(0, Ordering::Relaxed)
 }
 
+/// [`DROPPED`] by why, since the last look ([`take_drops_by`]): no host
+/// pipeline, a stage of the ray-tracing structure builder (off: on purpose),
+/// a pipeline there but its bindings not made (or a mesh dispatch the host
+/// refused). The frame line's "dropped without a host pipeline" counts all
+/// three.
+static DROPS_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const DROP_NO_PIPELINE: usize = 0;
+const DROP_BUILDER: usize = 1;
+const DROP_UNBOUND: usize = 2;
+
+/// Draws and dispatches dropped for want of a host pipeline (a shader not
+/// converted), since the start: what the stats panel's note counts. The
+/// ray-tracing structure builder's stages, left out on purpose, were most of
+/// [`DROPPED`] (586,859 of 602,293 in a run in the open world), and the note
+/// read them as shaders that cannot be converted.
+static NO_PIPELINE_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// [`NO_PIPELINE_ALL`].
+pub(crate) fn no_pipeline_all() -> u64 {
+    NO_PIPELINE_ALL.load(Ordering::Relaxed)
+}
+
+/// [`DROPS_BY`], taken.
+pub(crate) fn take_drops_by() -> [u64; 3] {
+    DROPS_BY.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+/// A draw or dispatch of pipeline `pipeline` was dropped by `prepare` or
+/// `bind`: for want of its host pipeline, or with it there.
+fn dropped_why(pipeline: usize) {
+    let why = if crate::pipeline::host_pipeline(pipeline as This).is_none() { DROP_NO_PIPELINE } else { DROP_UNBOUND };
+    DROPS_BY[why].fetch_add(1, Ordering::Relaxed);
+    if why == DROP_NO_PIPELINE {
+        NO_PIPELINE_ALL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -4697,6 +4734,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPS_BY[DROP_BUILDER].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4710,6 +4748,8 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPS_BY[DROP_NO_PIPELINE].fetch_add(1, Ordering::Relaxed);
+            NO_PIPELINE_ALL.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4726,6 +4766,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPS_BY[DROP_UNBOUND].fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5457,6 +5498,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_why(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6128,6 +6170,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_why(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6312,6 +6355,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            dropped_why(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

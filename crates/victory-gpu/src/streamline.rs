@@ -2635,6 +2635,12 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     if calls.framegen_on {
         FG_ON.fetch_add(1, Relaxed);
+        let now = crate::host::now_ms().max(1);
+        // (After a gap as long as `FG_GAP_MS`, its resources may be made anew: counted from now.)
+        let gap = now.saturating_sub(FG_PRESENTED_MS.swap(now, Relaxed)) >= FG_GAP_MS;
+        if gap || FG_PRESENTING_SINCE_MS.load(Relaxed) == 0 {
+            FG_PRESENTING_SINCE_MS.store(now, Relaxed);
+        }
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
         let presents = FG_ON_ALL.fetch_add(1, Relaxed) + 1;
@@ -2650,6 +2656,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
     } else {
         FG_OFF.fetch_add(1, Relaxed);
+        // (A pause of frame generation shorter than `FG_GAP_MS` is no break.)
+        if crate::host::now_ms().saturating_sub(FG_PRESENTED_MS.load(Relaxed)) >= FG_GAP_MS {
+            FG_PRESENTING_SINCE_MS.store(0, Relaxed);
+        }
     }
     drop(calls);
     mark(abi::PRESENT_START);
@@ -2751,6 +2761,29 @@ fn framegen_wanted() -> u32 {
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
+}
+
+/// When (`crate::host::now_ms`, from 1) the presents last began to have DLSS frame generation on
+/// without a break; 0 while they have it off.
+static FG_PRESENTING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// When the last present with DLSS frame generation on was (`crate::host::now_ms`).
+static FG_PRESENTED_MS: AtomicU64 = AtomicU64::new(0);
+/// Presents without frame generation for less than this long (a menu, a load, a present the
+/// title made without upscaling) do not break [`FG_PRESENTING_SINCE_MS`]: its resources stay
+/// made (`DLSSG_RETAIN_RESOURCES_WHEN_OFF`), and the texture line would flap between two
+/// heights at every pause (`crate::resource::room_line`).
+const FG_GAP_MS: u64 = 10_000;
+
+/// For how long, in ms, the presents have had DLSS frame generation on without a break: `None`
+/// while it is off. Some seconds in, its own resources are made and the system counts them in
+/// the card's use (`crate::resource::room_line`).
+pub(crate) fn framegen_presenting_ms() -> Option<u64> {
+    let now = crate::host::now_ms();
+    match FG_PRESENTING_SINCE_MS.load(Relaxed) {
+        0 => None,
+        _ if now.saturating_sub(FG_PRESENTED_MS.load(Relaxed)) >= FG_GAP_MS => None,
+        since => Some(now.saturating_sub(since)),
+    }
 }
 
 /// Which frame generation provider is ready at the presenter.

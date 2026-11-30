@@ -5528,6 +5528,31 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Whether a thread of the title's blocked on a fence waits for that value
+/// alone (`VICTORY_FENCE_NARROW`, on with the relay; `0`: it settles every
+/// flight, as before). With the relay, the thread that lands flights sets
+/// each fence as the flight that signals it lands (`late_signal`), so the
+/// blocked thread has nothing to do but wait.
+///
+/// Settling took the submission lock and waited for every flight in the
+/// air, so the submitting thread stood behind it with the card idle: in the
+/// open world (RTX 4060, 2026-11-29) 29.8 ms a frame waiting for the
+/// submission lock, and 22.2 ms of the card idle behind us.
+pub(crate) fn fence_narrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = relay() && std::env::var_os("VICTORY_FENCE_NARROW").is_none_or(|v| v != "0");
+        tracing::info!(on, "blocking fence waits: the value alone, without settling every flight (VICTORY_FENCE_NARROW)");
+        on
+    })
+}
+
+/// Microseconds a blocking fence wait stood without settling
+/// ([`fence_narrow`]): counted as a blocking fence wait in the waits' lines.
+pub(crate) fn fence_waited(us: u64) {
+    LATE_WAITED[WHY_FENCE].fetch_add(us, Ordering::Relaxed);
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -14121,6 +14146,32 @@ impl Meter {
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
                      {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
                 );
+                {
+                    let [none, builder, unbound] = crate::draw::take_drops_by();
+                    tracing::info!(
+                        "draws and dispatches dropped in the last 5 seconds, by why: {none} without a host pipeline, {builder} \
+                         stages of the ray-tracing structure builder (off, on purpose), {unbound} with their pipeline but bindings \
+                         not made (a table's slots, a root view, an index buffer)"
+                    );
+                }
+                // What slot eviction has let go since the start, and its last look.
+                {
+                    let e = crate::resource::SLOT_EVICT.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    let st = crate::resource::SLOT_STATE.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "slot eviction since the start: {} let go ({} MB), {} slots back to waiting, {} made again ({} of them                          soon), {} given up for a draw; at its last look evicting {}, of {} idle-looking {} kept for a table and                          {} not to be taken (picked by index)",
+                        e[0],
+                        e[1] >> 20,
+                        e[2],
+                        e[3],
+                        e[4],
+                        e[6],
+                        st[0],
+                        st[3],
+                        st[1],
+                        st[2]
+                    );
+                }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
                 let rest = all.saturating_sub(looks + mapped + same + staged + made + views);

@@ -205,7 +205,8 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            // (Only those for want of a converted shader: `crate::draw::no_pipeline_all`.)
+            crate::draw::no_pipeline_all(),
             recording,
             crate::draw::drawn(),
         ])
@@ -348,7 +349,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
+        format!("DRAWS {:.0}  NO SHADER {:.0}", c[10], c[8]),
         format!("RAM {:.1} GB", gb(private)),
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         cpu,
