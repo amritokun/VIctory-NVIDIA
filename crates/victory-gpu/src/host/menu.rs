@@ -245,6 +245,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    // The box full screen and a maximised window are fitted into: 16:9 keeps the picture's own
+    // proportions; STRETCH fills the screen (what full screen used to do).
+    Item { var: "VICTORY_ASPECT", label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("16:10", "16:10"), ("21:9", "21:9"), ("32:9", "32:9"), ("4:3", "4:3"), ("stretch", "STRETCH (FILL)")], live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
@@ -339,10 +342,15 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
             "OFF WHILE YOU PLAY.",
         ],
+        "VICTORY_ASPECT" => [
+            "THE SHAPE OF THE PICTURE IN FULL SCREEN AND WHEN THE WINDOW",
+            "IS MAXIMISED. 16:9 KEEPS IT AS THE GAME DRAWS IT, WITH BARS",
+            "BESIDE IT ON A WIDER SCREEN. STRETCH FILLS THE WHOLE SCREEN.",
+        ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
+            "ALT+ENTER SWITCHES IT WHILE YOU PLAY, AND THIS ROW FOLLOWS.",
             "OFF: A NORMAL WINDOW YOU CAN MOVE AND RESIZE.",
-            "",
         ],
         "VICTORY_CONTROLS" => [
             "AUTO: CONTROLLER PROMPTS, KEYBOARD ONES WHEN MOUSE AND",
@@ -948,6 +956,10 @@ impl Menu {
                 }
             })
             .collect();
+        let mut values = values;
+        if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_FULLSCREEN") {
+            values[i] = Self::fullscreen_state();
+        }
         Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
@@ -955,6 +967,11 @@ impl Menu {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
+/// The FULLSCREEN row as the window is, not as the run started: Alt+Enter moves it without an
+/// environment variable, and `VICTORY_FULLSCREEN=stretch` names the same state.
+fn fullscreen_state() -> String {
+    if crate::WINDOW_FULLSCREEN.load(Ordering::Relaxed) { "1".to_owned() } else { String::new() }
+}
     /// The value of the setting `var` as the menu holds it now.
     fn value(&self, var: &str) -> &str {
         ITEMS.iter().position(|i| i.var == var).map_or("", |i| self.values[i].as_str())
@@ -1465,6 +1482,10 @@ impl Menu {
                     self.read_imports();
                     if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_VEHICLE_AUTO_CENTER") {
                         self.values[i] = if get(ITEMS[i].var) == "1" { "1" } else { "" }.to_owned();
+                    }
+                    // Alt+Enter moves this without an environment variable: show the window as it is.
+                    if let Some(i) = ITEMS.iter().position(|item| item.var == "VICTORY_FULLSCREEN") {
+                        self.values[i] = Self::fullscreen_state();
                     }
                 }
                 self.changed = true;
@@ -2119,16 +2140,24 @@ mod tests {
     }
 
     #[test]
+    fn the_fullscreen_row_says_what_the_window_is() {
+        crate::WINDOW_FULLSCREEN.store(true, Ordering::Relaxed);
+        assert_eq!(Menu::fullscreen_state(), "1");
+        crate::WINDOW_FULLSCREEN.store(false, Ordering::Relaxed);
+        assert!(Menu::fullscreen_state().is_empty());
+    }
+    #[test]
     fn the_picture_line_is_the_consoles() {
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
+        // The menu scrolls: keep the console row in the window first (#rows above it).
+        menu.at = console;
         "series-x".clone_into(&mut menu.values[console]);
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
-        menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
@@ -2283,3 +2312,8 @@ mod tests {
         assert_eq!(Then::ClearShaders.switch(), "$env:VICTORY_CLEAR_SHADERS='1'; ");
     }
 }
+
+
+
+
+

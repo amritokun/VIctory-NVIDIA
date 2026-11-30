@@ -84,6 +84,10 @@ pub fn settings_pad_mode() -> SettingsPadMode {
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the window is in our borderless full screen now: set by the life cycle (`victory-hle`)
+/// when Alt+Enter or `VICTORY_FULLSCREEN` puts it there, and read by the menu so its FULLSCREEN
+/// row says what the window is doing, not what the run started with.
+pub static WINDOW_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -278,3 +282,4 @@ mod world_tests {
 }
 #[doc(hidden)]
 pub use watch::set_range_lock;
+
