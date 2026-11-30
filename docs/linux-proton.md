@@ -139,6 +139,49 @@ into 32 bits as 0. With the cache, the second run had 237 pipelines still
 being made at 90 seconds where the first had 508 at two minutes, and none left
 a minute sooner (RTX 3080 Ti, driver 620.73.04).
 
+### A cache file past 4 GiB is no longer looked up
+
+`__GL_SHADER_DISK_CACHE_SIZE` caps the folder, not a file, and with
+`__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1` nothing ever trims it. The driver
+keeps one `.bin` (with its `.toc` index) per process, and the title's own file
+keeps growing as new pipelines are compiled. Once that file passes 4 GiB its
+`.toc` stops changing: every pipeline compiled after that is appended to the
+`.bin` and never found again, so each start compiles the same pipelines anew.
+
+What it looked like (RTX 4060 Laptop 8 GB, driver 615.78.08, Arch, Proton):
+
+- after any preload, 1400–2300 pipelines were still being made in play on
+  every start, at 0.2–9 fps for the first minutes;
+- `perf`: 79 % of the CPU in `libnvidia-gpucomp` on the `victory-pipelin`
+  threads, victory itself under 2 %;
+- the pipeline library and vkd3d-proton's cache were hit (`misses=0`); only
+  the driver's disk cache missed;
+- the title's file had grown to 5.9 GB, and its `.toc` had not been written
+  since about the time the file crossed 4 GiB.
+
+Moving that file away, one long run (the compile queue empty after about six
+minutes) and two control runs: 245 and then 0 pipelines made in play.
+
+Dropping a file that is getting close to the mark before each start keeps it
+from happening; the next run compiles into a fresh file and stays fast:
+
+```sh
+NVCACHE="$HOME/.cache/victory/nvidia"
+find "$NVCACHE" -name '*.bin' -size +3584M | while IFS= read -r big; do
+  rm -f "$big" "${big%.bin}.toc"
+done
+```
+
+Two related things seen on the way:
+
+- The preload does not warm this cache for the game. Each preload process
+  writes a file of its own, and the title does not read them: with a fresh
+  preload and no file of its own, the first run still compiled 2356
+  pipelines. The preload fills the pipeline library and vkd3d-proton's
+  cache; the driver's cache fills in play.
+- The default cap is 1 GiB for all apps together, which 80k+ pipelines do
+  not fit; that is why the size above has to be set at all.
+
 ## The picture is soft unless the window is borderless
 
 Without `VICTORY_FULLSCREEN=1` the title's window is fitted to the work area
