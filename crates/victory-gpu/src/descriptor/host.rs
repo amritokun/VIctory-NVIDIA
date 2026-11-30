@@ -3401,12 +3401,16 @@ impl HostHeap {
         if self.posted_len.load(Acquire) == 0 {
             return;
         }
-        let ops = {
-            let mut posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
-            self.posted_len.store(0, Relaxed);
-            std::mem::take(&mut *posted)
-        };
+        // The count stays non-zero until the changes are in the queue: a reader
+        // that sees it zero (`texture_news`, `texture_slots_room`) skips the
+        // lock, and between the take and the apply it would read the marks
+        // without these changes and pass over a slot for a frame.
+        let ops = std::mem::take(&mut *self.posted_ops.lock().unwrap_or_else(|e| e.into_inner()));
         QueueBatch::apply_ops(&ops, textures, &self.slot_state);
+        {
+            let posted = self.posted_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.posted_len.store(posted.len(), Release);
+        }
         // Only once they are made may their slots' marks be read again.
         for op in &ops {
             if let Some(n) = self.posted.get(op.index() as usize) {
