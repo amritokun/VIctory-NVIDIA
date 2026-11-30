@@ -507,49 +507,72 @@ fn writes(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
-/// Which `used` buffer descriptors a store or atomic names. The descriptor is
-/// the instruction's `rsrc`/SMEM base SGPR; a store whose descriptor is
-/// computed in VGPRs, or names a descriptor outside `used`, sets `unknown`.
+/// Which `used` buffer descriptors a store or atomic writes, and whether
+/// some store's descriptor cannot be told (then every writable UAV is taken
+/// as written). Each store's descriptor is traced to where it came from
+/// (`resource::track`, as the translator traces it): a load from a table at
+/// a fixed offset names the entry there, as `Lower::used_kind` finds it, and
+/// a root descriptor names its own. Anything else (an offset the code
+/// computes, the view heap, a descriptor built in the code, a scalar store,
+/// a program the tracker needs the structure for) is unknown. The SGPR the
+/// descriptor sits in is no guide: `lower_bound` is the shader's register
+/// (u0, u12...), so u0's descriptor loaded into s[12:15] beside a declared
+/// u12 marked u12 written and left u0 unwritten, with nothing unknown.
 #[cfg(windows)]
 fn written_used(
     program: &victory_shader::NativeProgram,
     used: &[victory_shader::UsedResource],
 ) -> (Vec<bool>, bool) {
-    use victory_shader::gfx10::{Encoding, Fields, Operand, decode};
-    let Ok(code) = decode(&program.code) else {
-        return (vec![true; used.len()], true);
+    use victory_shader::gfx10::Fields;
+    use victory_shader::native::RootType;
+    use victory_shader::resource::{Role, Source};
+    let all = || (vec![true; used.len()], true);
+    let Ok(p) = victory_shader::spill::build(program) else {
+        return all();
     };
+    // Without the structure (it is what takes time): a program whose
+    // descriptors need it is taken as unknown.
+    let Ok(res) = victory_shader::resource::track(&p, &program.layout, program.stage, None) else {
+        return all();
+    };
+    let stores = |name: &str| name.contains("store") || name.contains("atomic");
     let mut written = vec![false; used.len()];
-    let mut unknown = false;
-    for inst in code.iter() {
-        let is_store = match inst.encoding {
-            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem => {
-                inst.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-            }
-            _ => false,
-        };
-        if !is_store {
+    let mut unknown = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| matches!(inst.fields, Fields::Smem { .. }) && stores(inst.name()));
+    for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+        let inst = &p.blocks[d.site.0].insts[d.site.1];
+        if !(matches!(inst.fields, Fields::Buffer { .. }) && stores(inst.name())) {
             continue;
         }
-        let fields = inst.fields(program.wave64);
-        let descriptor = match &fields {
-            Fields::Buffer { rsrc, .. } => Some(rsrc),
-            Fields::Smem { base, .. } => Some(base),
-            _ => None,
-        };
-        let Some(Operand::Scalar { code, .. }) = descriptor else {
-            unknown = true;
-            continue;
-        };
-        let mut hit = false;
-        for (i, resource) in used.iter().enumerate() {
-            if resource.kind == victory_shader::ResourceType::Uav && resource.lower_bound == u32::from(*code) {
-                written[i] = true;
-                hit = true;
+        for leaf in d.source.leaves() {
+            let entry = match leaf {
+                Source::Loaded { load, first } => res.scalar.iter().find(|(site, _)| site == load).and_then(|(_, a)| {
+                    let rp = program.layout.get(a.param).filter(|rp| rp.root == RootType::Table && a.dynamic.is_none())?;
+                    let dword = a.offset / 4 + u32::from(*first);
+                    used.iter()
+                        .enumerate()
+                        .filter(|(_, u)| {
+                            u.root == RootType::Table
+                                && u.user_data == rp.user_data
+                                && u.table_offset_dwords <= dword
+                                && dword < u.table_offset_dwords + u32::from(u.dwords)
+                        })
+                        .max_by_key(|(_, u)| u.table_offset_dwords)
+                }),
+                Source::Built { address, .. } => program.layout.get(address.param).and_then(|rp| {
+                    used.iter()
+                        .enumerate()
+                        .find(|(_, u)| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+                }),
+                _ => None,
+            };
+            match entry {
+                Some((i, u)) if u.kind == victory_shader::ResourceType::Uav => written[i] = true,
+                _ => unknown = true,
             }
-        }
-        if !hit {
-            unknown = true;
         }
     }
     (written, unknown)
@@ -1334,6 +1357,59 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// A store names the table entry its descriptor was loaded from, not the
+    /// shader register numbered like the SGPRs it sits in: u0's descriptor
+    /// loaded into s[20:23], beside a declared u20, is u0's write (and u20
+    /// is not written), and nothing is unknown.
+    #[cfg(windows)]
+    #[test]
+    fn a_store_names_the_entry_its_descriptor_was_loaded_from() {
+        use victory_shader::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+        let uav = |table_offset_dwords, lower_bound| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let program = |load_offset: u32| {
+            let words = [
+                0xBE82_0300u32,              // s_mov_b32 s2, s0
+                0xBE83_0380,                 // s_mov_b32 s3, 0
+                0xF408_0501,                 // s_load_dwordx4 s[20:23], s[2:3], load_offset
+                0xFA00_0000 | load_offset,
+                0xBF8C_C07F,                 // s_waitcnt lgkmcnt(0)
+                0xE070_0000,                 // buffer_store_dword v4, off, s[20:23], 0
+                0x8005_0400,
+                0xBF81_0000,                 // s_endpgm
+            ];
+            NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                // u0 at dword 0, u20 at dword 16.
+                used: vec![uav(0, 0), uav(16, 20)],
+                io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+        let from_u0 = program(0);
+        assert_eq!(super::written_used(&from_u0, &from_u0.used), (vec![true, false], false));
+        let from_u20 = program(64);
+        assert_eq!(super::written_used(&from_u20, &from_u20.used), (vec![false, true], false));
+    }
+
     /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
     /// the blob null, whatever the caller's pointer held.
     #[test]
