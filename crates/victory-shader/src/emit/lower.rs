@@ -11835,7 +11835,9 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
-        // A load or sample with no channel enabled returns the first.
+        // A store with no channel enabled writes nothing; a load or sample
+        // returns the first, so only those take the mask as 1.
+        let no_channels = *dmask == 0;
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
         let guard = self.effect_guard(b, i)?;
@@ -12009,10 +12011,12 @@ impl<'a> Lower<'a> {
             // shortcut: stores are taken to write a float format (the console
             // converts by the view's format). One channel goes into a view
             // the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if !counter && *dmask == 0 {
+            // (Checked on the instruction's mask: the one here was made 1 for
+            // loads, and a store of it would write X and clear Y, Z and W.)
+            if no_channels {
                 return Err("an image store of no channels");
             }
+            let counter = *dmask == 1 && self.is_counter(src);
             if !counter && *dmask != 0xF && self.is_counter(src) {
                 return Err("an image store of some channels into a view the program counts in");
             }

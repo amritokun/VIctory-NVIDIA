@@ -445,6 +445,30 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     }
 }
 
+/// An image store with no channel in its mask writes nothing, so it is
+/// refused rather than taken as a store of X (which cleared Y, Z and W): the
+/// mask a load or sample gets as 1 is not a store's.
+#[test]
+fn an_image_store_of_no_channels_is_refused() {
+    let program = |store: [u32; 2]| {
+        let words = [
+            0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+            0xFA00_0000,
+            0x7E00_0280,    // v_mov_b32 v0, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            0x7E04_02F2,    // v_mov_b32 v2, 1.0
+            store[0],
+            store[1],
+            0xBE84_0380,
+            0xBE85_0380,
+        ];
+        build(&[TABLE, &words[..], STORE].concat(), (8, 0))
+    };
+    // image_store v2, v[0:1], s[8:15] 2D: dmask 0x1, then dmask 0.
+    assert!(program([0xF020_1108, 0x0002_0200]).is_ok());
+    assert!(program([0xF020_1008, 0x0002_0200]).is_err());
+}
+
 /// A store that leaves channels out of its mask writes them as zero: the
 /// console clears them, it does not keep the texel's old value.
 #[test]
