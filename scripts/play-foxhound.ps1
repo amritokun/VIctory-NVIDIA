@@ -82,6 +82,9 @@ param(
     # what the window or victory.toml says; not given, those stand. A copied cache keeps the feeder's apart.
     [string]$DataDir = '',
     [string]$CacheDir = '',
+    # The folder this start's log goes to; not given, the logs folder under VICTORY_HOME (default
+    # %LOCALAPPDATA%\victory). START_FRAME_DIAG.ps1 keeps each diagnostic run's log in the run's own folder.
+    [string]$LogDir = '',
     # Says which render path, settings file, folder and console this start would take, and starts nothing.
     [switch]$InspectRoute,
     # Switches to add or override: a hashtable (`-More @{VICTORY_X='1'}`), or, where a hashtable
@@ -420,7 +423,8 @@ $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_CWD = $PWD.ProviderPath
 $settings.VICTORY_MENU_ARGS = "-Exe `$env:VICTORY_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' }) +
-    $(if ($SettingsFile) { " -SettingsFile '$($menuFile -replace "'", "''")'" }) + $(if ($FeederDir) { " -FeederDir '$($feederDir -replace "'", "''")'" })
+    $(if ($SettingsFile) { " -SettingsFile '$($menuFile -replace "'", "''")'" }) + $(if ($FeederDir) { " -FeederDir '$($feederDir -replace "'", "''")'" }) +
+    $(if ($LogDir) { " -LogDir '$([IO.Path]::GetFullPath($LogDir) -replace "'", "''")'" })
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
@@ -538,7 +542,7 @@ Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Na
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 if ($logging) {
-    $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
+    $logs = if ($LogDir) { [IO.Path]::GetFullPath($LogDir) } else { Join-Path $homeDir 'logs' }; New-Item -ItemType Directory -Force $logs | Out-Null
     $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
     $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
     $writer.WriteLine("# console=$console build=$Build render-path=$renderPath preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
