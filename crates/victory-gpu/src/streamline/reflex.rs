@@ -324,8 +324,9 @@ pub(crate) enum Sample {
     OtherThread,
 }
 
-/// The frames that are not over, oldest first, the last index given, and
-/// the simulation a reading opened that no origin wait has taken yet.
+/// The frames that are not over, oldest first, the last index given, the
+/// simulation a reading opened that no origin wait has taken yet, and the
+/// title's presents that show a frame again.
 pub(crate) struct Frames {
     last: u32,
     live: Vec<Frame>,
@@ -347,15 +348,30 @@ pub(crate) struct Frames {
     /// before came (microseconds, the caller's clock; 0 until two came).
     begun_at: Option<u64>,
     interval_us: u64,
-    /// The title's present that was a second present of one frame's token,
-    /// and that frame's index: the host's present of it shows that frame
-    /// again ([`Frames::presenting`]).
-    repeat: Option<(u64, u32)>,
+    /// The title's presents that were a further present of one frame's
+    /// token, each with that frame's index, until the host presents them:
+    /// the host's present of each shows that frame again
+    /// ([`Frames::presenting`]). One for every such present, since the
+    /// title may call several before the host has presented the first (a
+    /// single one let the second be overwritten, and its host present take
+    /// the next simulation). `(0, 0)` is a free place; when none is free
+    /// the oldest present goes (the host skipped it, or is that far behind).
+    repeats: [(u64, u32); KEPT],
+    /// The frames whose host present returned, by their origin wait's token
+    /// and their index, the last [`KEPT`] of them (`(0, 0)`: none yet), and
+    /// the place the next one goes. A present of such a token is a further
+    /// present of that frame: kept apart from `live`, which a frame leaves
+    /// at its host present, so that a present the title calls after that
+    /// is still known for one ([`Frames::title_presents`]).
+    shown: [(u64, u32); KEPT],
+    shown_next: usize,
     counts: Counts,
 }
 
 /// Frames kept at most (Streamline expects no more than three in flight; the
-/// rest is room for frames the title begins and never presents).
+/// rest is room for frames the title begins and never presents). Also the
+/// further presents waiting for the host's, and the presented frames whose
+/// tokens are remembered.
 const KEPT: usize = 8;
 
 /// The title frames looked back on. A frame with no simulation to take goes
@@ -395,7 +411,9 @@ impl Frames {
             adopted_recently: 0,
             begun_at: None,
             interval_us: 0,
-            repeat: None,
+            repeats: [(0, 0); KEPT],
+            shown: [(0, 0); KEPT],
+            shown_next: 0,
             counts: Counts::ZERO,
         }
     }
@@ -614,7 +632,9 @@ impl Frames {
     /// that have none are over: the title never presented them. (By the
     /// token the frame need not have started: a simulation whose reading is
     /// still in its sleep may be presented, and then sends what it owes at
-    /// the present.)
+    /// the present.) A token whose frame has its present, or whose frame the
+    /// host has presented already, makes this a further present of that
+    /// frame.
     pub fn title_presents(&mut self, present: u64, origin: u64, thread: u32) {
         let tagged = (origin != 0).then(|| self.live.iter().position(|f| f.origin == origin)).flatten();
         let at = match tagged {
@@ -626,10 +646,21 @@ impl Frames {
             // again, and the host's present of it names that frame's index
             // ([`Frames::presenting`]).
             Some(at) => {
-                self.repeat = Some((present, self.live[at].index));
+                self.shows_again(present, self.live[at].index);
                 return;
             }
             None => {
+                // The token's frame is over: the host presented it before
+                // the title called this present. This one shows that frame
+                // again too; taken by order it would be a newer frame's
+                // present, or, with none, take the open simulation or a
+                // frame of its own at the host's.
+                if origin != 0
+                    && let Some(&(_, index)) = self.shown.iter().find(|&&(shown, _)| shown == origin)
+                {
+                    self.shows_again(present, index);
+                    return;
+                }
                 let Some(at) = self.live.iter().rposition(|f| f.begun && f.started() && f.present == 0) else { return };
                 self.counts.by_order += 1;
                 at
@@ -648,14 +679,28 @@ impl Frames {
         self.counts.never_presented += (before - self.live.len()) as u32;
     }
 
+    /// The title's present number `present` shows frame `index` again: kept
+    /// for the host's present of it, in a free place or the oldest
+    /// present's ([`Frames::repeats`]).
+    fn shows_again(&mut self, present: u64, index: u32) {
+        if present == 0 {
+            return;
+        }
+        // (A free place is `(0, 0)`, older than any present.)
+        if let Some(place) = self.repeats.iter_mut().min_by_key(|(repeated, _)| *repeated) {
+            *place = (present, index);
+        }
+    }
+
     /// Present number `present` begins on the host: its frame's index. The
     /// indexes the host presents must keep rising: frame generation's
     /// constants, tags and present markers use them, and its guide ties
     /// present markers out of step with the frame shown to constants it
     /// cannot find. So a present the title began no frame for does not get
     /// an index newer than a simulation still to be presented:
-    /// - a second present of one frame's token shows that frame again and
-    ///   gets its index (its markers were sent once, nothing more is);
+    /// - a further present of one frame's token (called before or after the
+    ///   host presented that frame) shows that frame again and gets its
+    ///   index (its markers were sent once, nothing more is);
     /// - another, while a simulation a reading opened is open, takes that
     ///   simulation (the next index in order): its markers are completed
     ///   here, and the next origin wait has none to take;
@@ -675,10 +720,9 @@ impl Frames {
         }
         self.counts.unbegun += 1;
         if present != 0
-            && let Some((repeated, index)) = self.repeat
-            && repeated == present
+            && let Some(place) = self.repeats.iter_mut().find(|(repeated, _)| *repeated == present)
         {
-            self.repeat = None;
+            let (_, index) = std::mem::take(place);
             return index;
         }
         if let Some(index) = self.open.take()
@@ -691,11 +735,16 @@ impl Frames {
     }
 
     /// The present of frame `index` returned: its last marker, and the frame
-    /// is over.
+    /// is over. Its token and index are remembered ([`Frames::shown`]) for
+    /// a further present the title calls of it later.
     pub fn presented(&mut self, index: u32) -> Markers {
         let Some(at) = self.live.iter().position(|f| f.index == index) else { return Markers(0) };
         let owed = self.live[at].reach(Stage::PresentEnd);
-        self.live.remove(at);
+        let frame = self.live.remove(at);
+        if frame.origin != 0 {
+            self.shown[self.shown_next] = (frame.origin, frame.index);
+            self.shown_next = (self.shown_next + 1) % KEPT;
+        }
         owed
     }
 
@@ -1179,6 +1228,67 @@ mod tests {
         assert!(shown.windows(2).all(|pair| pair[0] <= pair[1]));
         let counts = frames.take_counts();
         assert_eq!((counts.unbegun, counts.adopted, counts.stale), (2, 1, 0));
+    }
+
+    #[test]
+    fn queued_further_presents_of_one_frame_each_show_that_frame() {
+        // The title calls three presents of frame 1's token before the host
+        // presents the first, while simulation 2 is open. (One place for a
+        // further present kept only the last: the host's indexes were
+        // [1, 2, 1], the second taking the open simulation and the third
+        // going back to 1.)
+        let mut frames = Frames::new();
+        let first = paced(&mut frames, 1, 0);
+        frames.submit(1, ORIGIN, 10);
+        assert_eq!(frames.sample(READER, 20), Sample::Open(2));
+        frames.sampled(2, 21);
+        for present in 1..=3 {
+            frames.title_presents(present, 1, ORIGIN);
+        }
+        let shown: Vec<(u32, Vec<u32>)> = (1..=3).map(|present| host_presents(&mut frames, present)).collect();
+        assert_eq!(shown, [(first, AT_PRESENT.to_vec()), (first, vec![]), (first, vec![])]);
+        // The open simulation is still the next frame's, and its present
+        // the next index.
+        assert_eq!(frames.begin(2, ORIGIN, 30), Begin::Adopted(2));
+        frames.submit(2, ORIGIN, 31);
+        assert_eq!(present(&mut frames, 4, 2), (2, AT_PRESENT.to_vec()));
+        let counts = frames.take_counts();
+        assert_eq!((counts.unbegun, counts.by_token, counts.by_order, counts.adopted), (2, 2, 0, 1));
+    }
+
+    #[test]
+    fn a_further_present_after_the_hosts_present_shows_that_frame_again() {
+        let mut frames = Frames::new();
+        let first = paced(&mut frames, 1, 0);
+        frames.submit(1, ORIGIN, 10);
+        assert_eq!(frames.sample(READER, 20), Sample::Open(2));
+        frames.sampled(2, 21);
+        // The host presents frame 1, and its present returns, before the
+        // title calls a second present of its token: frame 1 is over, and
+        // the present still shows it (its index, no marker), without taking
+        // the open simulation.
+        assert_eq!(present(&mut frames, 1, 1), (first, AT_PRESENT.to_vec()));
+        frames.title_presents(2, 1, ORIGIN);
+        assert_eq!(host_presents(&mut frames, 2), (first, vec![]));
+        assert_eq!(frames.begin(2, ORIGIN, 30), Begin::Adopted(2));
+        frames.submit(2, ORIGIN, 31);
+        // Nor does it take the present of a newer frame that runs and has
+        // none, by order: frame 2's present is still its own.
+        frames.title_presents(3, 1, ORIGIN);
+        assert_eq!(host_presents(&mut frames, 3), (first, vec![]));
+        assert_eq!(present(&mut frames, 4, 2), (2, AT_PRESENT.to_vec()));
+        // Nor, with no frame live at all, does it get a frame of its own.
+        frames.title_presents(5, 2, ORIGIN);
+        assert_eq!(host_presents(&mut frames, 5), (2, vec![]));
+        let counts = frames.take_counts();
+        assert_eq!((counts.unbegun, counts.by_token, counts.by_order, counts.never_presented), (3, 2, 0, 0));
+        // Only the last KEPT presented frames' tokens are kept: past them a
+        // present of token 2 is one the title began no frame for.
+        for origin in 10..10 + KEPT as u64 {
+            frame(&mut frames, origin, origin * 1000, false);
+        }
+        frames.title_presents(100, 2, ORIGIN);
+        assert_eq!(frames.presenting(100), 2 + KEPT as u32 + 1);
     }
 
     #[test]
