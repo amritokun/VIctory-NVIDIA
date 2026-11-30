@@ -388,9 +388,62 @@ impl PageEpochs {
         }
         true
     }
+
+    fn all_at_most(&self, first: usize, last: usize, limit: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = l0_end;
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > limit {
+                        return false;
+                    }
+                    page += 1;
+                }
+            }
+        }
+        true
+    }
 }
 
 static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
+
+/// Lock-free check whether guarded range `[start, end)` is still published
+/// read-only and has no recorded write epoch after `since`.
+pub(crate) fn guarded_clean_since(start: usize, end: usize, since: u64) -> bool {
+    if since == 0 || start >= end || !published(start, end) {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let clean = WRITTEN_EPOCHS.all_at_most(first, last, since);
+    #[cfg(feature = "diagnostics")]
+    if clean {
+        tally(2, 1);
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+    }
+    clean
+}
 
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
@@ -1271,9 +1324,29 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 || !is_kept() {
         return;
     }
+    let _ = wrote_and_elsewhere(at, len);
+}
+
+/// Like [`wrote`], and returns any other virtual block addresses (`PAGE`-sized)
+/// mapped to the same physical pages so callers can invalidate aliased caches.
+pub(crate) fn wrote_and_elsewhere(at: usize, len: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut aliases = Vec::new();
+    if !is_kept() {
+        for (_, others) in elsewhere(at, len) {
+            aliases.extend(others);
+        }
+        return aliases;
+    }
     let mut j = journal_mut();
     if !j.kept {
-        return;
+        drop(j);
+        for (_, others) in elsewhere(at, len) {
+            aliases.extend(others);
+        }
+        return aliases;
     }
     let now = next_asking();
     // What is copied from now on counts as copied after these writes (fork
@@ -1286,8 +1359,23 @@ pub(crate) fn wrote(at: usize, len: usize) {
     for (_, others) in elsewhere(at, len) {
         for other in others {
             j.note(other / PAGE, WHOLE, now);
+            aliases.push(other);
         }
     }
+    aliases
+}
+
+/// Other virtual block addresses (`PAGE`-sized) mapped to the same physical
+/// pages as `[at, at + len)`.
+pub(crate) fn elsewhere_blocks(at: usize, len: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut aliases = Vec::new();
+    for (_, others) in elsewhere(at, len) {
+        aliases.extend(others);
+    }
+    aliases
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other

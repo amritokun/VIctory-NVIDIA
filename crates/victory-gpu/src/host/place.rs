@@ -337,7 +337,7 @@ pub(super) struct Forward {
 /// may write.
 pub(super) fn forwards(written: &[(usize, usize)], runs: &[&HostList]) -> Vec<Forward> {
     let mut found = Vec::new();
-    if !on() || !forward_on() {
+    if !on() || !forward_on() || !runs.iter().any(|l| l.has_placed.load(Ordering::Relaxed)) {
         return found;
     }
     let mut standing = Standing::default();
