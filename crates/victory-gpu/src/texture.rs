@@ -1978,6 +1978,29 @@ mod movie_plane_tests {
     }
 }
 
+/// The largest side a level of a texture with levels on demand may have (`VICTORY_TEXTURE_MAX`,
+/// in pixels, 64 at least; unset: no limit).
+fn texture_max() -> Option<u32> {
+    static MAX: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TEXTURE_MAX").ok()?.trim().parse::<u32>().ok()?.max(64);
+        tracing::info!(max, "textures: levels larger than this many pixels are left out (VICTORY_TEXTURE_MAX)");
+        Some(max)
+    })
+}
+
+/// The first level, of levels whose largest sides are `sides` (level 0 first), that is no larger
+/// than [`texture_max`]; 0 without a limit. The smallest level is always kept.
+fn capped_from(sides: impl Iterator<Item = u32>) -> u64 {
+    let Some(max) = texture_max() else { return 0 };
+    first_within(sides, max)
+}
+
+fn first_within(sides: impl Iterator<Item = u32>, max: u32) -> u64 {
+    let sides: Vec<u32> = sides.collect();
+    sides.iter().position(|&s| s <= max).unwrap_or(sides.len().saturating_sub(1)) as u64
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -2015,6 +2038,9 @@ impl Staging {
             return u32::MAX;
         }
         let tail = (self.layout.first_tail_mip as usize).min(mips.len());
+        // `VICTORY_TEXTURE_MAX=<pixels>`: levels wider or taller than that are never held, so they
+        // take no memory of the card and no detiling, and views start below them.
+        let first = first.max(capped_from(mips.iter().map(|m| m.width.max(m.height))));
         let there = |from: u64, to: u64| {
             to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
         };
@@ -3932,5 +3958,17 @@ mod alias_copy_tests {
             }
             assert_eq!(texels, (37 * 19 + 18 * 9 + 9 * 4) * LAYERS as usize);
         }
+    }
+}
+
+#[cfg(test)]
+mod size_limit {
+    #[test]
+    fn levels_above_the_limit_are_skipped() {
+        let sides = || [2048u32, 1024, 512, 256, 128].into_iter();
+        assert_eq!(super::first_within(sides(), 512), 2);
+        assert_eq!(super::first_within(sides(), 4096), 0);
+        // The smallest level stays even when every level is larger.
+        assert_eq!(super::first_within(sides(), 64), 4);
     }
 }

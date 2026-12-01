@@ -220,15 +220,45 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
 /// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
+///
+/// `VICTORY_LEAVE_OUT_FILE=<file>[;<file>..]` names more of them, a hash at the
+/// start of each line (the rest of the line is for the reader: the shader's
+/// name). Whole families of passes are thousands of hashes (the mirror
+/// reflections 1,528, the sun's shadow cascades 1,033), more than a variable of
+/// the environment holds (32,767 characters).
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("VICTORY_LEAVE_OUT")
+        let hash = |h: &str| {
+            let h = h.trim().to_ascii_lowercase();
+            (h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(h)
+        };
+        let mut hashes: Vec<String> = std::env::var("VICTORY_LEAVE_OUT")
             .unwrap_or_default()
             .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+            .filter_map(hash)
+            .collect();
+        let named = hashes.len();
+        for file in std::env::var("VICTORY_LEAVE_OUT_FILE")
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            match std::fs::read_to_string(file) {
+                Ok(text) => hashes.extend(text.lines().filter_map(|line| hash(line.get(..16)?))),
+                Err(error) => tracing::warn!(file, %error, "VICTORY_LEAVE_OUT_FILE: the file cannot be read"),
+            }
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        if hashes.len() > named {
+            tracing::info!(
+                hashes = hashes.len(),
+                "pipelines left out by shader hash (VICTORY_LEAVE_OUT, VICTORY_LEAVE_OUT_FILE)"
+            );
+        }
+        hashes
     })
 }
 
@@ -253,7 +283,7 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().binary_search(&s.hash).is_ok()) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
