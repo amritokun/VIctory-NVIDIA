@@ -21,26 +21,26 @@ try {
         $src = Join-Path $Game $rel; $dst = Join-Path $Ssd $rel; $keep = "$src.sur-hdd"
         $item = Get-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
         if ($Undo) {
-            if ($item -and $item.LinkType) { Remove-Item -LiteralPath $src -Force -Recurse:$false; Say "lien retiré : $rel" }
-            if (Test-Path -LiteralPath $keep) { Rename-Item -LiteralPath $keep -NewName (Split-Path $src -Leaf); Say "original remis : $rel" }
+            if ($item -and $item.LinkType) { Remove-Item -LiteralPath $src -Force -Recurse:$false; Say "link removed: $rel" }
+            if (Test-Path -LiteralPath $keep) { Rename-Item -LiteralPath $keep -NewName (Split-Path $src -Leaf); Say "original restored: $rel" }
             continue
         }
-        if ($item -and $item.LinkType) { Say "déjà sur le SSD : $rel"; continue }
-        if (-not $item) { Say "absent, ignoré : $rel"; continue }
+        if ($item -and $item.LinkType) { Say "already on SSD: $rel"; continue }
+        if (-not $item) { Say "missing, skipped: $rel"; continue }
         $isDir = $item.PSIsContainer
         $size = if ($isDir) { (Get-ChildItem -LiteralPath $src -Recurse -File | Measure-Object Length -Sum).Sum } else { $item.Length }
         $free = (Get-PSDrive ($Ssd.Substring(0, 1))).Free
-        if ($size + 20GB -gt $free) { Say ("pas assez de place pour {0} ({1:N1} Go, {2:N1} Go libres) : arrêt" -f $rel, ($size / 1GB), ($free / 1GB)); break }
+        if ($size + 20GB -gt $free) { Say ("not enough space for {0} ({1:N1} GB, {2:N1} GB free): stopped" -f $rel, ($size / 1GB), ($free / 1GB)); break }
         New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
         if ($isDir) { robocopy $src $dst /E /COPY:DAT /R:2 /W:2 /NP /NFL /NDL /NJH /NJS | Out-Null }
         else { robocopy (Split-Path $src -Parent) (Split-Path $dst -Parent) (Split-Path $src -Leaf) /COPY:DAT /R:2 /W:2 /NP /NFL /NDL /NJH /NJS | Out-Null }
         $copied = if ($isDir) { (Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object Length -Sum).Sum } else { (Get-Item -LiteralPath $dst).Length }
-        if ($copied -ne $size) { Say "copie incomplète de $rel ($copied sur $size octets) : original laissé en place"; continue }
+        if ($copied -ne $size) { Say "incomplete copy of $rel ($copied of $size bytes): original left in place"; continue }
         Rename-Item -LiteralPath $src -NewName ((Split-Path $src -Leaf) + '.sur-hdd')
         if ($isDir) { New-Item -ItemType Junction -Path $src -Target $dst | Out-Null }
         else { New-Item -ItemType SymbolicLink -Path $src -Target $dst | Out-Null }
-        Say ("sur le SSD : {0} ({1:N1} Go)" -f $rel, ($size / 1GB))
+        Say ("moved to SSD: {0} ({1:N1} GB)" -f $rel, ($size / 1GB))
     }
-    Say ("C: libre : {0:N1} Go" -f ((Get-PSDrive C).Free / 1GB))
-} catch { Say "ERREUR : $($_.Exception.Message)" }
+    Say ("C: free: {0:N1} GB" -f ((Get-PSDrive C).Free / 1GB))
+} catch { Say "ERROR: $($_.Exception.Message)" }
 $out | Set-Content -LiteralPath $Log -Encoding UTF8

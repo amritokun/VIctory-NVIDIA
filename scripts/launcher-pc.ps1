@@ -1,7 +1,7 @@
-﻿# Lanceur de la « Version PC » : quatre pages (Jouer, Graphismes, Touches, Mon PC). Il ne contient et ne copie aucun
-# fichier du jeu : il pointe vers le dossier du jeu choisi par le joueur. Il prépare les shaders et les pipelines avec
-# un vrai pourcentage, applique les réglages graphiques et les touches du clavier, puis lance le jeu par
-# play-foxhound.ps1. Ouvert par Jouer.cmd (dossier Version PC) ou LANCER.cmd (dépôt).
+﻿# Taki-Victory PC Edition Launcher: four pages (Play, Graphics, Keys, My PC). Contains and copies no
+# game files: it points to the game folder chosen by the player. Prepares shaders and pipelines with
+# a real progress percentage, applies graphics settings and keyboard bindings, then starts the game via
+# play-foxhound.ps1. Opened by Launcher-LowEnd.cmd (repo) or Jouer.cmd (PC folder).
 param([string]$Exe = '', [switch]$Lines, [string]$Shot = '', [string]$TestKey = '')
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 Add-Type -Namespace Win -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint code, uint type);'
@@ -13,7 +13,7 @@ $ssdScript = Join-Path $PSScriptRoot 'ssd-hot-files.ps1'
 $data = Join-Path $env:LOCALAPPDATA 'victory'
 $logs = Join-Path $data 'logs'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
-# Réglages du joueur : dans « reglages » à côté de « moteur » (dossier Version PC), sinon avec les données de la couche.
+# Player settings: inside 'reglages' next to 'moteur' (PC folder), otherwise with the layer's data.
 $settingsDir = if ((Split-Path $repo -Leaf) -eq 'moteur') { Join-Path (Split-Path $repo -Parent) 'reglages' } else { $data }
 New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
 $stateFile = Join-Path $settingsDir 'lanceur.json'
@@ -21,15 +21,15 @@ $keysFile = Join-Path $settingsDir 'touches.txt'
 $menuFile = Join-Path $repo 'victory-settings.txt'
 $heavy = 'Discord', 'chrome', 'msedge', 'brave', 'opera', 'firefox', 'Spotify', 'steamwebhelper', 'EpicGamesLauncher', 'Teams'
 $hot = 'shaders.rpf', 'packs.rpf', 'anim.rpf', 'data\ttdb\props'
-# Fichiers d'AMD pour la génération d'images FSR 3 : là où `victory get-fsr` les met, sinon dans le dossier de la couche.
+# AMD files for FSR 3 frame generation: where `victory get-fsr` places them, otherwise in the layer's folder.
 $fsrDirs = (Join-Path $data 'amd-fidelityfx'), (Join-Path $repo 'amd-sdk\FidelityFX\bin')
 function Get-FsrDir { $fsrDirs | Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1 }
 
-# Préréglages graphiques. res : s720 (profil Series S), x1080 ou x1440 (profil Series X).
+# Graphics presets. res: s720 (Series S profile), x1080 or x1440 (Series X profile).
 $presets = [ordered]@{
-    min = @{ title = 'Minimum'; text = 'GTX 1660 / 6 Go de carte, 12 Go de RAM'; res = 's720'; fps = 15; particles = $false; mirrors = $false; ondemand = $true; dlss = 'performance'; fg = $false }
-    low = @{ title = 'Recommandé'; text = 'RTX 3060 / 8 à 12 Go de carte, 16 Go de RAM'; res = 's720'; fps = 15; particles = $false; mirrors = $true; ondemand = $false; dlss = 'performance'; fg = $false }
-    mid = @{ title = 'Qualité'; text = '12 Go de carte et 24 Go de RAM ou plus'; res = 'x1080'; fps = 30; particles = $true; mirrors = $true; ondemand = $false; dlss = 'quality'; fg = $false }
+    min = @{ title = 'Minimum'; text = 'GTX 1660 / 6 GB GPU, 12 GB RAM'; res = 's720'; fps = 15; particles = $false; mirrors = $false; ondemand = $true; dlss = 'performance'; fg = $false }
+    low = @{ title = 'Recommended'; text = 'RTX 3060 / 8 to 12 GB GPU, 16 GB RAM'; res = 's720'; fps = 15; particles = $false; mirrors = $true; ondemand = $false; dlss = 'performance'; fg = $false }
+    mid = @{ title = 'Quality'; text = '12 GB GPU and 24 GB RAM or more'; res = 'x1080'; fps = 30; particles = $true; mirrors = $true; ondemand = $false; dlss = 'quality'; fg = $false }
 }
 
 function Get-State {
@@ -42,7 +42,7 @@ function Get-State {
 function Save-State($s) { $s | ConvertTo-Json -Depth 4 | Set-Content $stateFile -Encoding UTF8 }
 function Get-BuildId { (Get-FileHash $victory -Algorithm SHA256).Hash.Substring(0, 16) }
 
-# ---- le PC
+# ---- PC hardware
 function Get-Pc {
     $os = Get-CimInstance Win32_OperatingSystem
     $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Intel Arc' } | Select-Object -First 1
@@ -54,7 +54,7 @@ function Get-Pc {
     } catch {}
     if (-not $vram -and $gpu) { $vram = [double]$gpu.AdapterRAM }
     [pscustomobject]@{
-        Gpu = if ($gpu) { $gpu.Name } else { 'carte graphique inconnue' }
+        Gpu = if ($gpu) { $gpu.Name } else { 'unknown GPU' }
         VramGb = [math]::Round($vram / 1GB)
         RamGb = [math]::Round($os.TotalVisibleMemorySize / 1MB)
         Threads = [Environment]::ProcessorCount
@@ -75,7 +75,7 @@ function Get-SuggestedTier($pc) {
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Taki-Victory — Version PC" Width="1040" Height="780" WindowStartupLocation="CenterScreen"
+        Title="Taki-Victory — PC Edition" Width="1040" Height="780" WindowStartupLocation="CenterScreen"
         Background="#0E0F11" Foreground="#E9E7E2" FontFamily="Segoe UI" ResizeMode="CanMinimize">
   <Window.Resources>
     <Style TargetType="Button">
@@ -122,15 +122,15 @@ function Get-SuggestedTier($pc) {
     <Border Background="#121316" BorderBrush="#24272C" BorderThickness="0,0,1,0">
       <DockPanel Margin="16,24,16,18">
         <StackPanel DockPanel.Dock="Top" Margin="8,0,0,24">
-          <TextBlock FontSize="22" FontWeight="SemiBold"><Run Foreground="#E8A33D" Text="VI"/><Run Text="ctory"/></TextBlock>
-          <TextBlock Text="Version PC" Foreground="#9A9790" FontSize="12" Margin="0,2,0,0"/>
+          <TextBlock FontSize="22" FontWeight="SemiBold"><Run Foreground="#E8A33D" Text="Taki-"/><Run Text="Victory"/></TextBlock>
+          <TextBlock Text="PC Edition" Foreground="#9A9790" FontSize="12" Margin="0,2,0,0"/>
         </StackPanel>
         <TextBlock x:Name="Build" DockPanel.Dock="Bottom" Foreground="#6E6B66" FontSize="11" Margin="8,0,0,0" TextWrapping="Wrap"/>
         <StackPanel>
-          <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" GroupName="nav" Content="Jouer" IsChecked="True"/>
-          <RadioButton x:Name="NavGfx" Style="{StaticResource Nav}" GroupName="nav" Content="Graphismes"/>
-          <RadioButton x:Name="NavKeys" Style="{StaticResource Nav}" GroupName="nav" Content="Touches"/>
-          <RadioButton x:Name="NavPc" Style="{StaticResource Nav}" GroupName="nav" Content="Mon PC"/>
+          <RadioButton x:Name="NavPlay" Style="{StaticResource Nav}" GroupName="nav" Content="Play" IsChecked="True"/>
+          <RadioButton x:Name="NavGfx" Style="{StaticResource Nav}" GroupName="nav" Content="Graphics"/>
+          <RadioButton x:Name="NavKeys" Style="{StaticResource Nav}" GroupName="nav" Content="Keys"/>
+          <RadioButton x:Name="NavPc" Style="{StaticResource Nav}" GroupName="nav" Content="My PC"/>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -140,7 +140,7 @@ function Get-SuggestedTier($pc) {
       <Grid x:Name="PagePlay">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <StackPanel>
-          <TextBlock Text="Jouer" Style="{StaticResource H}"/>
+          <TextBlock Text="Play" Style="{StaticResource H}"/>
           <TextBlock x:Name="PlaySub" Style="{StaticResource Sub}"/>
         </StackPanel>
         <Border Grid.Row="1" Style="{StaticResource Card}">
@@ -148,12 +148,12 @@ function Get-SuggestedTier($pc) {
             <TextBlock x:Name="PlayPreset" FontSize="15" FontWeight="SemiBold"/>
             <TextBlock x:Name="PlayDetail" Foreground="#9A9790" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
             <TextBlock x:Name="PlayWarn" Foreground="#E8A33D" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
-            <CheckBox x:Name="ModMenu" Content="Vol libre expérimental (F6 immobile, F7 après un déplacement, F8 voler, F9 recommencer)" Margin="0,12,0,0" Foreground="#9A9790" FontSize="12"/>
+            <CheckBox x:Name="ModMenu" Content="Experimental free-fly (F6 still, F7 after moving, F8 toggle fly, F9 reset)" Margin="0,12,0,0" Foreground="#9A9790" FontSize="12"/>
           </StackPanel>
         </Border>
         <Border Grid.Row="2" Style="{StaticResource Card}">
           <DockPanel>
-            <TextBlock DockPanel.Dock="Top" Text="Journal" Style="{StaticResource L}"/>
+            <TextBlock DockPanel.Dock="Top" Text="Log" Style="{StaticResource L}"/>
             <TextBox x:Name="Log" Background="#15171A" Foreground="#9A9790" BorderThickness="0" FontFamily="Consolas" FontSize="12"
                      IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
           </DockPanel>
@@ -162,54 +162,54 @@ function Get-SuggestedTier($pc) {
 
       <ScrollViewer x:Name="PageGfx" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
         <StackPanel>
-          <TextBlock Text="Graphismes" Style="{StaticResource H}"/>
-          <TextBlock Style="{StaticResource Sub}" Text="Choisis un préréglage, ou change un réglage à la main. Appliqué au prochain lancement."/>
+          <TextBlock Text="Graphics" Style="{StaticResource H}"/>
+          <TextBlock Style="{StaticResource Sub}" Text="Pick a preset, or customize individual settings. Applied on next launch."/>
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="Préréglage" Style="{StaticResource L}"/>
+              <TextBlock Text="Preset" Style="{StaticResource L}"/>
               <StackPanel x:Name="Presets"/>
-              <TextBlock x:Name="Custom" Text="Réglages personnalisés" Foreground="#E8A33D" FontSize="12" Visibility="Collapsed"/>
+              <TextBlock x:Name="Custom" Text="Custom settings" Foreground="#E8A33D" FontSize="12" Visibility="Collapsed"/>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="Définition de l'image" Style="{StaticResource L}"/>
+              <TextBlock Text="Resolution" Style="{StaticResource L}"/>
               <WrapPanel>
-                <RadioButton x:Name="ResS" GroupName="res" Content="1280 × 720 (le plus rapide)"/>
+                <RadioButton x:Name="ResS" GroupName="res" Content="1280 × 720 (fastest)"/>
                 <RadioButton x:Name="ResX1080" GroupName="res" Content="1920 × 1080"/>
                 <RadioButton x:Name="ResX1440" GroupName="res" Content="2560 × 1440"/>
               </WrapPanel>
-              <TextBlock Text="Limite d'images par seconde" Style="{StaticResource L}" Margin="0,8,0,8"/>
+              <TextBlock Text="Frame rate limit" Style="{StaticResource L}" Margin="0,8,0,8"/>
               <WrapPanel>
-                <RadioButton x:Name="Fps15" GroupName="fps" Content="15 (régulier, conseillé sur PC moyen)"/>
-                <RadioButton x:Name="Fps30" GroupName="fps" Content="30 (le rythme du jeu)"/>
+                <RadioButton x:Name="Fps15" GroupName="fps" Content="15 (steady, recommended on mid-range PCs)"/>
+                <RadioButton x:Name="Fps30" GroupName="fps" Content="30 (title target)"/>
                 <RadioButton x:Name="Fps60" GroupName="fps" Content="60"/>
-                <RadioButton x:Name="FpsFree" GroupName="fps" Content="Sans limite"/>
+                <RadioButton x:Name="FpsFree" GroupName="fps" Content="Unlimited"/>
               </WrapPanel>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="Agrandissement DLSS (cartes RTX)" Style="{StaticResource L}"/>
+              <TextBlock Text="DLSS upscaling (RTX GPUs)" Style="{StaticResource L}"/>
               <WrapPanel>
-                <RadioButton x:Name="DlssOff" GroupName="dlss" Content="Désactivé"/>
-                <RadioButton x:Name="DlssPerf" GroupName="dlss" Content="Performance (le plus rapide)"/>
-                <RadioButton x:Name="DlssBal" GroupName="dlss" Content="Équilibré"/>
-                <RadioButton x:Name="DlssQual" GroupName="dlss" Content="Qualité"/>
+                <RadioButton x:Name="DlssOff" GroupName="dlss" Content="Off"/>
+                <RadioButton x:Name="DlssPerf" GroupName="dlss" Content="Performance (fastest)"/>
+                <RadioButton x:Name="DlssBal" GroupName="dlss" Content="Balanced"/>
+                <RadioButton x:Name="DlssQual" GroupName="dlss" Content="Quality"/>
               </WrapPanel>
-              <CheckBox x:Name="FrameGen" Content="Génération d'images FSR 3 (demande DLSS ; déconseillée : a rempli la mémoire de la carte en ville)" Margin="0,6,0,6"/>
+              <CheckBox x:Name="FrameGen" Content="FSR 3 Frame Generation (requires DLSS; not recommended: can fill VRAM in the city)" Margin="0,6,0,6"/>
               <TextBlock x:Name="UpNote" Foreground="#9A9790" FontSize="12" TextWrapping="Wrap"/>
-              <Button x:Name="GetFsr" Content="Télécharger les fichiers AMD (30 Mo)" HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>
+              <Button x:Name="GetFsr" Content="Download AMD files (30 MB)" HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="Détails" Style="{StaticResource L}"/>
-              <CheckBox x:Name="Particles" Content="Particules (fumée, étincelles, éclaboussures)"/>
-              <CheckBox x:Name="Mirrors" Content="Reflets des miroirs"/>
-              <CheckBox x:Name="OnDemand" Content="Textures chargées à la demande (moins de mémoire, détails qui arrivent plus tard)"/>
-              <CheckBox x:Name="Tex512" Content="Textures limitées à 512 × 512 (bien moins de mémoire et de copies, image plus floue de près)"/>
-              <CheckBox x:Name="Fullscreen" Content="Plein écran sans bordure" Margin="0"/>
+              <TextBlock Text="Details" Style="{StaticResource L}"/>
+              <CheckBox x:Name="Particles" Content="Particles (smoke, sparks, splashes)"/>
+              <CheckBox x:Name="Mirrors" Content="Mirror reflections"/>
+              <CheckBox x:Name="OnDemand" Content="Stream textures on demand (less VRAM, details load later)"/>
+              <CheckBox x:Name="Tex512" Content="Cap textures at 512 × 512 (much less VRAM &amp; copies, blurrier up close)"/>
+              <CheckBox x:Name="Fullscreen" Content="Borderless fullscreen" Margin="0"/>
             </StackPanel>
           </Border>
         </StackPanel>
@@ -218,40 +218,40 @@ function Get-SuggestedTier($pc) {
       <Grid x:Name="PageKeys" Visibility="Collapsed">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <StackPanel>
-          <TextBlock Text="Touches" Style="{StaticResource H}"/>
-          <TextBlock Style="{StaticResource Sub}" Text="Le jeu attend une manette : chaque touche du clavier joue le rôle d'un bouton. Clique sur une touche puis appuie sur celle que tu veux. Une manette branchée fonctionne en même temps."/>
+          <TextBlock Text="Keys" Style="{StaticResource H}"/>
+          <TextBlock Style="{StaticResource Sub}" Text="The game expects a controller: each keyboard key maps to a gamepad button. Click a key, then press the key you want. A plugged-in controller works simultaneously."/>
         </StackPanel>
         <Border Grid.Row="1" Style="{StaticResource Card}" Padding="20,8">
           <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="Keys" Margin="0,0,12,0"/></ScrollViewer>
         </Border>
         <DockPanel Grid.Row="2" LastChildFill="False" Margin="0,0,0,12">
-          <Button x:Name="KeysReset" Content="Rétablir les touches d'origine"/>
+          <Button x:Name="KeysReset" Content="Restore default keys"/>
           <TextBlock x:Name="KeysNote" Foreground="#9A9790" FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0"/>
         </DockPanel>
       </Grid>
 
       <ScrollViewer x:Name="PagePc" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
         <StackPanel>
-          <TextBlock Text="Mon PC" Style="{StaticResource H}"/>
+          <TextBlock Text="My PC" Style="{StaticResource H}"/>
           <TextBlock x:Name="PcSub" Style="{StaticResource Sub}"/>
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="Vérifications" Style="{StaticResource L}"/>
+              <TextBlock Text="Checks" Style="{StaticResource L}"/>
               <StackPanel x:Name="Checks"/>
               <WrapPanel Margin="0,8,0,0">
-                <Button x:Name="FixPage" Content="Fichier d'échange sur le SSD" Visibility="Collapsed"/>
-                <Button x:Name="FixSsd" Content="Fichiers du jeu sur le SSD" Visibility="Collapsed"/>
-                <Button x:Name="CloseApps" Content="Fermer ces programmes" Visibility="Collapsed"/>
+                <Button x:Name="FixPage" Content="Move pagefile to SSD" Visibility="Collapsed"/>
+                <Button x:Name="FixSsd" Content="Move hot game files to SSD" Visibility="Collapsed"/>
+                <Button x:Name="CloseApps" Content="Close these programs" Visibility="Collapsed"/>
               </WrapPanel>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}">
             <StackPanel>
-              <TextBlock Text="Dossier du jeu" Style="{StaticResource L}"/>
+              <TextBlock Text="Game folder" Style="{StaticResource L}"/>
               <TextBlock x:Name="GamePath" Foreground="#9A9790" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
               <WrapPanel>
-                <Button x:Name="PickGame" Content="Choisir le dossier du jeu"/>
-                <Button x:Name="Summary" Content="Résumé des dernières parties"/>
+                <Button x:Name="PickGame" Content="Choose game folder"/>
+                <Button x:Name="Summary" Content="Recent runs summary"/>
               </WrapPanel>
             </StackPanel>
           </Border>
@@ -263,12 +263,12 @@ function Get-SuggestedTier($pc) {
         <StackPanel VerticalAlignment="Center" Margin="0,0,20,0">
           <DockPanel>
             <TextBlock x:Name="Pct" DockPanel.Dock="Right" FontSize="13" FontWeight="SemiBold" Foreground="#E8A33D"/>
-            <TextBlock x:Name="Step" Text="Prêt" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="Step" Text="Ready" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
           </DockPanel>
           <ProgressBar x:Name="Bar" Height="6" Margin="0,8,0,0" Minimum="0" Maximum="100" Background="#24272C" Foreground="#E8A33D" BorderThickness="0"/>
         </StackPanel>
-        <Button x:Name="Prep" Grid.Column="1" Content="Préparer seulement" VerticalAlignment="Center"/>
-        <Button x:Name="Go" Grid.Column="2" Content="JOUER" Background="#E9E7E2" Foreground="#0E0F11" BorderBrush="#E9E7E2" FontWeight="SemiBold" FontSize="15" Padding="44,12" Margin="0"/>
+        <Button x:Name="Prep" Grid.Column="1" Content="Prepare only" VerticalAlignment="Center"/>
+        <Button x:Name="Go" Grid.Column="2" Content="PLAY" Background="#E9E7E2" Foreground="#0E0F11" BorderBrush="#E9E7E2" FontWeight="SemiBold" FontSize="15" Padding="44,12" Margin="0"/>
       </Grid>
     </Grid>
   </Grid>
@@ -281,7 +281,7 @@ foreach ($n in 'Build', 'NavPlay', 'NavGfx', 'NavKeys', 'NavPc', 'PagePlay', 'Pa
     'PcSub', 'Checks', 'FixPage', 'FixSsd', 'CloseApps', 'GamePath', 'PickGame', 'Summary', 'Pct', 'Step', 'Bar', 'Prep', 'Go') { $ui[$n] = $win.FindName($n) }
 
 function Add-Log([string]$t) { $ui.Log.AppendText(('[{0:HH:mm:ss}] {1}' -f (Get-Date), $t) + "`r`n"); $ui.Log.ScrollToEnd() }
-function Set-Progress([double]$v, [string]$label) { $ui.Bar.Value = [math]::Min(100, [math]::Max(0, $v)); $ui.Pct.Text = if ($label) { $label } else { '{0:N0} %' -f $ui.Bar.Value } }
+function Set-Progress([double]$v, [string]$label) { $ui.Bar.Value = [math]::Min(100, [math]::Max(0, $v)); $ui.Pct.Text = if ($label) { $label } else { '{0:N0}%' -f $ui.Bar.Value } }
 
 # ---- pages
 $pages = [ordered]@{ NavPlay = 'PagePlay'; NavGfx = 'PageGfx'; NavKeys = 'PageKeys'; NavPc = 'PagePc' }
@@ -293,32 +293,32 @@ function Show-Page([string]$nav) {
 }
 foreach ($k in $pages.Keys) { $ui[$k].Tag = $k; $ui[$k].Add_Checked({ Show-Page $this.Tag }) }
 
-# ---- dossier du jeu
+# ---- game folder
 $state = Get-State
 if (-not $Exe) { $Exe = if ($state.exe -and (Test-Path $state.exe)) { $state.exe } else { 'D:\Games\GTA5\game_scarlett_master.exe' } }
 function Select-Game {
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = 'Dossier de ton jeu (celui qui contient game_scarlett_master.exe)'
+    $dlg.Description = 'Select your game folder (the folder containing game_scarlett_master.exe)'
     if ($dlg.ShowDialog() -eq 'OK') {
         $candidate = Join-Path $dlg.SelectedPath 'game_scarlett_master.exe'
         if (Test-Path $candidate) { $script:Exe = $candidate; $s = Get-State; $s.exe = $candidate; Save-State $s; return $true }
-        [Windows.MessageBox]::Show('Pas de game_scarlett_master.exe dans ce dossier.') | Out-Null
+        [Windows.MessageBox]::Show('No game_scarlett_master.exe found in that folder.') | Out-Null
     }
     $false
 }
 
-# ---- graphismes
+# ---- graphics
 $script:applying = $false
 $suggested = Get-SuggestedTier ($script:pc = Get-Pc)
-# DLSS ne marche que sur les cartes RTX ; la génération d'images FSR 3 de la couche a besoin de DLSS.
+# DLSS only works on RTX cards; the layer's FSR 3 frame generation requires DLSS.
 $script:rtx = $script:pc.Gpu -match 'RTX'
 function Update-Upscale {
     foreach ($n in 'DlssOff', 'DlssPerf', 'DlssBal', 'DlssQual', 'FrameGen') { $ui[$n].IsEnabled = $script:rtx }
     $missing = $script:rtx -and -not (Get-FsrDir)
     $ui.GetFsr.Visibility = if ($missing) { 'Visible' } else { 'Collapsed' }
-    $ui.UpNote.Text = if (-not $script:rtx) { 'Ta carte n''est pas une RTX : DLSS et la génération d''images de la couche ne sont pas disponibles.' }
-        elseif ($missing) { 'La génération d''images a besoin de deux fichiers d''AMD, téléchargés depuis le GitHub d''AMD.' }
-        else { 'Mesuré sur RTX 3060 et Ryzen 5 3600 : 9 images/s sans DLSS, 11 avec DLSS Performance.' }
+    $ui.UpNote.Text = if (-not $script:rtx) { 'Your GPU is not an RTX card: DLSS and the layer''s frame generation are unavailable.' }
+        elseif ($missing) { 'Frame generation requires two AMD files, downloaded from AMD''s GitHub.' }
+        else { 'Measured on RTX 3060 + Ryzen 5 3600: 9 fps without DLSS, 11 fps with DLSS Performance.' }
 }
 function Set-Gfx($g) {
     $script:applying = $true
@@ -359,7 +359,7 @@ foreach ($k in $presets.Keys) {
     $rb.GroupName = 'preset'; $rb.Tag = $k; $rb.Margin = '0,0,0,10'
     $sp = New-Object Windows.Controls.StackPanel
     $t1 = New-Object Windows.Controls.TextBlock; $t1.FontSize = 14; $t1.FontWeight = 'SemiBold'
-    $t1.Text = $presets[$k].title + $(if ($k -eq $suggested) { '   (conseillé pour ton PC)' } else { '' })
+    $t1.Text = $presets[$k].title + $(if ($k -eq $suggested) { '   (recommended for your PC)' } else { '' })
     $t2 = New-Object Windows.Controls.TextBlock; $t2.FontSize = 12; $t2.Foreground = '#9A9790'; $t2.Text = $presets[$k].text
     [void]$sp.Children.Add($t1); [void]$sp.Children.Add($t2); $rb.Content = $sp
     $rb.Add_Checked({ if (-not $script:applying) { Set-Gfx $presets[$this.Tag]; Save-Gfx } })
@@ -373,14 +373,14 @@ foreach ($n in 'DlssPerf', 'DlssBal', 'DlssQual') { $ui[$n].Add_Checked({ if (-n
 $ui.DlssOff.Add_Checked({ if (-not $script:applying) { $ui.FrameGen.IsChecked = $false; Save-Gfx } })
 $ui.FrameGen.Add_Click({ if ($ui.FrameGen.IsChecked -and $ui.DlssOff.IsChecked) { $script:applying = $true; $ui.DlssPerf.IsChecked = $true; $script:applying = $false }; Save-Gfx })
 $ui.GetFsr.Add_Click({
-    $ui.GetFsr.IsEnabled = $false; $ui.UpNote.Text = 'Téléchargement en cours…'
+    $ui.GetFsr.IsEnabled = $false; $ui.UpNote.Text = 'Downloading…'
     $win.Dispatcher.Invoke([action]{}, [Windows.Threading.DispatcherPriority]::Render)
     Start-Process -FilePath $victory -ArgumentList 'get-fsr' -WorkingDirectory $repo -WindowStyle Hidden -Wait
     $ui.GetFsr.IsEnabled = $true; Update-Upscale
-    if (-not (Get-FsrDir)) { $ui.UpNote.Text = 'Le téléchargement a échoué : vérifie la connexion et réessaie.' }
+    if (-not (Get-FsrDir)) { $ui.UpNote.Text = 'Download failed: check your internet connection and try again.' }
 })
 Update-Upscale
-# Plein écran : c'est un choix du menu F1 du jeu (victory-settings.txt), lu et écrit ici pour qu'il n'y ait qu'un réglage.
+# Fullscreen: shared with the F1 menu (victory-settings.txt), read and written here so there is one setting.
 function Get-MenuLines { if (Test-Path $menuFile) { @(Get-Content $menuFile) } else { @() } }
 $ui.Fullscreen.IsChecked = [bool](Get-MenuLines | Where-Object { $_ -match '^\s*VICTORY_FULLSCREEN\s*=\s*1\s*$' })
 $ui.Fullscreen.Add_Click({
@@ -393,46 +393,46 @@ Save-Gfx
 $ui.ModMenu.IsChecked = [bool]$state.modmenu
 $ui.ModMenu.Add_Click({ $s = Get-State; $s.modmenu = [bool]$ui.ModMenu.IsChecked; Save-State $s })
 
-# ---- touches : chaque ligne de touches.txt est « partie de la manette = touche virtuelle » (VICTORY_KEYMAP)
+# ---- keys: each line of touches.txt is "gamepad part = virtual key" (VICTORY_KEYMAP)
 $actions = @(
-    @{ id = 'move_up'; label = 'Avancer'; pad = 'stick gauche'; scan = 0x11 }
-    @{ id = 'move_down'; label = 'Reculer'; pad = 'stick gauche'; scan = 0x1F }
-    @{ id = 'move_left'; label = 'Aller à gauche'; pad = 'stick gauche'; scan = 0x1E }
-    @{ id = 'move_right'; label = 'Aller à droite'; pad = 'stick gauche'; scan = 0x20 }
-    @{ id = 'look_up'; label = 'Caméra vers le haut'; pad = 'stick droit'; scan = 0x17 }
-    @{ id = 'look_down'; label = 'Caméra vers le bas'; pad = 'stick droit'; scan = 0x25 }
-    @{ id = 'look_left'; label = 'Caméra à gauche'; pad = 'stick droit'; scan = 0x24 }
-    @{ id = 'look_right'; label = 'Caméra à droite'; pad = 'stick droit'; scan = 0x26 }
-    @{ id = 'a'; label = 'Bouton A'; pad = 'valider'; vk = 13 }
-    @{ id = 'b'; label = 'Bouton B'; pad = 'retour'; vk = 8 }
-    @{ id = 'x'; label = 'Bouton X'; pad = ''; scan = 0x2D }
-    @{ id = 'y'; label = 'Bouton Y'; pad = ''; scan = 0x15 }
-    @{ id = 'lt'; label = 'Gâchette gauche'; pad = 'LT'; scan = 0x2C }
-    @{ id = 'rt'; label = 'Gâchette droite'; pad = 'RT'; scan = 0x2E }
-    @{ id = 'lb'; label = 'Bouton haut gauche'; pad = 'LB'; scan = 0x10 }
-    @{ id = 'rb'; label = 'Bouton haut droit'; pad = 'RB'; scan = 0x12 }
-    @{ id = 'ls'; label = 'Clic du stick gauche'; pad = 'L3'; scan = 0x21 }
-    @{ id = 'rs'; label = 'Clic du stick droit'; pad = 'R3'; scan = 0x23 }
-    @{ id = 'up'; label = 'Croix : haut'; pad = ''; vk = 38 }
-    @{ id = 'down'; label = 'Croix : bas'; pad = ''; vk = 40 }
-    @{ id = 'left'; label = 'Croix : gauche'; pad = ''; vk = 37 }
-    @{ id = 'right'; label = 'Croix : droite'; pad = ''; vk = 39 }
+    @{ id = 'move_up'; label = 'Move forward'; pad = 'left stick'; scan = 0x11 }
+    @{ id = 'move_down'; label = 'Move backward'; pad = 'left stick'; scan = 0x1F }
+    @{ id = 'move_left'; label = 'Move left'; pad = 'left stick'; scan = 0x1E }
+    @{ id = 'move_right'; label = 'Move right'; pad = 'left stick'; scan = 0x20 }
+    @{ id = 'look_up'; label = 'Look up'; pad = 'right stick'; scan = 0x17 }
+    @{ id = 'look_down'; label = 'Look down'; pad = 'right stick'; scan = 0x25 }
+    @{ id = 'look_left'; label = 'Look left'; pad = 'right stick'; scan = 0x24 }
+    @{ id = 'look_right'; label = 'Look right'; pad = 'right stick'; scan = 0x26 }
+    @{ id = 'a'; label = 'A button'; pad = 'confirm'; vk = 13 }
+    @{ id = 'b'; label = 'B button'; pad = 'back'; vk = 8 }
+    @{ id = 'x'; label = 'X button'; pad = ''; scan = 0x2D }
+    @{ id = 'y'; label = 'Y button'; pad = ''; scan = 0x15 }
+    @{ id = 'lt'; label = 'Left trigger'; pad = 'LT'; scan = 0x2C }
+    @{ id = 'rt'; label = 'Right trigger'; pad = 'RT'; scan = 0x2E }
+    @{ id = 'lb'; label = 'Left bumper'; pad = 'LB'; scan = 0x10 }
+    @{ id = 'rb'; label = 'Right bumper'; pad = 'RB'; scan = 0x12 }
+    @{ id = 'ls'; label = 'Left stick click'; pad = 'L3'; scan = 0x21 }
+    @{ id = 'rs'; label = 'Right stick click'; pad = 'R3'; scan = 0x23 }
+    @{ id = 'up'; label = 'D-pad: up'; pad = ''; vk = 38 }
+    @{ id = 'down'; label = 'D-pad: down'; pad = ''; vk = 40 }
+    @{ id = 'left'; label = 'D-pad: left'; pad = ''; vk = 37 }
+    @{ id = 'right'; label = 'D-pad: right'; pad = ''; vk = 39 }
     @{ id = 'menu'; label = 'Menu (pause)'; pad = ''; vk = 27 }
-    @{ id = 'view'; label = 'Vue'; pad = ''; vk = 9 }
+    @{ id = 'view'; label = 'View'; pad = ''; vk = 9 }
 )
-$keyNames = @{ 8 = 'Retour arrière'; 9 = 'Tab'; 13 = 'Entrée'; 20 = 'Verr. maj'; 27 = 'Échap'; 32 = 'Espace'; 33 = 'Page préc.'; 34 = 'Page suiv.'; 35 = 'Fin'; 36 = 'Début'
-    37 = 'Flèche gauche'; 38 = 'Flèche haut'; 39 = 'Flèche droite'; 40 = 'Flèche bas'; 45 = 'Inser'; 46 = 'Suppr'
-    160 = 'Maj gauche'; 161 = 'Maj droite'; 162 = 'Ctrl gauche'; 163 = 'Ctrl droit'; 164 = 'Alt gauche'; 165 = 'Alt droit' }
+$keyNames = @{ 8 = 'Backspace'; 9 = 'Tab'; 13 = 'Enter'; 20 = 'Caps Lock'; 27 = 'Esc'; 32 = 'Space'; 33 = 'Page Up'; 34 = 'Page Down'; 35 = 'End'; 36 = 'Home'
+    37 = 'Left Arrow'; 38 = 'Up Arrow'; 39 = 'Right Arrow'; 40 = 'Down Arrow'; 45 = 'Insert'; 46 = 'Delete'
+    160 = 'Left Shift'; 161 = 'Right Shift'; 162 = 'Left Ctrl'; 163 = 'Right Ctrl'; 164 = 'Left Alt'; 165 = 'Right Alt' }
 function Get-KeyName([int]$vk) {
     if ($vk -le 0) { return '—' }
     if ($keyNames.ContainsKey($vk)) { return $keyNames[$vk] }
-    if ($vk -ge 96 -and $vk -le 105) { return 'Pavé num. ' + ($vk - 96) }
+    if ($vk -ge 96 -and $vk -le 105) { return 'Numpad ' + ($vk - 96) }
     if ($vk -ge 112 -and $vk -le 135) { return 'F' + ($vk - 111) }
     $c = [Win.U]::MapVirtualKeyW([uint32]$vk, 2) -band 0x7FFF
     if ($c -gt 32) { return ([string][char]$c).ToUpper() }
-    "Touche $vk"
+    "Key $vk"
 }
-# Les touches d'origine de la couche sont définies par leur place sur le clavier : ici, ce que ce clavier y imprime.
+# The layer's default keys are defined by keyboard position: here, what this layout prints there.
 function Get-DefaultKeys {
     $m = @{}
     foreach ($a in $actions) { $m[$a.id] = if ($a.ContainsKey('vk')) { [int]$a.vk } else { [int][Win.U]::MapVirtualKeyW([uint32]$a.scan, 1) } }
@@ -448,7 +448,7 @@ function Read-Keys {
     $m
 }
 function Save-Keys {
-    $lines = @('# Touches du clavier pour la manette du jeu, ecrit par le lanceur : partie = numero de touche Windows')
+    $lines = @('# Keyboard bindings for the stand-in gamepad, written by the launcher: part = Windows virtual key code')
     foreach ($a in $actions) { if ($script:keys[$a.id] -gt 0) { $lines += ('{0} = {1}' -f $a.id, $script:keys[$a.id]) } }
     Set-Content $keysFile $lines -Encoding ASCII
 }
@@ -457,7 +457,7 @@ $script:capture = $null
 $script:keyButtons = @{}
 function Update-Keys {
     foreach ($a in $actions) { $script:keyButtons[$a.id].Content = Get-KeyName $script:keys[$a.id]; $script:keyButtons[$a.id].BorderBrush = '#2E3137' }
-    $ui.KeysNote.Text = if (Test-Path $keysFile) { 'Touches personnalisées' } else { 'Touches d''origine' }
+    $ui.KeysNote.Text = if (Test-Path $keysFile) { 'Custom keys' } else { 'Default keys' }
 }
 function Stop-Capture { if ($script:capture) { $script:capture = $null; Update-Keys } }
 foreach ($a in $actions) {
@@ -470,7 +470,7 @@ foreach ($a in $actions) {
     [Windows.Controls.Grid]::SetColumn($b, 1)
     $b.Add_Click({
         if ($script:capture -eq $this.Tag) { Stop-Capture; return }
-        Stop-Capture; $script:capture = $this.Tag; $this.Content = 'Appuie sur une touche…'; $this.BorderBrush = '#E8A33D'
+        Stop-Capture; $script:capture = $this.Tag; $this.Content = 'Press a key…'; $this.BorderBrush = '#E8A33D'
     })
     [void]$row.Children.Add($tb); [void]$row.Children.Add($b); [void]$ui.Keys.Children.Add($row)
     $script:keyButtons[$a.id] = $b
@@ -481,25 +481,25 @@ $win.Add_PreviewKeyDown({
     $e.Handled = $true
     $key = if ($e.Key -eq 'System') { $e.SystemKey } else { $e.Key }
     $vk = [Windows.Input.KeyInterop]::VirtualKeyFromKey($key)
-    # F1 et F3 sont les menus de la couche ; les touches Windows sortent du jeu.
-    if ($vk -lt 8 -or $vk -in 112, 114, 91, 92) { $ui.KeysNote.Text = 'Cette touche est réservée, choisis-en une autre'; return }
+    # F1 and F3 are the layer's menus; Windows keys leave the game.
+    if ($vk -lt 8 -or $vk -in 112, 114, 91, 92) { $ui.KeysNote.Text = 'That key is reserved, pick another one'; return }
     foreach ($a in $actions) { if ($a.id -ne $script:capture -and $script:keys[$a.id] -eq $vk) { $script:keys[$a.id] = 0 } }
     $script:keys[$script:capture] = $vk; $script:capture = $null
     Save-Keys; Update-Keys
     $empty = @($actions | Where-Object { $script:keys[$_.id] -le 0 })
-    if ($empty) { $ui.KeysNote.Text = 'Sans touche : ' + (($empty | ForEach-Object { $_.label }) -join ', ') }
+    if ($empty) { $ui.KeysNote.Text = 'Unbound: ' + (($empty | ForEach-Object { $_.label }) -join ', ') }
 })
 $ui.KeysReset.Add_Click({ Stop-Capture; Remove-Item $keysFile -ErrorAction SilentlyContinue; $script:keys = Read-Keys; Update-Keys })
 Update-Keys
 
-# ---- vérifications
+# ---- checks
 function Get-MirrorPlan {
     if (-not (Test-Path $Exe) -or (Get-DriveKind $Exe) -eq 'SSD') { return $null }
     $sys = $env:SystemDrive
     if ((Get-DriveKind "$sys\") -ne 'SSD' -or $sys.Substring(0, 1) -eq (Split-Path $Exe).Substring(0, 1)) { return $null }
     $dir = "$sys\VIctorySSD\miroir"
-    # La place que le miroir occupe déjà compte comme disponible pour lui (sinon il se bride en grossissant) ;
-    # 12 Go restent toujours libres pour Windows.
+    # Space already used by the mirror counts as available for it (otherwise it throttles itself as it grows);
+    # 12 GB always remain free for Windows.
     $held = 0
     if (Test-Path $dir) {
         if (-not ('Win.Sparse' -as [type])) {
@@ -528,59 +528,59 @@ function Show-Checks {
         [void]$ui.Checks.Children.Add($tb)
     }
     $pc = $script:pc
-    $ui.PcSub.Text = '{0} ({1} Go)  ·  {2}  ·  {3} Go de RAM' -f $pc.Gpu, $pc.VramGb, $pc.Cpu, $pc.RamGb
+    $ui.PcSub.Text = '{0} ({1} GB)  ·  {2}  ·  {3} GB RAM' -f $pc.Gpu, $pc.VramGb, $pc.Cpu, $pc.RamGb
     $free = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
-    & $line ($pc.RamGb -ge 12) ('Mémoire : {0} Go ({1:N1} Go libres){2}' -f $pc.RamGb, $free, $(if ($pc.RamGb -lt 12) { ' : sous le minimum de 12 Go' } else { '' }))
+    & $line ($pc.RamGb -ge 12) ('Memory: {0} GB ({1:N1} GB free){2}' -f $pc.RamGb, $free, $(if ($pc.RamGb -lt 12) { ' — below 12 GB minimum' } else { '' }))
     $gameOk = Test-Path $Exe
-    $ui.GamePath.Text = if ($gameOk) { Split-Path $Exe } else { "Introuvable : $Exe" }
-    & $line $gameOk ($(if ($gameOk) { 'Jeu trouvé' } else { 'Jeu introuvable : choisis son dossier ci-dessous' }))
+    $ui.GamePath.Text = if ($gameOk) { Split-Path $Exe } else { "Not found: $Exe" }
+    & $line $gameOk ($(if ($gameOk) { 'Game found' } else { 'Game not found: choose its folder below' }))
     if ($gameOk) {
         $links = @($hot | Where-Object { (Get-Item (Join-Path (Split-Path $Exe) $_) -Force -ErrorAction SilentlyContinue).LinkType })
-        if ((Get-DriveKind $Exe) -eq 'SSD') { & $line $true 'Jeu sur un SSD'; $ui.FixSsd.Visibility = 'Collapsed' }
+        if ((Get-DriveKind $Exe) -eq 'SSD') { & $line $true 'Game on SSD'; $ui.FixSsd.Visibility = 'Collapsed' }
         else {
-            & $line ($links.Count -eq $hot.Count) ('Jeu sur un disque dur : fichiers les plus lus sur le SSD, {0} sur {1}' -f $links.Count, $hot.Count)
+            & $line ($links.Count -eq $hot.Count) ('Game on HDD: most-read files linked to SSD, {0} of {1}' -f $links.Count, $hot.Count)
             $ui.FixSsd.Visibility = if ($links.Count -lt $hot.Count) { 'Visible' } else { 'Collapsed' }
         }
     }
     $mirror = Get-MirrorPlan
-    if ($mirror) { & $line $true ($(if ($mirror.started) { 'Miroir SSD : les lieux déjà visités se chargent depuis le SSD' } else { 'Miroir SSD : prêt (la première visite d''un lieu charge du disque dur, les suivantes du SSD)' })) }
+    if ($mirror) { & $line $true ($(if ($mirror.started) { 'SSD mirror: previously visited areas load from SSD' } else { 'SSD mirror: ready (first visit loads from HDD, subsequent loads from SSD)' })) }
     $pf = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object Name)
     $pfHdd = @($pf | Where-Object { (Get-DriveKind $_) -ne 'SSD' })
-    # Avec 16 Go de RAM ou moins il doit faire 24 Go dès le départ : Windows ne l'agrandit pas à temps pendant un chargement.
+    # With 16 GB RAM or less, it needs 24 GB upfront: Windows doesn't grow it fast enough during loading.
     $pfMb = [int]((Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum)
     $pfSmall = $pc.RamGb -le 16 -and $pfMb -lt 24000
-    $pfText = "Fichier d'échange : " + ($pf -join ', ') + (' ({0:N0} Go)' -f ($pfMb / 1024)) +
-        $(if ($pfHdd) { ' sur un disque dur : le PC gèle quand la mémoire est pleine' } elseif ($pfSmall) { ' : trop petit, le jeu peut manquer de mémoire et se fermer' } else { ' sur un SSD' })
+    $pfText = "Pagefile: " + ($pf -join ', ') + (' ({0:N0} GB)' -f ($pfMb / 1024)) +
+        $(if ($pfHdd) { ' on an HDD: the PC will freeze when RAM fills up' } elseif ($pfSmall) { ' — too small, the game may run out of memory and crash' } else { ' on SSD' })
     & $line ($pf.Count -gt 0 -and $pfHdd.Count -eq 0 -and -not $pfSmall) $pfText
-    $ui.FixPage.Content = if ($pfHdd -or $pf.Count -eq 0) { "Fichier d'échange sur le SSD" } else { "Fichier d'échange à 32 Go" }
+    $ui.FixPage.Content = if ($pfHdd -or $pf.Count -eq 0) { "Move pagefile to SSD" } else { "Set pagefile to 32 GB" }
     $ui.FixPage.Visibility = if ($pfHdd.Count -gt 0 -or $pf.Count -eq 0 -or $pfSmall) { 'Visible' } else { 'Collapsed' }
     $ready = (Get-State).shaders -eq (Get-BuildId)
-    & $line $ready ($(if ($ready) { 'Shaders prêts pour cette version' } else { 'Shaders à préparer : environ 4 minutes, une seule fois (fait au lancement)' }))
+    & $line $ready ($(if ($ready) { 'Shaders ready for this build' } else { 'Shaders to prepare: ~4 minutes, one-time (done on launch)' }))
     $procs = @(Get-Process -Name $heavy -ErrorAction SilentlyContinue)
     if ($procs) {
         $mb = ($procs | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB
-        & $line $false ('Programmes ouverts qui prennent de la mémoire : {0} ({1:N0} Mo)' -f (($procs | Select-Object -ExpandProperty ProcessName -Unique) -join ', '), $mb)
+        & $line $false ('Memory-heavy programs running: {0} ({1:N0} MB)' -f (($procs | Select-Object -ExpandProperty ProcessName -Unique) -join ', '), $mb)
         $ui.CloseApps.Visibility = 'Visible'
-    } else { & $line $true 'Aucun gros programme ouvert'; $ui.CloseApps.Visibility = 'Collapsed' }
+    } else { & $line $true 'No heavy background programs open'; $ui.CloseApps.Visibility = 'Collapsed' }
 }
 function Show-Play {
     $g = Get-Gfx; $tier = Get-PresetOf $g
-    $ui.PlaySub.Text = '{0} ({1} Go)  ·  {2}  ·  {3} Go de RAM' -f $script:pc.Gpu, $script:pc.VramGb, $script:pc.Cpu, $script:pc.RamGb
-    $ui.PlayPreset.Text = 'Graphismes : ' + $(if ($tier -eq 'custom') { 'réglages personnalisés' } else { $presets[$tier].title })
+    $ui.PlaySub.Text = '{0} ({1} GB)  ·  {2}  ·  {3} GB RAM' -f $script:pc.Gpu, $script:pc.VramGb, $script:pc.Cpu, $script:pc.RamGb
+    $ui.PlayPreset.Text = 'Graphics: ' + $(if ($tier -eq 'custom') { 'Custom settings' } else { $presets[$tier].title })
     $res = @{ s720 = '1280 × 720'; x1080 = '1920 × 1080'; x1440 = '2560 × 1440' }[$g.res]
-    $parts = @($res, $(if ($g.fps -ge 1000) { 'sans limite d''images' } else { "$($g.fps) images/s au plus" }),
-        $(if ($g.particles) { 'particules' } else { 'sans particules' }), $(if ($g.mirrors) { 'reflets des miroirs' } else { 'sans reflets des miroirs' }))
-    if ($g.ondemand) { $parts += 'textures à la demande' }
-    if ($g.tex512) { $parts += 'textures 512' }
-    if ($g.dlss -ne 'off') { $parts += 'DLSS ' + @{ performance = 'performance'; balanced = 'équilibré'; quality = 'qualité' }[$g.dlss] }
-    if ($g.fg) { $parts += 'génération d''images' }
-    $ui.PlayDetail.Text = ($parts -join '  ·  ') + '  ·  ' + $(if (Test-Path $keysFile) { 'touches personnalisées' } else { 'touches d''origine' })
+    $parts = @($res, $(if ($g.fps -ge 1000) { 'unlimited fps' } else { "up to $($g.fps) fps" }),
+        $(if ($g.particles) { 'particles' } else { 'no particles' }), $(if ($g.mirrors) { 'mirror reflections' } else { 'no mirror reflections' }))
+    if ($g.ondemand) { $parts += 'textures on demand' }
+    if ($g.tex512) { $parts += '512×512 textures' }
+    if ($g.dlss -ne 'off') { $parts += 'DLSS ' + @{ performance = 'Performance'; balanced = 'Balanced'; quality = 'Quality' }[$g.dlss] }
+    if ($g.fg) { $parts += 'frame generation' }
+    $ui.PlayDetail.Text = ($parts -join '  ·  ') + '  ·  ' + $(if (Test-Path $keysFile) { 'custom keys' } else { 'default keys' })
     Show-Checks
-    $ui.PlayWarn.Text = if ($script:problems -eq 1) { '1 point à voir dans « Mon PC » avant de jouer' } else { "$($script:problems) points à voir dans « Mon PC » avant de jouer" }
+    $ui.PlayWarn.Text = if ($script:problems -eq 1) { '1 item to review in "My PC" before playing' } else { "$($script:problems) items to review in `"My PC`" before playing" }
     $ui.PlayWarn.Visibility = if ($script:problems) { 'Visible' } else { 'Collapsed' }
 }
 
-# Résumé d'une partie depuis son journal (lignes écrites toutes les 5 s), sans la première minute ni les menus.
+# Summary of a run from its log (lines written every 5 s), skipping the first minute and menus.
 function Get-RunSummary([string]$path) {
     $rx = '^(\S+)Z\s+INFO victory_gpu::host: ([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) preparing: copies ([\d.]+) ms [\d.]+ MB, textures [\d.]+ ms [\d.]+ MB; [\d.]+ on the GPU; ([\d.]+) copying back [\d.]+ MB\), (\d+) draws/frame'
     $rows = New-Object System.Collections.Generic.List[object]; $start = $null
@@ -602,16 +602,16 @@ function Get-RunSummary([string]$path) {
 function Show-Summary {
     Show-Page 'NavPlay'
     $files = @(Get-ChildItem (Join-Path $logs '*.log') -Include 'foxhound-*.log', 'victory-nvidia-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 4)
-    if (-not $files) { Add-Log 'Aucune partie enregistrée'; return }
-    Add-Log 'Dernières parties (en jeu seulement) :'
+    if (-not $files) { Add-Log 'No recorded runs found'; return }
+    Add-Log 'Recent runs (in-game only):'
     foreach ($f in $files) {
         $r = Get-RunSummary $f.FullName
-        if (-not $r) { Add-Log ('  {0} : trop courte pour être mesurée' -f $f.BaseName); continue }
-        Add-Log ('  {0}  ·  {1:N1} images/s (pires moments {2:N1})  ·  {3} min' -f $r.name, $r.fps, $r.worst, $r.minutes)
+        if (-not $r) { Add-Log ('  {0}: too short to measure' -f $f.BaseName); continue }
+        Add-Log ('  {0}  ·  {1:N1} fps (worst moments {2:N1})  ·  {3} min' -f $r.name, $r.fps, $r.worst, $r.minutes)
     }
 }
 
-# ---- étapes (processus cachés suivis par une minuterie : la fenêtre reste fluide)
+# ---- steps (hidden processes tracked by a timer so the window stays responsive)
 $script:queue = New-Object System.Collections.Generic.Queue[object]
 $script:current = $null
 $timer = New-Object Windows.Threading.DispatcherTimer
@@ -626,17 +626,17 @@ function Start-Steps([bool]$andPlay) {
     $build = Get-BuildId
     $shaders = Join-Path (Split-Path $Exe) 'shaders.rpf'
     $link = Get-Item $shaders -Force -ErrorAction SilentlyContinue
-    if ($link -and $link.LinkType) { $shaders = @($link.Target)[0] }   # la commande ne suit pas les liens
+    if ($link -and $link.LinkType) { $shaders = @($link.Target)[0] }   # command does not follow symlinks
     $todo = (Get-State).shaders -ne $build
     $n = 1; $total = 1 + [int]$todo
-    if ($todo) { $script:queue.Enqueue(@{ kind = 'shaders'; name = "Étape $n sur $total · traduction des shaders"; args = @('shaders', $shaders); from = 0; to = 40 }); $n++ }
-    else { Add-Log 'Shaders déjà prêts pour cette version : étape sautée' }
-    $script:queue.Enqueue(@{ kind = 'warm'; name = "Étape $n sur $total · compilation des pipelines par le pilote"; args = @('warm', '--used'); from = $(if ($todo) { 40 } else { 0 }); to = 100 })
+    if ($todo) { $script:queue.Enqueue(@{ kind = 'shaders'; name = "Step $n of $total · shader translation"; args = @('shaders', $shaders); from = 0; to = 40 }); $n++ }
+    else { Add-Log 'Shaders already ready for this build: step skipped' }
+    $script:queue.Enqueue(@{ kind = 'warm'; name = "Step $n of $total · driver pipeline compilation"; args = @('warm', '--used'); from = $(if ($todo) { 40 } else { 0 }); to = 100 })
     if ($andPlay) { $script:queue.Enqueue(@{ kind = 'play' }) }
     Start-Next
 }
 function Start-Next {
-    if ($script:queue.Count -eq 0) { $ui.Step.Text = 'Prêt'; Set-Progress 100 '100 %'; Set-Busy $false; Show-Play; return }
+    if ($script:queue.Count -eq 0) { $ui.Step.Text = 'Ready'; Set-Progress 100 '100%'; Set-Busy $false; Show-Play; return }
     $s = $script:queue.Dequeue()
     if ($s.kind -eq 'play') { Start-Game; return }
     $ui.Step.Text = $s.name; Set-Progress $s.from ''; Add-Log ($s.name + '…')
@@ -644,7 +644,7 @@ function Start-Next {
     Remove-Item $out, ($out + '.err') -ErrorAction SilentlyContinue
     $p = Start-Process -FilePath $victory -ArgumentList ($s.args | ForEach-Object { '"' + $_ + '"' }) -WorkingDirectory $repo -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $out -RedirectStandardError ($out + '.err')
-    $null = $p.Handle   # sans cela, ExitCode reste vide une fois le processus fini
+    $null = $p.Handle   # without this, ExitCode stays empty after the process exits
     $expected = if ($s.kind -eq 'shaders') { [int](@((Get-State).shaderCount, 25667) | Where-Object { $_ } | Select-Object -First 1) } else { 0 }
     $script:current = @{ step = $s; proc = $p; out = $out; seen = 0; t0 = Get-Date; total = $expected; count = 0 }
     $timer.Start()
@@ -655,7 +655,7 @@ $timer.Add_Tick({
     if ($lines.Count -gt $c.seen) {
         foreach ($l in $lines[$c.seen..($lines.Count - 1)]) {
             if ($l -match '^(\d+) shaders in the cache') { $c.count = [int]$Matches[1] }
-            elseif ($l -match '(\d+) to make') { $c.total = [int]$Matches[1]; Add-Log ('{0} pipelines à compiler' -f $c.total) }
+            elseif ($l -match '(\d+) to make') { $c.total = [int]$Matches[1]; Add-Log ('{0} pipelines to compile' -f $c.total) }
             elseif ($l -match '^(\d+) of (\d+),') { $c.count = [int]$Matches[1]; $c.total = [int]$Matches[2] }
         }
         $c.seen = $lines.Count
@@ -664,52 +664,51 @@ $timer.Add_Tick({
     $span = $c.step.to - $c.step.from
     if ($c.total -gt 0) {
         $frac = [math]::Min(1, $c.count / $c.total)
-        $left = if ($frac -gt 0.03 -and $frac -lt 1) { ' · encore {0:N0} s environ' -f ($secs / $frac - $secs) } else { '' }
-        Set-Progress ($c.step.from + $span * $frac) ('{0:N0} %{1}' -f ($c.step.from + $span * $frac), $left)
+        $left = if ($frac -gt 0.03 -and $frac -lt 1) { ' · ~{0:N0}s left' -f ($secs / $frac - $secs) } else { '' }
+        Set-Progress ($c.step.from + $span * $frac) ('{0:N0}%{1}' -f ($c.step.from + $span * $frac), $left)
     } else { Set-Progress ($c.step.from + [math]::Min($span * 0.1, $secs / 10)) ('{0:N0} s' -f $secs) }
     if ($c.proc.HasExited) {
         $timer.Stop(); $script:current = $null
         if ($c.proc.ExitCode -eq 0) {
-            Add-Log ('Terminé en {0:N0} s' -f $secs)
+            Add-Log ('Completed in {0:N0} s' -f $secs)
             if ($c.step.kind -eq 'shaders') { $st = Get-State; $st.shaders = Get-BuildId; if ($c.count) { $st.shaderCount = $c.count }; Save-State $st }
         } else {
-            Add-Log ('Erreur (code {0}) : voir {1}.err' -f $c.proc.ExitCode, $c.out)
+            Add-Log ('Error (exit code {0}): see {1}.err' -f $c.proc.ExitCode, $c.out)
             Get-Content ($c.out + '.err') -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { Add-Log $_ }
         }
         Start-Next
     }
 })
 
-# Ce que le lanceur passe à play-foxhound.ps1 pour les réglages choisis (sans rien lancer) : testé par -DryRun plus bas.
+# What the launcher passes to play-foxhound.ps1 for the selected settings (without launching): tested by -Lines below.
 function Get-StartLines {
     $g = Get-Gfx
-    # Le menu F1 enregistre ses choix dans victory-settings.txt, qui passent avant ceux du lanceur : on retire ceux que
-    # la page Graphismes décide et on garde le reste.
+    # F1 menu writes its choices to victory-settings.txt, overriding the launcher: strip graphics keys handled here and keep the rest.
     $keep = @(Get-MenuLines | Where-Object { $_ -notmatch '^\s*VICTORY_MENU_(RES|CONSOLE|FPS|DLSS|FRAMEGEN)\s*=' })
     if ($keep.Count -ne @(Get-MenuLines).Count) { Set-Content $menuFile $keep -Encoding ASCII }
     $q = { param($v) "'" + ($v -replace "'", "''") + "'" }
-    # Constantes du jeu utilisées sur place (sans copie à chaque image) : 12,2 images/s contre 11,5 en moyenne sur
-    # 8 et 5 parties de la scène d'intro (Ryzen 5 3600, RTX 3060, 28 nov.), 24 Mo copiés par image au lieu de 34.
+    # Game constants used in place (no per-frame copy): 12.2 fps vs 11.5 fps average across 8 and 5 runs
+    # of the intro scene (Ryzen 5 3600, RTX 3060, Nov 28), 24 MB copied per frame instead of 34.
     $more = [ordered]@{ VICTORY_PLACED_ORDER = '1'; VICTORY_PORT_CONSTANTS = '1' }
-    # Chargement : sur les petits processeurs, moins de fils qui décompressent, pour laisser le processeur au jeu.
+    # Loading: on smaller CPUs, fewer decompression threads leave more CPU for the game.
     $threads = [Environment]::ProcessorCount
     if ($threads -le 12) { $more.VICTORY_DSTORAGE_WORKERS = '4' } elseif ($threads -le 16) { $more.VICTORY_DSTORAGE_WORKERS = '6' }
     if ($g.ondemand) { $more.VICTORY_LEVELS_ON_DEMAND = '1' }
-    # Textures 512 : les niveaux plus grands ne prennent ni mémoire de la carte ni copies (demande les niveaux à la demande).
+    # 512 textures: larger mip levels use no VRAM and need no copies (requires levels on demand).
     if ($g.tex512) { $more.VICTORY_LEVELS_ON_DEMAND = '1'; $more.VICTORY_TEXTURE_MAX = '512' }
     $leave = @(); if (-not $g.particles) { $leave += 'particules' }; if (-not $g.mirrors) { $leave += 'miroirs' }
-    $more.VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'   # ceux que play-foxhound.ps1 laisse déjà de côté
+    $more.VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'   # already skipped by play-foxhound.ps1
     if ($leave) { $more.VICTORY_LEAVE_OUT_FILE = (@($leave | ForEach-Object { Join-Path $PSScriptRoot "leave-out\$_.txt" }) -join ';') }
     $mirror = Get-MirrorPlan
     if ($mirror) { $more.VICTORY_SSD_MIRROR = $mirror.dir; $more.VICTORY_SSD_MIRROR_GB = [string]$mirror.gb }
     if ((Test-Path $keysFile) -and @($script:keys.Values | Where-Object { $_ -gt 0 })) { $more.VICTORY_KEYMAP = $keysFile }
     if ($ui.ModMenu.IsChecked) { $more.VICTORY_MODMENU = '1' }
-    # Réglages du jeu allégés au chargement (PNJ simplifiés, distance d'affichage réduite) : 13,5 img/s mesuré sur
+    # Lighter game settings at load time (simplified NPCs, shorter draw distance): 13.5 fps measured on
     # Ryzen 5 3600 + RTX 3060 (docs/LOW-END-PCS.md).
     $patch = Join-Path $PSScriptRoot 'data-patch\all.txt'
     if (Test-Path $patch) { $more.VICTORY_DATA_PATCH = $patch }
-    # Cartes de 12 Go ou moins : les textures s'arrêtent à 80 % de la mémoire de la carte au lieu de 93 %. Les deux
-    # plantages d'une poursuite en ville (RTX 3060, 28/11) sont arrivés carte presque pleine (10 018 Mo sur 10 579).
+    # 12 GB GPUs or less: stop textures at 80% of GPU memory instead of 93%. Two city-chase crashes
+    # (RTX 3060, Nov 28) happened with VRAM nearly full (10,018 MB of 10,579 MB).
     if ($script:pc.VramGb -le 12) { $more.VICTORY_TEXTURE_ROOM_PERCENT = '80' }
     $lines = @('$more = @{}') + ($more.Keys | ForEach-Object { '$more.' + $_ + ' = ' + (& $q $more[$_]) })
     $up = "-Dlss $($g.dlss)"
@@ -722,23 +721,23 @@ function Get-StartLines {
 function Start-Game {
     $starter = Join-Path $data 'lancer-jeu.ps1'
     Set-Content $starter (Get-StartLines) -Encoding UTF8
-    $ui.Step.Text = 'Le jeu démarre'; Set-Progress 100 '100 %'
+    $ui.Step.Text = 'Starting game'; Set-Progress 100 '100%'
     Start-Process powershell -WindowStyle Minimized -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $starter | Out-Null
-    Add-Log 'Le jeu démarre : l''écran noir du début est normal. Dans le jeu, F1 ouvre les réglages de la couche. Tu peux fermer ce lanceur.'
+    Add-Log 'Starting the game: the initial black screen is normal. In-game, press F1 for layer settings. You can close this launcher.'
     Set-Busy $false
 }
 
-# ---- corrections (droits administrateur : Windows demande la permission)
+# ---- fixes (admin privileges: Windows will prompt for permission)
 function Invoke-Admin([string]$file, [string[]]$extra, [string]$what) {
     $log = Join-Path $env:TEMP ([IO.Path]::GetFileNameWithoutExtension($file) + '.log')
     Remove-Item $log -ErrorAction SilentlyContinue
     try { Start-Process powershell -Verb RunAs -Wait -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$file`"") + $extra) -ErrorAction Stop }
-    catch { Add-Log "$what : annulé"; return }
+    catch { Add-Log "$what : cancelled"; return }
     Get-Content $log -ErrorAction SilentlyContinue | ForEach-Object { Add-Log $_ }
 }
 $ui.FixPage.Add_Click({
     $c = (Get-PSDrive C).Free / 1GB
-    if ($c -lt 28) { [Windows.MessageBox]::Show(('Pas assez de place sur C: ({0:N0} Go libres, il en faut 28).' -f $c)) | Out-Null; return }
+    if ($c -lt 28) { [Windows.MessageBox]::Show(('Not enough space on C: ({0:N0} GB free, 28 GB needed).' -f $c)) | Out-Null; return }
     $f = Join-Path $env:TEMP 'pagefile_ssd.ps1'
     Set-Content $f -Encoding UTF8 -Value @'
 $log = Join-Path $env:TEMP 'pagefile_ssd.log'
@@ -749,12 +748,12 @@ try {
     $c = Get-CimInstance Win32_PageFileSetting | Where-Object { $_.Name -like 'C:*' }
     if ($c) { Set-CimInstance -InputObject $c -Property @{ InitialSize = [uint32]32768; MaximumSize = [uint32]32768 } }
     else { New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = 'C:\pagefile.sys'; InitialSize = [uint32]32768; MaximumSize = [uint32]32768 } | Out-Null }
-    "Fichier d'echange : C:\pagefile.sys 32 Go. Redemarre le PC pour qu'il serve." | Set-Content $log
-} catch { "Erreur : $($_.Exception.Message)" | Set-Content $log }
+    "Pagefile: C:\pagefile.sys set to 32 GB. Restart your PC for it to take effect." | Set-Content $log
+} catch { "Error: $($_.Exception.Message)" | Set-Content $log }
 '@
-    Invoke-Admin $f @() "Fichier d'échange"; Show-Checks
+    Invoke-Admin $f @() "Pagefile"; Show-Checks
 })
-$ui.FixSsd.Add_Click({ Invoke-Admin $ssdScript @('-Game', ('"' + (Split-Path $Exe) + '"')) 'Fichiers du jeu sur le SSD'; Show-Checks })
+$ui.FixSsd.Add_Click({ Invoke-Admin $ssdScript @('-Game', ('"' + (Split-Path $Exe) + '"')) 'Move game files to SSD'; Show-Checks })
 $ui.CloseApps.Add_Click({
     Get-Process -Name $heavy -ErrorAction SilentlyContinue | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
     Start-Sleep -Milliseconds 1500
@@ -766,16 +765,16 @@ $ui.Go.Add_Click({ Start-Steps $true })
 $ui.Prep.Add_Click({ Start-Steps $false })
 $ui.Summary.Add_Click({ Show-Summary })
 
-if (-not (Test-Path $victory)) { [Windows.MessageBox]::Show("Introuvable : $victory") | Out-Null; return }
-$ui.Build.Text = 'Couche ' + (Get-Item $victory).LastWriteTime.ToString('dd/MM/yyyy HH:mm') + "`nAucun fichier du jeu n'est inclus."
-# Essais : -Lines écrit ce qui serait lancé, sans fenêtre ; -Shot 'NavGfx|fichier.png' enregistre une image de la page.
+if (-not (Test-Path $victory)) { [Windows.MessageBox]::Show("Not found: $victory") | Out-Null; return }
+$ui.Build.Text = 'Build ' + (Get-Item $victory).LastWriteTime.ToString('yyyy-MM-dd HH:mm') + "`nNo game files included."
+# Tests: -Lines outputs launch args without UI; -Shot 'NavGfx|file.png' captures a page screenshot.
 if ($Lines) { Get-StartLines; return }
 Show-Play
 if ($Shot -match '^(\w+)\|(.+)$') {
     $script:shotNav = $Matches[1]; $script:shotFile = $Matches[2]
     $win.Add_ContentRendered({
         Show-Page $script:shotNav
-        if ($TestKey -match '^(\w+)\|(\d+)$') {   # essai : la touche <n> donnée à la partie <id>, comme si elle était pressée
+        if ($TestKey -match '^(\w+)\|(\d+)$') {   # test: assign key <n> to part <id> as if pressed
             $script:capture = $Matches[1]
             $ev = New-Object Windows.Input.KeyEventArgs ([Windows.Input.Keyboard]::PrimaryDevice), ([Windows.PresentationSource]::FromVisual($win)), 0, ([Windows.Input.KeyInterop]::KeyFromVirtualKey([int]$Matches[2]))
             $ev.RoutedEvent = [Windows.Input.Keyboard]::PreviewKeyDownEvent
