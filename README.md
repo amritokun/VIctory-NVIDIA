@@ -1,5 +1,11 @@
 # VIctory on NVIDIA
 
+> **Low-end PC patches included** (ported from [Scrappyoff/VIctory-LowEnd](https://github.com/Scrappyoff/VIctory-LowEnd)):
+> launcher (`Launcher-LowEnd.cmd`), in-flight XML/timecycle data patching (`VICTORY_DATA_PATCH`),
+> texture mip cap (`VICTORY_TEXTURE_MAX`), shader leave-out lists (`VICTORY_LEAVE_OUT_FILE`),
+> SSD mirror (`VICTORY_SSD_MIRROR`), and custom keymap (`VICTORY_KEYMAP`).
+> See **[docs/LOW-END-PCS.md](docs/LOW-END-PCS.md)** for details.
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
