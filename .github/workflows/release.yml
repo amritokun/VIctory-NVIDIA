@@ -1,0 +1,48 @@
+name: Release Taki-Victory
+
+on:
+  push:
+    tags:
+      - "v20*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Taki-Victory release binary
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "Taki-Victory" }
+          $env:VICTORY_BUILD_NAME = $tag
+          cargo build --release --locked -p victory
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\victory.exe dist\Taki-Victory.exe -Force
+          Copy-Item target\release\victory.exe dist\victory.exe -Force
+          $bundle = "dist\Taki-Victory-lowend-scripts"
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item Launcher-LowEnd.cmd, Diagnostic-Crash.cmd, README.md, LICENSE $bundle -Force
+          Copy-Item scripts $bundle -Recurse -Force
+          Copy-Item docs $bundle -Recurse -Force
+          Compress-Archive -Path "$bundle\*" -DestinationPath dist\Taki-Victory-lowend-scripts.zip -Force
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag `
+            dist\Taki-Victory.exe `
+            dist\victory.exe `
+            dist\Taki-Victory-lowend-scripts.zip `
+            --title "Taki-Victory ($tag)" `
+            --notes "Taki-Victory release built from VIctory-NVIDIA with low-end patches ported from Scrappyoff/VIctory-LowEnd." `
+            --clobber

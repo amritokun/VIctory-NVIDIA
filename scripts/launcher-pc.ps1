@@ -75,7 +75,7 @@ function Get-SuggestedTier($pc) {
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="VIctory — Version PC" Width="1040" Height="780" WindowStartupLocation="CenterScreen"
+        Title="Taki-Victory — Version PC" Width="1040" Height="780" WindowStartupLocation="CenterScreen"
         Background="#0E0F11" Foreground="#E9E7E2" FontFamily="Segoe UI" ResizeMode="CanMinimize">
   <Window.Resources>
     <Style TargetType="Button">

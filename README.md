@@ -1,6 +1,7 @@
-# VIctory on NVIDIA
+# Taki-Victory
 
-> **Low-end PC patches included** (ported from [Scrappyoff/VIctory-LowEnd](https://github.com/Scrappyoff/VIctory-LowEnd)):
+> **Taki-Victory** is built on [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+> with low-end PC patches ported from [Scrappyoff/VIctory-LowEnd](https://github.com/Scrappyoff/VIctory-LowEnd):
 > launcher (`Launcher-LowEnd.cmd`), in-flight XML/timecycle data patching (`VICTORY_DATA_PATCH`),
 > texture mip cap (`VICTORY_TEXTURE_MAX`), shader leave-out lists (`VICTORY_LEAVE_OUT_FILE`),
 > SSD mirror (`VICTORY_SSD_MIRROR`), and custom keymap (`VICTORY_KEYMAP`).
