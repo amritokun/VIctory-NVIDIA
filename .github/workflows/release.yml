@@ -39,10 +39,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag `
-            dist\Taki-Victory.exe `
-            dist\victory.exe `
-            dist\Taki-Victory-lowend-scripts.zip `
-            --title "Taki-Victory ($tag)" `
-            --notes "Taki-Victory release built from VIctory-NVIDIA with low-end patches ported from Scrappyoff/VIctory-LowEnd." `
-            --clobber
+          $notes = "Taki-Victory release built from VIctory-NVIDIA with low-end patches ported from Scrappyoff/VIctory-LowEnd."
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag dist\Taki-Victory.exe dist\victory.exe dist\Taki-Victory-lowend-scripts.zip --clobber
+          } else {
+            gh release create $tag dist\Taki-Victory.exe dist\victory.exe dist\Taki-Victory-lowend-scripts.zip --title "Taki-Victory ($tag)" --notes $notes
+          }
