@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -419,11 +419,127 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// What a key of the player's own table does (`VICTORY_KEYMAP`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bound {
+    Button(u32),
+    LeftTrigger,
+    RightTrigger,
+    /// (axis: 0 left x, 1 left y, 2 right x, 3 right y; direction)
+    Stick(usize, f32),
+}
+
+/// The names a key table gives the stand-in pad's parts.
+const BOUND_NAMES: [(&str, Bound); 24] = [
+    ("a", Bound::Button(A)),
+    ("b", Bound::Button(B)),
+    ("x", Bound::Button(X)),
+    ("y", Bound::Button(Y)),
+    ("menu", Bound::Button(MENU)),
+    ("view", Bound::Button(VIEW)),
+    ("up", Bound::Button(UP)),
+    ("down", Bound::Button(DOWN)),
+    ("left", Bound::Button(LEFT)),
+    ("right", Bound::Button(RIGHT)),
+    ("lb", Bound::Button(LEFT_SHOULDER)),
+    ("rb", Bound::Button(RIGHT_SHOULDER)),
+    ("ls", Bound::Button(LEFT_STICK)),
+    ("rs", Bound::Button(RIGHT_STICK)),
+    ("lt", Bound::LeftTrigger),
+    ("rt", Bound::RightTrigger),
+    ("move_right", Bound::Stick(0, 1.0)),
+    ("move_left", Bound::Stick(0, -1.0)),
+    ("move_up", Bound::Stick(1, 1.0)),
+    ("move_down", Bound::Stick(1, -1.0)),
+    ("look_right", Bound::Stick(2, 1.0)),
+    ("look_left", Bound::Stick(2, -1.0)),
+    ("look_up", Bound::Stick(3, 1.0)),
+    ("look_down", Bound::Stick(3, -1.0)),
+];
+
+/// A key table's text: a line `<part> = <virtual key>[, <virtual key>...]` for each part of the
+/// pad (`BOUND_NAMES`), keys as Windows virtual-key numbers (decimal, or 0x.. hexadecimal). `#`
+/// begins a comment. Lines that say nothing known are left out and counted.
+fn parse_keymap(text: &str) -> (Vec<(u8, Bound)>, usize) {
+    let mut table = Vec::new();
+    let mut bad = 0;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, keys)) = line.split_once('=') else {
+            bad += 1;
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let Some(&(_, bound)) = BOUND_NAMES.iter().find(|(n, _)| *n == name) else {
+            bad += 1;
+            continue;
+        };
+        for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            let number = match key.strip_prefix("0x").or_else(|| key.strip_prefix("0X")) {
+                Some(hex) => u8::from_str_radix(hex, 16).ok(),
+                None => key.parse::<u8>().ok(),
+            };
+            match number {
+                Some(vk) if vk >= 0x08 => table.push((vk, bound)),
+                _ => bad += 1,
+            }
+        }
+    }
+    (table, bad)
+}
+
+/// The player's own keys for the stand-in pad (`VICTORY_KEYMAP=<file>`, see [`parse_keymap`]):
+/// each key counts by what the keyboard's layout calls it, since the player chose it by pressing
+/// it. `None` without the switch, or when the file gives no key: the table of the README, by the
+/// keys' places.
+fn keymap() -> Option<&'static [(u8, Bound)]> {
+    static MAP: OnceLock<Option<Vec<(u8, Bound)>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_KEYMAP")?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(file = %std::path::Path::new(&path).display(), %error, "VICTORY_KEYMAP: the file cannot be read; the usual keys");
+                return None;
+            }
+        };
+        let (table, bad) = parse_keymap(text.trim_start_matches('\u{feff}'));
+        tracing::info!(file = %std::path::Path::new(&path).display(), keys = table.len(), bad, "the stand-in pad's keys come from a file (VICTORY_KEYMAP)");
+        (!table.is_empty()).then_some(table)
+    })
+    .as_deref()
+}
+
+/// The stand-in pad by a key table of the player's.
+fn fallback_by(table: &[(u8, Bound)], keys: &[KeyState]) -> PadState {
+    let mut pad = PadState::default();
+    let mut axes = [0.0_f32; 4];
+    for &(vk, bound) in table {
+        if !keys.iter().any(|k| k.virtual_key == vk) {
+            continue;
+        }
+        match bound {
+            Bound::Button(bit) => pad.buttons |= bit,
+            Bound::LeftTrigger => pad.left_trigger = 1.0,
+            Bound::RightTrigger => pad.right_trigger = 1.0,
+            Bound::Stick(axis, way) => axes[axis] += way,
+        }
+    }
+    let [left_x, left_y, right_x, right_y] = axes.map(|a| a.clamp(-1.0, 1.0));
+    PadState { left_x, left_y, right_x, right_y, ..pad }
+}
+
 fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
+    }
+    if let Some(table) = keymap() {
+        return fallback_by(table, keys);
     }
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
@@ -3648,6 +3764,21 @@ mod tests {
             assert!(pads_only_for(Controls::DualSense, mnk));
             assert!(!pads_only_for(Controls::Keyboard, mnk));
         }
+    }
+
+    #[test]
+    fn a_key_table_of_the_players_moves_the_stand_in_pad() {
+        let (table, bad) = parse_keymap("# mine\na = 32\nlt=0xA0, 70\nmove_up = 90\nmove_down = 83\nlook_left = 37\nnothing = 5\nb = 3\nrb = x\n");
+        assert_eq!(bad, 3);
+        assert_eq!(table.len(), 6);
+        let held = |vks: &[u8]| vks.iter().map(|&vk| KeyState { virtual_key: vk, ..Default::default() }).collect::<Vec<_>>();
+        let pad = fallback_by(&table, &held(&[32, 70, 90, 37]));
+        assert_eq!(pad.buttons, A);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.0, 1.0, -1.0, 0.0));
+        // Both ways of an axis held: neither.
+        assert_eq!(fallback_by(&table, &held(&[90, 83])).left_y, 0.0);
+        assert_eq!(fallback_by(&table, &held(&[65])), PadState::default());
     }
 
     #[test]

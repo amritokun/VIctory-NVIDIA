@@ -457,6 +457,10 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    /// What was read of this file before, kept on a fast disk
+    /// (`VICTORY_SSD_MIRROR`, `super::ssd_mirror`): `None` without the
+    /// switch, and for a small file or one on that disk already.
+    mirror: Option<std::sync::Arc<super::ssd_mirror::Mirror>>,
 }
 
 impl Files {
@@ -467,7 +471,8 @@ impl Files {
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        let mirror = super::ssd_mirror::for_file(&first);
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, mirror }
     }
 
     #[cfg(test)]
@@ -475,8 +480,17 @@ impl Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
     }
 
-    /// Reads at `offset`; as [`FileExt::seek_read`].
+    /// Reads at `offset`; as [`FileExt::seek_read`]. From the fast disk's
+    /// copy where it holds the bytes ([`Files::mirror`]).
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match &self.mirror {
+            Some(mirror) => mirror.read(out, offset, |out, offset| self.read_source(out, offset)),
+            None => self.read_source(out, offset),
+        }
+    }
+
+    /// Reads the file itself at `offset`.
+    fn read_source(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
             Io::One | Io::Handles => 0,
@@ -2130,8 +2144,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, |out| {
+            read_into(request, out)?;
+            super::datapatch::apply(out);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -2148,7 +2166,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(&source, out)
+            .map(|n| {
+                super::datapatch::apply(&mut out[..n]);
+                n
+            })
+            .map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),

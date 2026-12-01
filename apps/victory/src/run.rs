@@ -778,6 +778,15 @@ pub fn run(
     unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The sampling profiler in every build (`VICTORY_PROFILE`, nothing without it): the diagnostics build's own
+    // pipelines are not the release build's, so a profile of it shows the driver compiling them, not a run
+    // as it is played (run diag-profil, 2026-11-28). No frame phase here: that is the diagnostics build's.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
+    #[cfg(windows)]
+    victory_hle::modules::tunables::start();
+    #[cfg(windows)]
+    victory_hle::modules::modmenu::start();
     // In every build, so a release run can be timed on the game clock.
     timers(image.base(), image.info().size_of_image as usize);
     // The capture is diagnostics only: a run set up for it on a plain build

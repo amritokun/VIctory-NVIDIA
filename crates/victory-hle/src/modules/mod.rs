@@ -33,6 +33,12 @@ pub mod media;
 pub mod net;
 pub mod rpcrt4;
 pub mod speech;
+pub(crate) mod ssd_mirror;
+#[cfg(windows)]
+pub mod tunables;
+pub mod datapatch;
+#[cfg(windows)]
+pub mod modmenu;
 #[cfg(windows)]
 pub mod theme;
 pub mod storage;
