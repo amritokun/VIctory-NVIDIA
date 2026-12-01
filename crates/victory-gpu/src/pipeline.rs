@@ -623,12 +623,12 @@ pub(crate) fn take_left_out() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+#[cfg(windows)]
+fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
     value
         .split(',')
         .map(str::trim)
-        .filter(|hash| !hash.is_empty())
+        .filter(|hash| !hash.is_empty() && !hash.eq_ignore_ascii_case("none"))
         .filter_map(|hash| {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 Some(hash.to_ascii_lowercase())
@@ -643,20 +643,29 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+#[cfg(windows)]
+fn skipped_shader_in(shaders: &[Arc<Shader>]) -> Option<&str> {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let parsed = parse_skip_hashes(&value);
+        if !parsed.is_empty() {
+            tracing::info!(count = parsed.len(), "VICTORY_SKIP_PIPELINES active");
+        }
+        parsed
     });
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
+    shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    skipped_shader_in(&p.shaders)
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1304,13 +1313,16 @@ mod tests {
         );
     }
 
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
-        assert!(super::parse_skip_hashes(" , ").is_empty());
+        assert!(super::parse_skip_hashes(" , none, ").is_empty());
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
-            ["0123456789abcdef", "0011223344556677"]
+            std::collections::HashSet::from([
+                "0123456789abcdef".to_owned(),
+                "0011223344556677".to_owned(),
+            ])
         );
     }
 

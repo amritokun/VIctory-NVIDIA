@@ -773,6 +773,9 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    if crate::residency::critical_commit() {
+        bury_now(FINISHED.load(Ordering::Acquire));
+    }
     if crate::residency::pressured() {
         if idle_reclaim() {
             crate::list::trim_idle(now);
@@ -870,6 +873,38 @@ fn bury_lag() -> u64 {
 fn bury(finished: u64) {
     uav_pool::drain_retired_uavs(finished);
     let finished = finished.saturating_sub(bury_lag());
+    bury_until(finished);
+}
+
+fn bury_now(finished: u64) {
+    uav_pool::drain_retired_uavs(finished);
+    bury_until(finished);
+}
+
+/// Emergency WDDM SHARED / commit reclaim when an allocation or command list
+/// hits `E_OUTOFMEMORY`, throttled so concurrent callers don't spin.
+fn emergency_reclaim() {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last + 250
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    bury_now(FINISHED.load(Ordering::Acquire));
+    trim_spare_chunks();
+    free_all_spares();
+    crate::texback::trim_read_backs();
+    send::trim();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+}
+
+fn bury_until(finished: u64) {
     let timing = relay_timing().then(Instant::now);
     let mut done: Vec<(u64, Retired)> = Vec::new();
     let mut lock_time = timing.map(|_| Duration::ZERO);
@@ -6701,31 +6736,45 @@ impl Host {
         list
     }
 
+    fn prelude_objects(&self) -> windows::core::Result<Prelude> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let allocator: ID3D12CommandAllocator =
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                self.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            list.Close()?;
+            Ok((allocator, list))
+        }
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                list.Close()?;
-                Ok((allocator, list))
-            })()
-        };
+        let made = self.prelude_objects();
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        match made {
-            Ok(prelude) => {
-                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
-                Some(prelude)
+        let prelude = match made {
+            Ok(prelude) => Some(prelude),
+            Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
+                crate::residency::allocation_error(&e);
+                emergency_reclaim();
+                match self.prelude_objects() {
+                    Ok(prelude) => Some(prelude),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no host list for a prelude, after reclaiming");
+                        None
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "no host list for a prelude");
                 None
             }
+        };
+        if prelude.is_some() {
+            PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
         }
+        prelude
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
@@ -10616,37 +10665,47 @@ impl HostList {
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    crate::barstat::rb(list, &aliasing);
-                }
-                if !to_copy.is_empty() {
-                    crate::barstat::rb(list, &to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                // Buffers only: detile before any prelude texture copy reads them.
-                for (upload, _) in uploads {
-                    upload.staging().record_detile(list, submission);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    crate::barstat::rb(list, &barriers);
-                }
-                // Buffers only: the textures' states above are not touched.
-                for staging in &detiles {
-                    staging.record_detile(list, submission);
-                }
-                list.Close()
-            })
+        let record_prelude = |allocator_is_fresh: bool| {
+            // SAFETY: the prelude is not executing (every submission is waited
+            // for); the textures are live. A fresh allocator is new and empty.
+            unsafe {
+                (if allocator_is_fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                    list.Reset(allocator, None)?;
+                    if !aliasing.is_empty() {
+                        crate::barstat::rb(list, &aliasing);
+                    }
+                    if !to_copy.is_empty() {
+                        crate::barstat::rb(list, &to_copy);
+                    }
+                    for (depth, twin, colour) in &syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    // Buffers only: detile before any prelude texture copy reads them.
+                    for (upload, _) in uploads {
+                        upload.staging().record_detile(list, submission);
+                    }
+                    for (upload, _) in uploads {
+                        upload.record(list);
+                    }
+                    if !barriers.is_empty() {
+                        crate::barstat::rb(list, &barriers);
+                    }
+                    // Buffers only: the textures' states above are not touched.
+                    for staging in &detiles {
+                        staging.record_detile(list, submission);
+                    }
+                    list.Close()
+                })
+            }
         };
+        let mut recorded = record_prelude(fresh);
+        if let Err(ref e) = recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            crate::residency::allocation_error(e);
+            emergency_reclaim();
+            recorded = record_prelude(false);
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -13409,6 +13468,9 @@ impl Host {
             Ok(made) => Some(made),
             Err(e) => {
                 crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
@@ -15724,6 +15786,10 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

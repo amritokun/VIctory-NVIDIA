@@ -28,10 +28,13 @@ jobs:
           Copy-Item target\release\victory.exe dist\victory.exe -Force
           $bundle = "dist\Taki-Victory-lowend-scripts"
           New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-          Copy-Item Launcher-LowEnd.cmd, Diagnostic-Crash.cmd, README.md, LICENSE $bundle -Force
+          Copy-Item Launcher-LowEnd.cmd, Play-4GB-VRAM.cmd, Diagnostic-Crash.cmd, README.md, LICENSE $bundle -Force
           Copy-Item scripts $bundle -Recurse -Force
           Copy-Item docs $bundle -Recurse -Force
           Compress-Archive -Path "$bundle\*" -DestinationPath dist\Taki-Victory-lowend-scripts.zip -Force
+          Get-FileHash dist\Taki-Victory.exe, dist\victory.exe, dist\Taki-Victory-lowend-scripts.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content dist\SHA256SUMS.txt -Encoding utf8
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
@@ -39,9 +42,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $notes = "Taki-Victory release built from VIctory-NVIDIA with low-end patches ported from Scrappyoff/VIctory-LowEnd."
+          $notes = @"
+          ## Taki-Victory ($tag)
+
+          Built on **VIctory-NVIDIA** with low-end PC patches from **Scrappyoff/VIctory-LowEnd** and pareto-residency / low-VRAM anti-OOM protections from **vix0e0e/VIctory-LITE** (`eee45fe`+).
+
+          ### Included Assets
+          - ``Taki-Victory.exe`` / ``victory.exe`` — release binaries
+          - ``Taki-Victory-lowend-scripts.zip`` — ``Launcher-LowEnd.cmd``, ``Play-4GB-VRAM.cmd``, ``Diagnostic-Crash.cmd``, ``scripts/``, and ``docs/``
+          - ``SHA256SUMS.txt`` — SHA-256 checksums for verification
+
+          ### Credits
+          - [vix0e0e/VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) (`eee45fe` and follow-up commits)
+          - [Scrappyoff/VIctory-LowEnd](https://github.com/Scrappyoff/VIctory-LowEnd)
+          - Base snapshot from [codec-d/cool_fox](https://github.com/codec-d/cool_fox) (`f4b48ad`), built on Marvisak/VIctory, avatarmanz/VIctory-7900XTX, fxceless/victory-fork, Belobug/VIctory-Belobug-AMD, DexNom/VIctory, FQY55kai/ZJOU-VICTORY, and myokex/victory-amd
+          "@
           if (gh release view $tag 2>$null) {
-            gh release upload $tag dist\Taki-Victory.exe dist\victory.exe dist\Taki-Victory-lowend-scripts.zip --clobber
+            gh release upload $tag dist\Taki-Victory.exe dist\victory.exe dist\Taki-Victory-lowend-scripts.zip dist\SHA256SUMS.txt --clobber
           } else {
-            gh release create $tag dist\Taki-Victory.exe dist\victory.exe dist\Taki-Victory-lowend-scripts.zip --title "Taki-Victory ($tag)" --notes $notes
+            gh release create $tag dist\Taki-Victory.exe dist\victory.exe dist\Taki-Victory-lowend-scripts.zip dist\SHA256SUMS.txt --title "Taki-Victory ($tag)" --notes $notes
           }

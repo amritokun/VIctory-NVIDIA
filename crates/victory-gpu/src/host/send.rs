@@ -168,6 +168,15 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
 /// (issue #1520).
 fn kept() -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(bytes) = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    }) {
+        return bytes;
+    }
     match (on_card(), crate::residency::small_host_ram()) {
         (true, true) => 64 << 20,
         (true, false) => 256 << 20,

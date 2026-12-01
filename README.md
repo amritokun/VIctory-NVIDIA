@@ -6,6 +6,21 @@
 > texture mip cap (`VICTORY_TEXTURE_MAX`), shader leave-out lists (`VICTORY_LEAVE_OUT_FILE`),
 > SSD mirror (`VICTORY_SSD_MIRROR`), and custom keymap (`VICTORY_KEYMAP`).
 > See **[docs/LOW-END-PCS.md](docs/LOW-END-PCS.md)** for details.
+>
+> Low-VRAM & WDDM shared-memory residency protections (`Play-4GB-VRAM.cmd`, WDDM shared pressure guard,
+> `E_OUTOFMEMORY` emergency reclaim & prelude retry, small-block pool sizing via `VICTORY_POOL_BLOCK_MB` /
+> `VICTORY_POOL_MAX_KB` / `VICTORY_POOL_IDLE_BLOCKS` / `VICTORY_STAGING_SPARES`, `VICTORY_SEND_SPARE_MB`,
+> `VICTORY_LIBRARY_IDLE_MS`, and release `VICTORY_SKIP_PIPELINES`) are ported from
+> [vix0e0e/VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE)
+> ([`eee45fe`](https://github.com/vix0e0e/VIctory-LITE/commit/eee45fedeb3626ca47e740fdff8e63b1e0f906d1) and follow-up commits),
+> based on [codec-d/cool_fox](https://github.com/codec-d/cool_fox) (`f4b48ad`) and upstream contributors
+> [Marvisak/VIctory](https://github.com/Marvisak/VIctory),
+> [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX),
+> [fxceless/victory-fork](https://github.com/fxceless/victory-fork),
+> [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD),
+> [DexNom/VIctory](https://github.com/DexNom/VIctory),
+> [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), and
+> [myokex/victory-amd](https://github.com/myokex/victory-amd).
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address

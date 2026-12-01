@@ -748,13 +748,21 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    if crate::residency::critical_commit() {
+        let_go_staging_for(0, 1);
+    } else {
+        let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    }
 }
 
 /// [`let_go_idle`] with the idle time given; how many went and their bytes.
 pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let_go_staging_for(idle_ms, IDLE_FRAMES)
+}
+
+fn let_go_staging_for(idle_ms: u64, idle_frames: u64) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return (0, 0);
@@ -768,7 +776,7 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     let (mut went, mut bytes) = (0u64, 0u64);
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
         if !keep {
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
